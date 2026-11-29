@@ -35,7 +35,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--stock-shader] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -115,7 +115,12 @@ fn run() -> Result<()> {
     let mut scale = 0.68_f32;
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
+    let mut stock_shader = false;
     while let Some(arg) = args.next() {
+        if arg == "--stock-shader" {
+            stock_shader = true;
+            continue;
+        }
         if arg == "--rebuild" {
             rebuild = true;
             continue;
@@ -148,7 +153,7 @@ fn run() -> Result<()> {
     let id = format!("{x}_{y}");
     let build = output.join(&name).join("regions").join(&id);
     fs::create_dir_all(&build)?;
-    let fingerprint = fingerprint(&cache_path, scale, &name, x, y)?;
+    let fingerprint = fingerprint(&cache_path, scale, &name, x, y, stock_shader)?;
     let marker = build.join("complete.json");
     if !rebuild {
         if let Ok(bytes) = fs::read(&marker) {
@@ -169,7 +174,7 @@ fn run() -> Result<()> {
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
     let baked = region::build(&mut cache, &world, scale)?;
-    export::write(&baked, &build, &name, &id)?;
+    export::write(&baked, &build, &name, &id, stock_shader)?;
     fs::write(
         build.join("cache-crcs.json"),
         serde_json::to_vec_pretty(&cache.verified)?,
@@ -252,7 +257,14 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
 )]
-fn fingerprint(root: &Path, scale: f32, name: &str, x: u8, y: u8) -> Result<u32> {
+fn fingerprint(
+    root: &Path,
+    scale: f32,
+    name: &str,
+    x: u8,
+    y: u8,
+    stock_shader: bool,
+) -> Result<u32> {
     let root = if root.join("main_file_cache.dat2").is_file()
         || root.join("main_file_cache.dat2.dat").is_file()
     {
@@ -269,7 +281,7 @@ fn fingerprint(root: &Path, scale: f32, name: &str, x: u8, y: u8) -> Result<u32>
     hash.update(&fs::read(std::env::current_exe()?)?);
     hash.update(&scale.to_bits().to_le_bytes());
     hash.update(name.as_bytes());
-    hash.update(&[x, y]);
+    hash.update(&[x, y, u8::from(stock_shader)]);
     for file in files {
         let filename = file
             .file_name()

@@ -61,6 +61,23 @@ Coordinates are mandatory. `-Help` lists all options. The Rust CLI also supports
 target; an unsupported procedural texture operation produces an explicit error
 rather than silently substituting a texture.
 
+### Experimental stock shader
+
+```powershell
+./convert.ps1 regions 50 50 -StockShader
+```
+
+This mode uses GMod's built-in `screenspace_general` material with custom Shader
+Model 3 programs. It reuses the native VTF atlas and RT4 blend controls, including
+Lumbridge's 1024×512 atlas. The launcher compiles the shaders using Microsoft's
+`d3dcompiler_47.dll` and installs the resulting VCS files with the model. Set
+`GARRYSCAPE_D3DCOMPILER_DLL` if the DLL is installed at a different location.
+
+The shaders output blended terrain albedo with fixed bilinear/trilinear
+filtering. The material requests scene-depth testing with depth writes disabled. Source model lighting, flashlight passes, and the blending toggle
+are available in the default EGSM mode. In-game depth and material rendering
+still need verification.
+
 ## Output layout
 
 For `regions 50 50`, namespace `2009scape`:

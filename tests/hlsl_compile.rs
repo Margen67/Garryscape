@@ -231,10 +231,40 @@ fn register_limit(disassemble: Option<Disassemble>, code: &[u8]) -> i32 {
         .map_or(-1, |blob| highest_temp(blob.bytes()))
 }
 
+// VCS v6 with one static combo, one dynamic combo and an uncompressed block.
+fn write_vcs(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let size = u32::try_from(bytes.len())
+        .ok()
+        .filter(|&size| size < (1 << 17) - 8)
+        .ok_or_else(|| io::Error::other("Shader exceeds the VCS block size"))?;
+    let mut vcs = fs::File::create(path)?;
+    for value in [
+        6,
+        1,
+        1,
+        0,
+        0,
+        2,
+        0, // header
+        0,
+        48,
+        u32::MAX,
+        64 + size, // static combo directory and sentinel
+        0,         // no static aliases
+        0x8000_0000 | (8 + size),
+        0,
+        size, // raw block and dynamic combo
+    ] {
+        vcs.write_all(&value.to_le_bytes())?;
+    }
+    vcs.write_all(bytes)?;
+    vcs.write_all(&u32::MAX.to_le_bytes())
+}
+
 fn run(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     let [source_path, profile, include_dir, extra @ ..] = args else {
         return Err(
-            "Usage: hlsl_compile source profile include-directory [all|lights] [mode]".into(),
+            "Usage: hlsl_compile source profile include-directory [all|lights] [mode] | --vcs OUTPUT".into(),
         );
     };
     let dll =
@@ -266,7 +296,14 @@ fn run(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> 
         root: PathBuf::from(include_dir),
         buffers: HashMap::new(),
     };
-    let pairs = if extra.first().is_some_and(|arg| arg == "all") {
+    let vcs = match extra {
+        [flag, output] if flag == "--vcs" => Some(Path::new(output)),
+        [flag, ..] if flag == "--vcs" => return Err("--vcs requires an output path".into()),
+        _ => None,
+    };
+    let pairs = if vcs.is_some() {
+        vec![("0".into(), "0".into())]
+    } else if extra.first().is_some_and(|arg| arg == "all") {
         (0..2)
             .flat_map(|mode| (0..5).map(move |lights| (lights.to_string(), mode.to_string())))
             .collect()
@@ -322,6 +359,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> 
         if let Some(code) = code.filter(|_| status >= 0) {
             let bytes = code.bytes();
             let highest = register_limit(disassemble, bytes);
+            if let Some(path) = vcs {
+                write_vcs(path, bytes)?;
+            }
             writeln!(
                 stdout,
                 "PASS {profile} lights={lights} mode={mode} bytes={} highest_temp=r{highest}",

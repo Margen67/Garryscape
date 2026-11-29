@@ -2,6 +2,8 @@
 pub(crate) mod dmx;
 /// Folder-based glTF preview serialization.
 pub(crate) mod gltf;
+/// Experimental stock material shader export.
+mod stock;
 pub(crate) mod vtf;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
@@ -58,7 +60,13 @@ fn remove_generated_file(path: &Path) -> Result<()> {
     clippy::float_arithmetic,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) -> Result<()> {
+pub(crate) fn write(
+    baked: &RegionMesh,
+    root: &Path,
+    namespace: &str,
+    id: &str,
+    stock_shader: bool,
+) -> Result<()> {
     let source = root
         .join("source")
         .join("garryscape")
@@ -83,25 +91,29 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
         remove_generated_file(&obsolete)?;
     }
     vtf::write(baked, &materials.join(format!("{id}.vtf")))?;
-    for (i, surface) in baked.materials.iter().enumerate() {
-        let [x, y, w, h] = surface.rect;
-        let alpha = if surface.water {
-            "\"$translucent\" \"1\"\n"
-        } else {
-            ""
-        };
-        let shader = if surface.water {
-            "GarryscapeAtlasWater"
-        } else {
-            "GarryscapeAtlas"
-        };
-        let t = surface.tint;
-        let [cx, cy, cs, _] = baked.blending.rect;
-        let [m0, m1, m2, m3] = baked.mapping;
-        fs::write(materials.join(format!("{id}_{i}.vmt")), format!(
+    if stock_shader {
+        stock::write(baked, &source, &materials, namespace, id)?;
+    } else {
+        for (i, surface) in baked.materials.iter().enumerate() {
+            let [x, y, w, h] = surface.rect;
+            let alpha = if surface.water {
+                "\"$translucent\" \"1\"\n"
+            } else {
+                ""
+            };
+            let shader = if surface.water {
+                "GarryscapeAtlasWater"
+            } else {
+                "GarryscapeAtlas"
+            };
+            let t = surface.tint;
+            let [cx, cy, cs, _] = baked.blending.rect;
+            let [m0, m1, m2, m3] = baked.mapping;
+            fs::write(materials.join(format!("{id}_{i}.vmt")), format!(
             "\"VertexLitGeneric\"\n{{\n\"EGSMShader\" \"{shader}\"\n\"$basetexture\" \"models/garryscape/{namespace}/regions/{id}\"\n\"$atlasrect\" \"[{x} {y} {w} {h}]\"\n\"$atlasinfo\" \"[{aw} {w} {h} {mip}]\"\n\"$atlasdimensions\" \"[{aw} {ah} 0 0]\"\n\"$tint\" \"[{r} {g} {b} {a}]\"\n\"$blendcontrol\" \"[{cx} {cy} {cs} 0]\"\n\"$regionmapping\" \"[{m0} {m1} {m2} {m3}]\"\n\"$texturescale\" \"[{scale} 0 0 0]\"\n{alpha}}}\n",
             aw=baked.width, ah=baked.height, mip=if w>0 {w.ilog2()}else{0},
             r=t[0],g=t[1],b=t[2],a=t[3],scale=surface.scale))?;
+        }
     }
     fs::write(
         preview.join("open_in_blender.py"),
@@ -126,7 +138,7 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
             "schema":4_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":1_i32,"collision":false,"padding":0_i32,"resizedImages":0_i32,
             "materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
-            "shaderModule":"EGSM","groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
+            "shaderModule":if stock_shader {"screenspace_general"} else {"EGSM"},"groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
             "sourceBounds":baked.bounds,"model":format!("models/garryscape/{namespace}/regions/{id}.mdl"),

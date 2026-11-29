@@ -281,6 +281,28 @@ exit $LASTEXITCODE""",
         self.assertIn("would delete source", r.stderr)
         self.assertTrue((self.repo / "convert.ps1").is_file())
 
+    def test_stock_shaders_install_without_egsm_loader(self) -> None:
+        """Install both compiled stock stages and omit the EGSM autorun loader."""
+        self.exe(
+            self.bin / "rustc",
+            r"""#!/usr/bin/env python3
+import pathlib, sys
+helper = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+helper.write_text(
+    "#!/usr/bin/env python3\n"
+    "import pathlib, sys\n"
+    "pathlib.Path(sys.argv[-1]).write_text(sys.argv[2])\n"
+)
+helper.chmod(0o755)
+""",
+        )
+        result = self.run_script("-StockShader")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        shaders = self.addon / "shaders/fxc"
+        self.assertEqual((shaders / "garryscape_terrain_vs30.vcs").read_text(), "vs_3_0")
+        self.assertEqual((shaders / "garryscape_terrain_ps30.vcs").read_text(), "ps_3_0")
+        self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
+
     def test_preview_does_not_compile_or_install(self) -> None:
         """Export the preview without running StudioMDL or installing the addon."""
         self.compiler.unlink()

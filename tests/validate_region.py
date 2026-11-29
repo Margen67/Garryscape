@@ -174,10 +174,19 @@ def validate(root: str | Path) -> None:
         vmt = path.read_text()
         assert "\n\n" not in vmt
         assert vmt.endswith("}\n")
-        assert "VertexLitGeneric" in vmt
         assert "$surfaceprop" not in vmt
         assert f'models/garryscape/{namespace}/regions/{region}"' in vmt
-        assert f'"$atlasdimensions" "[{width} {height} 0 0]"' in vmt
+        if manifest["shaderModule"] == "screenspace_general":
+            assert vmt.startswith('"screenspace_general"\n')
+            assert '"$pixshader" "garryscape_terrain_ps30"' in vmt
+            assert '"$vertexshader" "garryscape_terrain_vs30"' in vmt
+            assert f'"$c2_x" "{width}"' in vmt
+            assert f'"$c2_y" "{height}"' in vmt
+            assert "EGSMShader" not in vmt
+        else:
+            assert manifest["shaderModule"] == "EGSM"
+            assert vmt.startswith('"VertexLitGeneric"\n')
+            assert f'"$atlasdimensions" "[{width} {height} 0 0]"' in vmt
     folder = root / "preview"
     doc = json.loads((folder / f"{region}.gltf").read_text())
     assert doc["asset"]["version"] == "2.0"

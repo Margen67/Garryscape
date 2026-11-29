@@ -14,6 +14,7 @@ param(
     [string]$Addon = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape',
     [switch]$PreviewOnly,
     [switch]$Rebuild,
+    [switch]$StockShader,
     [Alias('h')][switch]$Help
 )
 
@@ -62,6 +63,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -Addon PATH       Compiled model and material destination
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
   -Rebuild          Regenerate converted assets
+  -StockShader      Try stock screenspace_general for atlas rendering
 Only terrain is implemented. Region coordinates are required. No collision.
 '@
     exit 0
@@ -100,7 +102,7 @@ try {
             throw "StudioMDL not found at $StudioMdl. Use -PreviewOnly to export without it."
         }
     }
-    $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue
+    $cargo = Get-Command cargo -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
     if (!$cargo) { throw 'Nightly Rust/Cargo is required. Install it from https://rustup.rs.' }
     [void][IO.Directory]::CreateDirectory($Output)
 
@@ -128,6 +130,7 @@ try {
     $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
     $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--name', $Name, '--output', $Output)
     if ($Rebuild) { $converterArgs += '--rebuild' }
+    if ($StockShader) { $converterArgs += '--stock-shader' }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
 
@@ -164,6 +167,29 @@ try {
     "Addon destination: $Addon"
     $source = Join-Path $build "source/garryscape/$region"
     $game = Join-Path $build 'game'
+    $shaderFiles = @()
+    if ($StockShader) {
+        $helper = Join-Path $source 'hlsl_compile.exe'
+        $rustc = Get-Command rustc -CommandType Application -TotalCount 1
+        Push-Location -LiteralPath $PSScriptRoot
+        try {
+            & $rustc.Source --edition 2024 -D warnings (Join-Path $PSScriptRoot 'tests/hlsl_compile.rs') -o $helper
+            if ($LASTEXITCODE -ne 0) { throw "Shader compiler helper build failed (exit $LASTEXITCODE)." }
+        }
+        finally {
+            Pop-Location
+        }
+        $shaderDirectory = Join-Path $game 'shaders/fxc'
+        [void][IO.Directory]::CreateDirectory($shaderDirectory)
+        foreach ($stage in 'vs', 'ps') {
+            $shader = Join-Path $source "terrain_$stage.hlsl"
+            $vcs = Join-Path $shaderDirectory "garryscape_terrain_${stage}30.vcs"
+            & $helper $shader "${stage}_3_0" $source --vcs $vcs
+            if ($LASTEXITCODE -ne 0) { throw "Stock shader compilation failed. Sources remain at $source." }
+            $shaderFiles += $vcs
+        }
+    }
+
     $model = Join-Path $game "models/garryscape/$region"
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.dx80.vtx', '.sw.vtx'
@@ -233,6 +259,12 @@ try {
             'autorun/client/garryscape_shader.lua'
             'garryscape/atlas_shader.lua'
         )
+        if ($StockShader) {
+            $luaFiles = $luaFiles | Where-Object { $_ -notlike 'autorun/client/*' }
+        }
+        foreach ($shaderFile in $shaderFiles) {
+            Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
+        }
         foreach ($lua in $luaFiles) {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/lua/$lua") (Join-Path $staged "lua/$lua")
         }
@@ -245,7 +277,7 @@ try {
     }
     "Installed compiled region and preview Lua in $Addon"
     'Sources, glTF and compile.log remain in the output directory.'
-    'The atlas materials require EGSM on the game client. See .github/README.md.'
+    if (!$StockShader) { 'The atlas materials require EGSM on the game client. See .github/README.md.' }
 }
 catch {
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")
