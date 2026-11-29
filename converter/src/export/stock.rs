@@ -2,7 +2,7 @@
 //! Export stock screenspace_general material bindings for the existing atlas.
 use super::ShaderMode;
 use crate::region::RegionMesh;
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use core::fmt::Write as _;
 use std::{fs, path::Path};
 
@@ -15,6 +15,26 @@ const VERTEX: &str = include_str!("../../shaders/terrain_vs.hlsl");
 
 /// Texture-independent diagnostic pixel shader.
 const DEBUG_PIXEL: &str = include_str!("../../shaders/terrain_debug_ps.hlsl");
+
+/// Pack the region and aligned atlas origin into exactly representable shader floats.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "validated power-of-two atlas coordinates fit exactly in the shader constant"
+)]
+fn packed_constants(id: &str, control_x: usize, control_y: usize) -> Result<(usize, u16)> {
+    let (x, y) = id
+        .split_once('_')
+        .context("Invalid stock terrain region ID")?;
+    let region = u16::from(x.parse::<u8>()?) | (u16::from(y.parse::<u8>()?) << 8_u32);
+    ensure!(
+        control_x < 8192
+            && control_y < 8192
+            && control_x.is_multiple_of(4)
+            && control_y.is_multiple_of(4),
+        "Stock blend controls require a four-texel aligned origin in an atlas up to 8192 pixels"
+    );
+    Ok(((control_x >> 2) | (control_y << 9), region))
+}
 
 /// Emit region VMTs and namespace-wide reusable shader sources.
 pub(super) fn write(
@@ -54,6 +74,7 @@ pub(super) fn write(
     };
     let atlas = format!("models/garryscape/{namespace}/regions/{id}");
     let [control_x, control_y, control_size, _] = baked.blending.rect;
+    let (control_origin, region) = packed_constants(id, control_x, control_y)?;
     for (index, surface) in baked.materials.iter().enumerate() {
         let mut vmt = format!(
             "\"screenspace_general\"\n{{\n\"$pixshader\" \"{pixel_shader}\"\n\"$vertexshader\" \"garryscape_terrain_vs30\"\n\"$basetexture\" \"{atlas}\"\n\"$model\" \"1\"\n\"$softwareskin\" \"1\"\n\"$vertexnormal\" \"1\"\n\"$cull\" \"1\"\n\"$depthtest\" \"1\"\n"
@@ -64,14 +85,22 @@ pub(super) fn write(
         let constants = [
             surface.rect.map(|value| value.to_string()),
             surface.tint.map(|value| value.to_string()),
-            [baked.width, baked.height, control_x, control_y].map(|value| value.to_string()),
+            [
+                baked.width.to_string(),
+                baked.height.to_string(),
+                control_origin.to_string(),
+                baked
+                    .mapping
+                    .first()
+                    .context("Missing terrain scale")?
+                    .to_string(),
+            ],
             [
                 surface.scale.to_string(),
                 u8::from(surface.water).to_string(),
                 control_size.to_string(),
-                "0".to_owned(),
+                region.to_string(),
             ],
-            baked.mapping.map(|value| value.to_string()),
         ];
         for (register, values) in constants.into_iter().enumerate() {
             for (channel, value) in ["x", "y", "z", "w"].into_iter().zip(values) {

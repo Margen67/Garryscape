@@ -183,6 +183,16 @@ def validate(root: str | Path) -> None:
             assert '"$vertexshader" "garryscape_terrain_vs30"' in vmt
             assert f'"$c2_x" "{width}"' in vmt
             assert f'"$c2_y" "{height}"' in vmt
+            constants = dict(re.findall(r'"(\$c\d_[xyzw])" "([^"]+)"', vmt))
+            region_x, region_y = map(int, region.split("_"))
+            assert int(constants["$c3_w"]) == region_x + 256 * region_y
+            assert math.isclose(
+                float(constants["$c2_w"]), manifest["regionMapping"][0], rel_tol=1e-7
+            )
+            control_x, control_y, _, _ = manifest["groundBlending"]["rect"]
+            packed_y, packed_x = divmod(int(constants["$c2_z"]), 2048)
+            assert (packed_x * 4, packed_y * 4) == (control_x, control_y)
+            assert all(not key.startswith("$c4_") for key in constants)
             assert "EGSMShader" not in vmt
         else:
             assert manifest["shaderModule"] == "EGSM"
