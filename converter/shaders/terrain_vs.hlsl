@@ -10,13 +10,13 @@ struct Vertex {
 
 struct Raster {
     float4 position : POSITION;
-    float3 terrain : TEXCOORD0;
+    float4 terrain : TEXCOORD0;
 };
 
 Raster main(Vertex input) {
     Raster output;
     float3 world = mul(float4(input.position.xyz, 1), Model);
     output.position = mul(float4(world, 1), ViewProjection);
-    output.terrain = float3(input.position.xy, input.control.y);
+    output.terrain = float4(input.position.xy, input.control);
     return output;
 }

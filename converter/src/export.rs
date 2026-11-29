@@ -102,7 +102,8 @@ pub(crate) fn write(
         remove_generated_file(&obsolete)?;
     }
     vtf::write(baked, &materials.join(format!("{id}.vtf")))?;
-    if matches!(shader_mode, ShaderMode::Stock | ShaderMode::Debug) {
+    let stock_shader = matches!(shader_mode, ShaderMode::Stock | ShaderMode::Debug);
+    if stock_shader {
         stock::write(baked, root, &materials, namespace, id, shader_mode)?;
     } else {
         for (i, surface) in baked.materials.iter().enumerate() {
@@ -141,7 +142,7 @@ pub(crate) fn write(
             "triangles":baked.triangles.iter().map(|t|t.layer).collect::<Vec<_>>()
         }))?,
     )?;
-    dmx::write(baked, &source, namespace, id)?;
+    dmx::write(baked, &source, namespace, id, stock_shader)?;
     fs::write(root.join("game/gameinfo.txt"),"\"GameInfo\"\n{\n\"game\" \"Garryscape asset build\"\n\"FileSystem\"\n{\n\"SteamAppId\" \"4000\"\n\"SearchPaths\"\n{\n\"game\" \"|gameinfo_path|.\"\n}\n}\n}\n")?;
     fs::write(
         root.join("manifest.json"),

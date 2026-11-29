@@ -102,7 +102,7 @@ impl Dmx {
     clippy::absolute_paths,
     reason = "qualified names identify the format or IO operation directly"
 )]
-pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
+pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize, stock_shader: bool) -> String {
     let mut d = Dmx {
         text: "<!-- dmx encoding keyvalues2 1 format model 1 -->\n".into(),
         body: number,
@@ -190,9 +190,17 @@ pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
         "textureCoordinates",
         "vector2",
         triangles.iter().flat_map(|t| {
-            t.vertices
-                .iter()
-                .map(move |_| format!("{} {}", t.blend_address, t.layer))
+            t.vertices.iter().map(move |_| {
+                if stock_shader {
+                    let [x, y] = t.tile;
+                    let row = u16::from(t.layer)
+                        .saturating_mul(64)
+                        .saturating_add(u16::from(x));
+                    format!("{row} {y}")
+                } else {
+                    format!("{} {}", t.blend_address, t.layer)
+                }
+            })
         }),
     );
     d.array(
@@ -240,12 +248,18 @@ pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
     d.text
 }
 /// Write DMX mesh bodies and the QC that compiles them into one model.
-pub(crate) fn write(baked: &RegionMesh, source: &Path, namespace: &str, id: &str) -> Result<()> {
+pub(crate) fn write(
+    baked: &RegionMesh,
+    source: &Path,
+    namespace: &str,
+    id: &str,
+    stock_shader: bool,
+) -> Result<()> {
     let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/\"\n$upaxis Z\n$staticprop\n$surfaceprop dirt\n");
     for (i, triangles) in baked.triangles.chunks(BODY_TRIANGLES).enumerate() {
         fs::write(
             source.join(format!("reference_{i}.dmx")),
-            body(triangles, id, i),
+            body(triangles, id, i, stock_shader),
         )?;
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
@@ -277,11 +291,25 @@ mod tests {
             water: false,
             material: 0,
             underwater: false,
-            layer: 0,
-            blend_address: 0,
+            layer: 3,
+            tile: [8, 17],
+            blend_address: 44894,
         };
-        let a = body(core::slice::from_ref(&t), "50_50", 0);
-        let b = body(&[t], "50_50", 1);
+        let stock = body(core::slice::from_ref(&t), "50_50", 0, true);
+        assert!(stock.contains(
+            "\"textureCoordinates\" \"vector2_array\"
+[
+\"200 17\",
+\"200 17\",
+\"200 17\""
+        ));
+        let a = body(core::slice::from_ref(&t), "50_50", 0, false);
+        assert!(a.contains(
+            "\"textureCoordinates\" \"vector2_array\"
+[
+\"44894 3\""
+        ));
+        let b = body(&[t], "50_50", 1, false);
         assert!(a.contains("format model 1"));
         assert!(!b.contains("00000000-0000-0000-0000-"));
         assert!(!a.contains("collision"));

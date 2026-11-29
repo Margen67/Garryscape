@@ -31,15 +31,16 @@ float4 FilterSettings() {
 
 // SHARED_ATLAS: insert shared atlas sampling and RT4 blending functions here.
 
-float4 main(float3 input : TEXCOORD0) : COLOR {
+float4 main(float4 input : TEXCOORD0) : COLOR {
     float3 terrain = float3(input.xy * AtlasInfo.w + 4096, 0);
+    // Both UV lanes carry small, exactly representable tile indices.
+    // Resolve the plan and mask origin from the triangle's own tile.
+    float2 tileKey = floor(input.zw + 0.5);
+    float2 tile = float2(tileKey.x - floor(tileKey.x / 64) * 64, tileKey.y);
+    float2 local = clamp(terrain.xy - tile * 128, 0, 128);
     float address = 0;
     if (TerrainInfo.y >= 0) {
-        // Source model UVs can lose precision for large plan addresses.
-        // Only the small integer plane comes from the UV stream.
-        float2 tile = clamp(floor(terrain.xy / 128), 0, 63);
-        float plane = floor(input.z + 0.5);
-        address = Address(ReadControl((plane * 64 + tile.x) * 64 + tile.y).xyz);
+        address = Address(ReadControl(tileKey.x * 64 + tileKey.y).xyz);
     }
-    return TerrainColor(terrain, address, ddx(terrain.xy), ddy(terrain.xy));
+    return TerrainColor(terrain, local, address, ddx(terrain.xy), ddy(terrain.xy));
 }

@@ -167,9 +167,8 @@ float Mask(float2 p,float4 a,float4 b,float4 c) {
 }
 // Feed the base material and blended layers through one sampler call site.
 // Keeping a separate base sampler live across the blend loop exhausts SM3 temps.
-float4 TerrainColor(float3 terrain,float address,float2 dx,float2 dy) {
+float4 TerrainColor(float3 terrain,float2 p,float address,float2 dx,float2 dy) {
     float4 result=0;
-    float2 p=terrain.xy-clamp(floor(terrain.xy/128),0,63)*128;
     int count=0;
     address=floor(address+0.5);
     if (BlendingEnabled.x>0.5 && Water.x<0.5 && Control.z>=2 && address>=1) {
@@ -210,7 +209,8 @@ float4 main(PS_INPUT i) : COLOR {
     // Derivatives are evaluated before divergent mask loops; explicit LOD
     // sampling inside those loops remains valid on Shader Model 3 hardware.
     float2 dx=ddx(i.terrain.xy),dy=ddy(i.terrain.xy);
-    float4 base=TerrainColor(i.terrain,i.uv.x,dx,dy);
+    float2 local=i.terrain.xy-clamp(floor(i.terrain.xy/128),0,63)*128;
+    float4 base=TerrainColor(i.terrain,local,i.uv.x,dx,dy);
     float3 lighting=float3(0,0,0);
     float3 normal=normalize(i.normal);
 #if FLASHLIGHT || X64
