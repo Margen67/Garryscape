@@ -77,7 +77,7 @@ pub(super) fn write(
     let (control_origin, region) = packed_constants(id, control_x, control_y)?;
     for (index, surface) in baked.materials.iter().enumerate() {
         let mut vmt = format!(
-            "\"screenspace_general\"\n{{\n\"$pixshader\" \"{pixel_shader}\"\n\"$vertexshader\" \"garryscape_terrain_vs30\"\n\"$basetexture\" \"{atlas}\"\n\"$model\" \"1\"\n\"$softwareskin\" \"1\"\n\"$vertexnormal\" \"1\"\n\"$cull\" \"1\"\n\"$depthtest\" \"1\"\n"
+            "\"screenspace_general\"\n{{\n\"$pixshader\" \"{pixel_shader}\"\n\"$vertexshader\" \"garryscape_terrain_vs30\"\n\"$basetexture\" \"{atlas}\"\n\"$texture1\" \"{atlas}\"\n\"$linearread_texture1\" \"1\"\n\"$pointsample_texture1\" \"1\"\n\"$model\" \"1\"\n\"$softwareskin\" \"1\"\n\"$vertexnormal\" \"1\"\n\"$cull\" \"1\"\n\"$depthtest\" \"1\"\n"
         );
         if surface.water && !matches!(shader_mode, ShaderMode::Debug) {
             vmt.push_str("\"$alphablend\" \"1\"\n\"$translucent\" \"1\"\n");

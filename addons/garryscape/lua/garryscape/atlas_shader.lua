@@ -140,13 +140,18 @@ float4 SampleNative(float2 uv,float4 rect,float2 du,float2 dv) {
     }
     return result/taps;
 }
+#ifndef RAW_ATLAS_CONTROLS
+#define ControlAtlas Atlas
+#endif
 float4 ReadControl(float index) {
     float2 pixel=float2(index-floor(index/Control.z)*Control.z,floor(index/Control.z));
-    float4 value=tex2Dlod(Atlas,float4((Control.xy+pixel+0.5)/AtlasDimensions.xy,0,0));
+    float4 value=tex2Dlod(ControlAtlas,float4((Control.xy+pixel+0.5)/AtlasDimensions.xy,0,0));
+#ifndef RAW_ATLAS_CONTROLS
     // EGSM enables sRGB reads on the albedo sampler. Undo that conversion for
     // control bytes only; native image samples stay in the engine's linear space.
     value.rgb=lerp(value.rgb*12.92,1.055*pow(max(value.rgb,0),1.0/2.4)-0.055,
         step(0.0031308,value.rgb));
+#endif
     return floor(saturate(value)*255+0.5);
 }
 float Address(float3 v) {return dot(v,float3(1,256,65536));}

@@ -2,6 +2,8 @@
 // Use only the four VMT constant vectors supported by stock screenspace_general.
 // c2.z packs the control origin in four-texel units. c3.w packs the region X and Y.
 sampler Atlas : register(s0);
+sampler ControlAtlas : register(s1);
+#define RAW_ATLAS_CONTROLS 1
 const float4 Rect : register(c0);
 const float4 Tint : register(c1);
 const float4 AtlasInfo : register(c2);
@@ -24,5 +26,13 @@ float2 UnpackPair(float packed, float radix) {
 
 float4 main(float3 input : TEXCOORD0) : COLOR {
     float3 terrain = float3(input.xy * AtlasInfo.w + 4096, 0);
-    return TerrainColor(terrain, input.z, ddx(terrain.xy), ddy(terrain.xy));
+    float address = 0;
+    if (TerrainInfo.y < 0.5) {
+        // Source model UVs can lose precision for large plan addresses.
+        // Only the small integer plane comes from the UV stream.
+        float2 tile = clamp(floor(terrain.xy / 128), 0, 63);
+        float plane = floor(input.z + 0.5);
+        address = Address(ReadControl((plane * 64 + tile.x) * 64 + tile.y).xyz);
+    }
+    return TerrainColor(terrain, address, ddx(terrain.xy), ddy(terrain.xy));
 }

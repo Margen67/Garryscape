@@ -397,9 +397,14 @@ impl Blending {
                             }
                         }
                     }
-                    if !uw {
+                    // RT4 skips the overlay pass on tiles with a transparent overlay.
+                    if !uw
+                        && over
+                            .get(&t.over)
+                            .is_none_or(|floor| floor.rgb != 0x00ff_00ff)
+                    {
                         let mut overlays = BTreeMap::<u16, Vec<MaskTriangle>>::new();
-                        if let Some(f) = over.get(&t.over).filter(|f| f.rgb != 0x00ff_00ff) {
+                        if let Some(f) = over.get(&t.over) {
                             let mut mask = opaque(t.shape, t.rotation);
                             if f.blend && t.under != 0 {
                                 let extra = extend(t.shape, t.rotation);
@@ -763,6 +768,28 @@ mod tests {
             enabled.grid[31 * 64 + 32] != 0,
             "neighboring tile must receive an overlay edge mask"
         );
+    }
+    #[test]
+    fn invisible_overlay_blocks_neighbor_overlay_blending() {
+        let mut world = world();
+        let tiles = &mut world.regions.get_mut(&(50_i32, 50_i32)).unwrap().tiles;
+        let target = 32 * 64 + 32;
+        tiles[target].over = 1;
+        tiles[31 * 64 + 32].over = 2;
+        let under = BTreeMap::from([(1, floor(1, false))]);
+        let over = BTreeMap::from([
+            (
+                1,
+                Floor {
+                    rgb: 0x00ff_00ff,
+                    ..floor(-1, false)
+                },
+            ),
+            (2, floor(2, true)),
+        ]);
+        let blending = Blending::build(&world, &under, &over);
+        assert_eq!(blending.grid[target], 0);
+        assert_ne!(blending.grid[30 * 64 + 32], 0);
     }
     #[test]
     #[allow(

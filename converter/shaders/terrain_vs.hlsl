@@ -17,6 +17,6 @@ Raster main(Vertex input) {
     Raster output;
     float3 world = mul(float4(input.position.xyz, 1), Model);
     output.position = mul(float4(world, 1), ViewProjection);
-    output.terrain = float3(input.position.xy, input.control.x);
+    output.terrain = float3(input.position.xy, input.control.y);
     return output;
 }

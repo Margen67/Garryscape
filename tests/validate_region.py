@@ -193,6 +193,8 @@ def validate(root: str | Path) -> None:
             packed_y, packed_x = divmod(int(constants["$c2_z"]), 2048)
             assert (packed_x * 4, packed_y * 4) == (control_x, control_y)
             assert all(not key.startswith("$c4_") for key in constants)
+            assert f'"$texture1" "models/garryscape/{namespace}/regions/{region}"' in vmt
+            assert '"$linearread_texture1" "1"' in vmt
             assert "EGSMShader" not in vmt
         else:
             assert manifest["shaderModule"] == "EGSM"
