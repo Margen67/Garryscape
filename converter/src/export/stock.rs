@@ -97,7 +97,12 @@ pub(super) fn write(
             ],
             [
                 surface.scale.to_string(),
-                u8::from(surface.water).to_string(),
+                if surface.water && !matches!(shader_mode, ShaderMode::Debug) {
+                    "-1"
+                } else {
+                    "1"
+                }
+                .to_owned(),
                 control_size.to_string(),
                 region.to_string(),
             ],

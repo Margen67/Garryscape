@@ -31,7 +31,8 @@ local function spawnTerrain()
         ent:Remove();
     end
 
-    local ent = ents.Create("prop_dynamic_override");
+    local stock = istable(config) and config.shaderModule == "screenspace_general";
+    local ent = ents.Create(stock and "garryscape_stock_terrain" or "prop_dynamic_override");
     if not IsValid(ent) then return; end
     ent:SetName("garryscape_terrain_preview");
     ent:SetModel(model);

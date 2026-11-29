@@ -93,6 +93,11 @@ class Script(unittest.TestCase):
             REPO / "addons/garryscape/lua/garryscape/atlas_shader.lua",
             self.repo / "addons/garryscape/lua/garryscape",
         )
+        (self.repo / "addons/garryscape/lua/entities").mkdir()
+        _ = shutil.copy(
+            REPO / "addons/garryscape/lua/entities/garryscape_stock_terrain.lua",
+            self.repo / "addons/garryscape/lua/entities",
+        )
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
         self.bin = self.path / "bin"
@@ -309,6 +314,9 @@ helper.chmod(0o755)
                 shared = self.path / "relative output/2009scape/shaders"
                 self.assertEqual((shared / pixel).read_text(), "ps_3_0")
                 self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
+                self.assertTrue(
+                    (self.addon / "lua/entities/garryscape_stock_terrain.lua").is_file()
+                )
 
     def test_preview_does_not_compile_or_install(self) -> None:
         """Export the preview without running StudioMDL or installing the addon."""

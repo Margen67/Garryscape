@@ -272,7 +272,8 @@ try {
             'garryscape/atlas_shader.lua'
         )
         if ($StockShader) {
-            $luaFiles = $luaFiles | Where-Object { $_ -notlike 'autorun/client/*' }
+            $luaFiles = @($luaFiles | Where-Object { $_ -notlike 'autorun/client/*' })
+            $luaFiles += 'entities/garryscape_stock_terrain.lua'
         }
         foreach ($shaderFile in $shaderFiles) {
             Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")

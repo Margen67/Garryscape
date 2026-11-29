@@ -17,17 +17,24 @@ float2 UnpackPair(float packed, float radix) {
 #define AtlasDimensions AtlasInfo
 #define Control float3(UnpackPair(AtlasInfo.z, 2048) * 4, TerrainInfo.z)
 #define TextureScale TerrainInfo
-#define Water TerrainInfo.yyyy
+#define Water float4(TerrainInfo.y < 0 ? 1 : 0, 0, 0, 0)
 #define Mapping float4(0, 0, UnpackPair(TerrainInfo.w, 256) * 8192)
 #define BlendingEnabled float4(1, 0, 0, 0)
-#define Filtering float4(1, 1, 1, 0)
+float4 FilterSettings() {
+    float packed = abs(TerrainInfo.y);
+    float noMip = floor(packed / 64);
+    packed -= noMip * 64;
+    float noFilter = floor(packed / 32);
+    return float4(packed - noFilter * 32, 1 - noFilter, 1 - noMip, 0);
+}
+#define Filtering FilterSettings()
 
 // SHARED_ATLAS: insert shared atlas sampling and RT4 blending functions here.
 
 float4 main(float3 input : TEXCOORD0) : COLOR {
     float3 terrain = float3(input.xy * AtlasInfo.w + 4096, 0);
     float address = 0;
-    if (TerrainInfo.y < 0.5) {
+    if (TerrainInfo.y >= 0) {
         // Source model UVs can lose precision for large plan addresses.
         // Only the small integer plane comes from the UV stream.
         float2 tile = clamp(floor(terrain.xy / 128), 0, 63);

@@ -81,10 +81,11 @@ Use `-StockShaderDebug` in place of `-StockShader` to install a bright cyan and
 magenta checkerboard with yellow stripes. It uses a separate pixel shader that
 does not read the atlas or VMT constants.
 
-The shaders output blended terrain albedo with fixed bilinear/trilinear
-filtering. The material requests scene-depth testing with depth writes disabled. Source model lighting, flashlight passes, and the blending toggle
-are available in the default EGSM mode. In-game depth and material rendering
-still need verification.
+The stock shader reads the engine's `mat_forceaniso`, `mat_filtertextures`,
+and `mat_mipmaptextures` settings through material constants updated when
+the cvars change. The stock terrain entity enables depth writes around the
+opaque model draw. Water uses the translucent draw. Source model lighting,
+flashlight passes, and the blending toggle are available in EGSM mode.
 
 ## Output layout
 

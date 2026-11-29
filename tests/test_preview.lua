@@ -69,7 +69,8 @@ MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
 ents = {
     Create = function(class)
-        assert(class == "prop_dynamic_override");
+        local expected = istable(config) and config.shaderModule == "screenspace_general" and "garryscape_stock_terrain" or "prop_dynamic_override";
+        assert(class == expected);
         local ent = {
             SetName = function(self, v) self.name = v; end,
             SetModel = function(self, v) self.model = v; end,
@@ -155,4 +156,63 @@ assert(#entities == 0 and #errors == 1);
 validModel = true;
 hooks.InitPostEntity();
 assert(entities[1].model == "models/garryscape/2009scape/regions/50_50.mdl");
+reset("garryscape", {shaderModule = "screenspace_general"});
+hooks.InitPostEntity();
+assert(entities[1].spawned);
 print("PASS: terrain spawning/cleanup, map guard, missing-model diagnostic, teleport and noclip");
+
+-- Check the stock pass boundaries and filtering without a running renderer.
+local stockEntity = "addons/garryscape/lua/entities/garryscape_stock_terrain.lua";
+local callbacks = {};
+local values = {mat_forceaniso = 8, mat_filtertextures = 1, mat_mipmaptextures = 1};
+local packedValues = {};
+local depthEnabled = false;
+local drawCalls = {};
+CLIENT = true;
+ENT = {};
+function AddCSLuaFile() end
+function GetConVar(name)
+    return {GetFloat = function() return values[name]; end};
+end
+
+function math.Clamp(value, low, high)
+    return math.max(low, math.min(value, high));
+end
+
+function Material(name)
+    return {
+        GetInt = function() return name == "water" and 1 or 0; end,
+        SetFloat = function(_, key, value)
+            assert(key == "$c3_y");
+            packedValues[name] = value;
+        end
+    };
+end
+
+cvars = {AddChangeCallback = function(name, callback) callbacks[name] = callback; end};
+render = {OverrideDepthEnable = function(enabled, write)
+    assert(enabled == write);
+    depthEnabled = enabled;
+end};
+dofile(stockEntity);
+local stock = setmetatable({
+    GetMaterials = function() return {"opaque", "water"}; end,
+    DrawModel = function(_, flags)
+        drawCalls[#drawCalls + 1] = flags;
+        assert(depthEnabled == (flags == 1));
+    end
+},{__index = ENT});
+ents.FindByClass = function() return {stock}; end;
+stock:Initialize();
+assert(packedValues.opaque == 8 and packedValues.water == -8);
+values.mat_mipmaptextures = 0;
+callbacks.mat_mipmaptextures();
+assert(packedValues.opaque == 72 and packedValues.water == -72);
+values.mat_filtertextures = 0;
+callbacks.mat_filtertextures();
+assert(packedValues.opaque == 104 and packedValues.water == -104);
+stock:Draw(1);
+assert(not depthEnabled);
+stock:DrawTranslucent(5);
+assert(#drawCalls == 2 and drawCalls[1] == 1 and drawCalls[2] == 5);
+print("PASS: stock terrain cvar filtering and scoped depth writes");
