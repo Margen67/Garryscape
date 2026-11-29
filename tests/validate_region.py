@@ -178,7 +178,8 @@ def validate(root: str | Path) -> None:
         assert f'models/garryscape/{namespace}/regions/{region}"' in vmt
         if manifest["shaderModule"] == "screenspace_general":
             assert vmt.startswith('"screenspace_general"\n')
-            assert '"$pixshader" "garryscape_terrain_ps30"' in vmt
+            shader = "terrain_debug_ps30" if manifest.get("shaderDebug") else "terrain_ps30"
+            assert f'"$pixshader" "garryscape_{shader}"' in vmt
             assert '"$vertexshader" "garryscape_terrain_vs30"' in vmt
             assert f'"$c2_x" "{width}"' in vmt
             assert f'"$c2_y" "{height}"' in vmt

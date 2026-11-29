@@ -10,6 +10,17 @@ use anyhow::{anyhow, Context as _, Result};
 use std::{fs, io::ErrorKind, path::Path};
 use webp::{Encoder, WebPConfig};
 
+/// Material and shader selection for a region export.
+#[derive(Clone, Copy)]
+pub(crate) enum ShaderMode {
+    /// EGSM atlas rendering.
+    Egsm,
+    /// Stock `GMod` loader with atlas sampling.
+    Stock,
+    /// Stock `GMod` loader with a texture-independent diagnostic pixel shader.
+    Debug,
+}
+
 /// Encode the original RGBA pixels using libwebp's maximum lossless settings.
 fn write_webp(baked: &RegionMesh, preview: &Path, id: &str) -> Result<()> {
     let mut config = WebPConfig::new().map_err(|()| anyhow!("Could not initialize libwebp"))?;
@@ -65,7 +76,7 @@ pub(crate) fn write(
     root: &Path,
     namespace: &str,
     id: &str,
-    stock_shader: bool,
+    shader_mode: ShaderMode,
 ) -> Result<()> {
     let source = root
         .join("source")
@@ -91,8 +102,8 @@ pub(crate) fn write(
         remove_generated_file(&obsolete)?;
     }
     vtf::write(baked, &materials.join(format!("{id}.vtf")))?;
-    if stock_shader {
-        stock::write(baked, &source, &materials, namespace, id)?;
+    if matches!(shader_mode, ShaderMode::Stock | ShaderMode::Debug) {
+        stock::write(baked, root, &materials, namespace, id, shader_mode)?;
     } else {
         for (i, surface) in baked.materials.iter().enumerate() {
             let [x, y, w, h] = surface.rect;
@@ -138,7 +149,7 @@ pub(crate) fn write(
             "schema":4_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":1_i32,"collision":false,"padding":0_i32,"resizedImages":0_i32,
             "materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
-            "shaderModule":if stock_shader {"screenspace_general"} else {"EGSM"},"groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
+            "shaderModule":if matches!(shader_mode, ShaderMode::Egsm) {"EGSM"} else {"screenspace_general"},"shaderDebug":matches!(shader_mode, ShaderMode::Debug),"groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
             "sourceBounds":baked.bounds,"model":format!("models/garryscape/{namespace}/regions/{id}.mdl"),

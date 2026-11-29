@@ -15,6 +15,7 @@ param(
     [switch]$PreviewOnly,
     [switch]$Rebuild,
     [switch]$StockShader,
+    [switch]$StockShaderDebug,
     [Alias('h')][switch]$Help
 )
 
@@ -64,6 +65,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
   -Rebuild          Regenerate converted assets
   -StockShader      Try stock screenspace_general for atlas rendering
+  -StockShaderDebug  Install a neon shader diagnostic without sampling the atlas
 Only terrain is implemented. Region coordinates are required. No collision.
 '@
     exit 0
@@ -130,7 +132,13 @@ try {
     $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
     $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--name', $Name, '--output', $Output)
     if ($Rebuild) { $converterArgs += '--rebuild' }
-    if ($StockShader) { $converterArgs += '--stock-shader' }
+    if ($StockShaderDebug) {
+        $StockShader = $true
+        $converterArgs += '--stock-shader-debug'
+    }
+    elseif ($StockShader) {
+        $converterArgs += '--stock-shader'
+    }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
 
@@ -169,7 +177,9 @@ try {
     $game = Join-Path $build 'game'
     $shaderFiles = @()
     if ($StockShader) {
-        $helper = Join-Path $source 'hlsl_compile.exe'
+        $shaderDirectory = Join-Path $Output "$Name/shaders"
+        [void][IO.Directory]::CreateDirectory($shaderDirectory)
+        $helper = Join-Path $shaderDirectory 'hlsl_compile.exe'
         $rustc = Get-Command rustc -CommandType Application -TotalCount 1
         Push-Location -LiteralPath $PSScriptRoot
         try {
@@ -179,13 +189,15 @@ try {
         finally {
             Pop-Location
         }
-        $shaderDirectory = Join-Path $game 'shaders/fxc'
-        [void][IO.Directory]::CreateDirectory($shaderDirectory)
+        $gameShaders = Join-Path $game 'shaders/fxc'
+        [void][IO.Directory]::CreateDirectory($gameShaders)
         foreach ($stage in 'vs', 'ps') {
-            $shader = Join-Path $source "terrain_$stage.hlsl"
-            $vcs = Join-Path $shaderDirectory "garryscape_terrain_${stage}30.vcs"
-            & $helper $shader "${stage}_3_0" $source --vcs $vcs
-            if ($LASTEXITCODE -ne 0) { throw "Stock shader compilation failed. Sources remain at $source." }
+            $shaderName = if ($StockShaderDebug -and $stage -eq 'ps') { 'terrain_debug_ps' } else { "terrain_$stage" }
+            $shader = Join-Path $shaderDirectory "$shaderName.hlsl"
+            $vcs = Join-Path $shaderDirectory "garryscape_${shaderName}30.vcs"
+            & $helper $shader "${stage}_3_0" $shaderDirectory --vcs $vcs
+            if ($LASTEXITCODE -ne 0) { throw "Stock shader compilation failed. Sources remain at $shaderDirectory." }
+            Copy-Item -LiteralPath $vcs -Destination $gameShaders
             $shaderFiles += $vcs
         }
     }

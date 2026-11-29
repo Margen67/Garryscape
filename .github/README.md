@@ -73,6 +73,14 @@ Lumbridge's 1024×512 atlas. The launcher compiles the shaders using Microsoft's
 `d3dcompiler_47.dll` and installs the resulting VCS files with the model. Set
 `GARRYSCAPE_D3DCOMPILER_DLL` if the DLL is installed at a different location.
 
+Shader sources and compiled files are shared across regions under
+`output/<namespace>/shaders`. Installed VCS files go in the addon's
+`shaders/fxc` directory, where GMod loads them.
+
+Use `-StockShaderDebug` in place of `-StockShader` to install a bright cyan and
+magenta checkerboard with yellow stripes. It uses a separate pixel shader that
+does not read the atlas or VMT constants.
+
 The shaders output blended terrain albedo with fixed bilinear/trilinear
 filtering. The material requests scene-depth testing with depth writes disabled. Source model lighting, flashlight passes, and the blending toggle
 are available in the default EGSM mode. In-game depth and material rendering

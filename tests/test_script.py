@@ -296,12 +296,19 @@ helper.write_text(
 helper.chmod(0o755)
 """,
         )
-        result = self.run_script("-StockShader")
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        shaders = self.addon / "shaders/fxc"
-        self.assertEqual((shaders / "garryscape_terrain_vs30.vcs").read_text(), "vs_3_0")
-        self.assertEqual((shaders / "garryscape_terrain_ps30.vcs").read_text(), "ps_3_0")
-        self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
+        for mode, pixel in [
+            ("-StockShader", "garryscape_terrain_ps30.vcs"),
+            ("-StockShaderDebug", "garryscape_terrain_debug_ps30.vcs"),
+        ]:
+            with self.subTest(mode=mode):
+                result = self.run_script(mode)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                shaders = self.addon / "shaders/fxc"
+                self.assertEqual((shaders / "garryscape_terrain_vs30.vcs").read_text(), "vs_3_0")
+                self.assertEqual((shaders / pixel).read_text(), "ps_3_0")
+                shared = self.path / "relative output/2009scape/shaders"
+                self.assertEqual((shared / pixel).read_text(), "ps_3_0")
+                self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
 
     def test_preview_does_not_compile_or_install(self) -> None:
         """Export the preview without running StudioMDL or installing the addon."""
