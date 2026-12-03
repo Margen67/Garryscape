@@ -20,7 +20,7 @@ out=pathlib.Path(args[args.index('--output')+1])
 ns=args[args.index('--name')+1]
 key=f'{args[1]}_{args[2]}'
 b=out/ns/'regions'/key
-s=b/'source/garryscape'/ns/'regions'/key;s.mkdir(parents=True,exist_ok=True)
+s=b/'source';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}.mdl"\\n')
 (b/'game').mkdir(exist_ok=True)
 preview=b/'preview';preview.mkdir(exist_ok=True)
@@ -37,7 +37,8 @@ args=sys.argv[1:]
 assert args[0]=='-game'
 game=pathlib.Path(args[1])
 qc=pathlib.Path(args[2])
-assert qc.is_absolute() and qc.is_file()
+assert qc.is_absolute() and qc.is_file() and qc.parent.name=='source'
+assert (game/'gameinfo.txt').is_file()
 with open(os.environ['COUNTER'],'a') as f:f.write('compile\\n')
 mode=os.environ.get('FAIL_MODE','')
 if mode=='exit':sys.exit(3)
@@ -254,8 +255,9 @@ exit $LASTEXITCODE""",
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertFalse(self.addon.exists())
                 build = self.path / "relative output/2009scape/regions/50_50"
-                log = build / "source/garryscape/2009scape/regions/50_50/compile.log"
+                log = build / "source/compile.log"
                 self.assertTrue(log.exists())
+                self.assertFalse((build / "game/gameinfo.txt").exists())
 
     def test_failure_preserves_previous_installation(self) -> None:
         """Keep the installed addon after a compiler failure."""
@@ -313,6 +315,10 @@ helper.chmod(0o755)
                 self.assertEqual((shaders / pixel).read_text(), "ps_3_0")
                 shared = self.path / "relative output/2009scape/shaders"
                 self.assertEqual((shared / pixel).read_text(), "ps_3_0")
+                self.assertTrue((self.path / "relative output/hlsl_compile.exe").is_file())
+                game = shared.parent / "regions/50_50/game"
+                self.assertFalse((game / "gameinfo.txt").exists())
+                self.assertFalse(list((game / "shaders").rglob("*.vcs")))
                 self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
                 self.assertTrue(
                     (self.addon / "lua/entities/garryscape_stock_terrain.lua").is_file()

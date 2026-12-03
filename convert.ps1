@@ -173,13 +173,13 @@ try {
     }
 
     "Addon destination: $Addon"
-    $source = Join-Path $build "source/garryscape/$region"
+    $source = Join-Path $build 'source'
     $game = Join-Path $build 'game'
     $shaderFiles = @()
     if ($StockShader) {
         $shaderDirectory = Join-Path $Output "$Name/shaders"
         [void][IO.Directory]::CreateDirectory($shaderDirectory)
-        $helper = Join-Path $shaderDirectory 'hlsl_compile.exe'
+        $helper = Join-Path $Output 'hlsl_compile.exe'
         $rustc = Get-Command rustc -CommandType Application -TotalCount 1
         Push-Location -LiteralPath $PSScriptRoot
         try {
@@ -189,15 +189,12 @@ try {
         finally {
             Pop-Location
         }
-        $gameShaders = Join-Path $game 'shaders/fxc'
-        [void][IO.Directory]::CreateDirectory($gameShaders)
         foreach ($stage in 'vs', 'ps') {
             $shaderName = if ($StockShaderDebug -and $stage -eq 'ps') { 'terrain_debug_ps' } else { "terrain_$stage" }
             $shader = Join-Path $shaderDirectory "$shaderName.hlsl"
             $vcs = Join-Path $shaderDirectory "garryscape_${shaderName}30.vcs"
             & $helper $shader "${stage}_3_0" $shaderDirectory --vcs $vcs
             if ($LASTEXITCODE -ne 0) { throw "Stock shader compilation failed. Sources remain at $shaderDirectory." }
-            Copy-Item -LiteralPath $vcs -Destination $gameShaders
             $shaderFiles += $vcs
         }
     }
@@ -224,13 +221,40 @@ try {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($model))
         foreach ($suffix in $suffixes) { [IO.File]::Delete("$model$suffix") }
         [IO.File]::WriteAllText($log, '')
+        $gameInfo = Join-Path $game 'gameinfo.txt'
+        $gameShaders = Join-Path $game 'shaders/fxc'
+        $temporaryShaders = @()
         Push-Location -LiteralPath $source
         try {
+            [IO.File]::WriteAllText($gameInfo, @'
+"GameInfo"
+{
+"game" "Garryscape asset build"
+"FileSystem"
+{
+"SteamAppId" "4000"
+"SearchPaths"
+{
+"game" "|gameinfo_path|."
+}
+}
+}
+'@)
+            if ($shaderFiles.Count) { [void][IO.Directory]::CreateDirectory($gameShaders) }
+            foreach ($shaderFile in $shaderFiles) {
+                $temporaryShader = Join-Path $gameShaders ([IO.Path]::GetFileName($shaderFile))
+                $temporaryShaders += $temporaryShader
+                [IO.File]::Copy($shaderFile, $temporaryShader, $true)
+            }
             & $StudioMdl -game $game $qc 2>&1 | Tee-Object -LiteralPath $log
             if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $source" }
         }
         finally {
             Pop-Location
+            [IO.File]::Delete($gameInfo)
+            foreach ($temporaryShader in $temporaryShaders) {
+                if ([IO.File]::Exists($temporaryShader)) { [IO.File]::Delete($temporaryShader) }
+            }
         }
         foreach ($suffix in $required) {
             $asset = Get-Item -LiteralPath "$model$suffix" -ErrorAction SilentlyContinue

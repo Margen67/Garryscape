@@ -208,7 +208,7 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
         build.join(format!("preview/{id}.bin")),
         build.join(format!("preview/{id}.webp")),
         build.join("preview/open_in_blender.py"),
-        build.join(format!("source/garryscape/{name}/regions/{id}/model.qc")),
+        build.join("source/model.qc"),
         build.join(format!(
             "game/materials/models/garryscape/{name}/regions/{id}.vtf"
         )),
@@ -254,7 +254,7 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
             return Ok(false);
         }
     }
-    let source = build.join(format!("source/garryscape/{name}/regions/{id}"));
+    let source = build.join("source");
     let qc = fs::read_to_string(source.join("model.qc"))?;
     for line in qc.lines().filter(|l| l.starts_with("$body ")) {
         let file = line.split('"').nth(1).context("Invalid cached QC")?;

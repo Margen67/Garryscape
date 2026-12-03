@@ -75,7 +75,9 @@ Lumbridge's 1024×512 atlas. The launcher compiles the shaders using Microsoft's
 
 Shader sources and compiled files are shared across regions under
 `output/<namespace>/shaders`. Installed VCS files go in the addon's
-`shaders/fxc` directory, where GMod loads them.
+`shaders/fxc` directory, where GMod loads them. The compiler helper is built at
+`output/hlsl_compile.exe`. StudioMDL's gameinfo and shader staging copies are
+removed when compilation finishes.
 
 Use `-StockShaderDebug` in place of `-StockShader` to install a bright cyan and
 magenta checkerboard with yellow stripes. It uses a separate pixel shader that
@@ -99,12 +101,11 @@ output/2009scape/regions/50_50/
     50_50.webp
     open_in_blender.py
     ground_blending.json
-  source/garryscape/2009scape/regions/50_50/
+  source/
     model.qc
     reference_0.dmx ... reference_4.dmx
     compile.log
   game/
-    gameinfo.txt
     models/garryscape/2009scape/regions/50_50.{mdl,vvd,dx90.vtx,...}
     materials/models/garryscape/2009scape/regions/
       50_50.vtf

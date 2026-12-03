@@ -87,7 +87,7 @@ def validate(root: str | Path) -> None:
     assert manifest["collision"] is False
     assert manifest["textureCount"] == 1
     assert all(v > 0 for v in manifest["trianglesPerFloor"])
-    source = root / f"source/garryscape/{namespace}/regions/{region}"
+    source = root / "source"
     ids: set[str] = set()
     for path in sorted(source.glob("reference_*.dmx")):
         group = parse_dmx(path)

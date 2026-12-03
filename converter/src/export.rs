@@ -49,6 +49,37 @@ fn remove_generated_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Clean up files generated under the previous nested Source layout.
+fn remove_legacy_sources(source: &Path, namespace: &str, id: &str) -> Result<()> {
+    let legacy = source.join(format!("garryscape/{namespace}/regions/{id}"));
+    let entries = match fs::read_dir(&legacy) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let file = entry?;
+        let filename = file.file_name();
+        let name = filename.to_string_lossy();
+        if matches!(name.as_ref(), "model.qc" | "compile.log")
+            || name.starts_with("reference_") && name.ends_with(".dmx")
+        {
+            remove_generated_file(&file.path())?;
+        }
+    }
+    for directory in legacy
+        .ancestors()
+        .take_while(|&directory| directory != source)
+    {
+        match fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Write terrain previews, Source inputs, materials and the build manifest.
 #[allow(
     clippy::print_stdout,
@@ -78,12 +109,7 @@ pub(crate) fn write(
     id: &str,
     shader_mode: ShaderMode,
 ) -> Result<()> {
-    let source = root
-        .join("source")
-        .join("garryscape")
-        .join(namespace)
-        .join("regions")
-        .join(id);
+    let source = root.join("source");
     let materials = root
         .join("game/materials/models/garryscape")
         .join(namespace)
@@ -92,12 +118,18 @@ pub(crate) fn write(
     for p in [&source, &materials, &preview] {
         fs::create_dir_all(p)?;
     }
+    remove_legacy_sources(&source, namespace, id)?;
     write_webp(baked, &preview, id)?;
     gltf::write(baked, &preview, id)?;
     for obsolete in [
         preview.join(format!("{id}.png")),
         root.join("preview-atlas.png"),
         root.join("preview-encoding.json"),
+        root.join("game/gameinfo.txt"),
+        root.join("game/shaders/fxc/garryscape_terrain_vs30.vcs"),
+        root.join("game/shaders/fxc/garryscape_terrain_ps30.vcs"),
+        root.join("game/shaders/fxc/garryscape_terrain_debug_ps30.vcs"),
+        root.join("../../shaders/hlsl_compile.exe"),
     ] {
         remove_generated_file(&obsolete)?;
     }
@@ -143,7 +175,6 @@ pub(crate) fn write(
         }))?,
     )?;
     dmx::write(baked, &source, namespace, id, stock_shader)?;
-    fs::write(root.join("game/gameinfo.txt"),"\"GameInfo\"\n{\n\"game\" \"Garryscape asset build\"\n\"FileSystem\"\n{\n\"SteamAppId\" \"4000\"\n\"SearchPaths\"\n{\n\"game\" \"|gameinfo_path|.\"\n}\n}\n}\n")?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
