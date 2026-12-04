@@ -61,34 +61,6 @@ Coordinates are mandatory. `-Help` lists all options. The Rust CLI also supports
 target; an unsupported procedural texture operation produces an explicit error
 rather than silently substituting a texture.
 
-### Experimental stock shader
-
-```powershell
-./convert.ps1 regions 50 50 -StockShader
-```
-
-This mode uses GMod's built-in `screenspace_general` material with custom Shader
-Model 3 programs. It reuses the native VTF atlas and RT4 blend controls, including
-Lumbridge's 1024×512 atlas. The launcher compiles the shaders using Microsoft's
-`d3dcompiler_47.dll` and installs the resulting VCS files with the model. Set
-`GARRYSCAPE_D3DCOMPILER_DLL` if the DLL is installed at a different location.
-
-Shader sources and compiled files are shared across regions under
-`output/<namespace>/shaders`. Installed VCS files go in the addon's
-`shaders/fxc` directory, where GMod loads them. The compiler helper is built at
-`output/hlsl_compile.exe`. StudioMDL's gameinfo and shader staging copies are
-removed when compilation finishes.
-
-Use `-StockShaderDebug` in place of `-StockShader` to install a bright cyan and
-magenta checkerboard with yellow stripes. It uses a separate pixel shader that
-does not read the atlas or VMT constants.
-
-The stock shader reads the engine's `mat_forceaniso`, `mat_filtertextures`,
-and `mat_mipmaptextures` settings through material constants updated when
-the cvars change. The stock terrain entity enables depth writes around the
-opaque model draw. Water uses the translucent draw. Source model lighting,
-flashlight passes, and the blending toggle are available in EGSM mode.
-
 ## Output layout
 
 For `regions 50 50`, namespace `2009scape`:
@@ -108,7 +80,7 @@ output/2009scape/regions/50_50/
   game/
     models/garryscape/2009scape/regions/50_50.{mdl,vvd,dx90.vtx,...}
     materials/models/garryscape/2009scape/regions/
-      50_50.vtf
+      50_50_tex_*.vtf
       50_50_0.vmt ... 50_50_22.vmt
   manifest.json
   cache-crcs.json
@@ -135,77 +107,18 @@ replacement geometry, split triangles for UV seams, or rasterize terrain shapes
 and transitions into per-tile images. The coordinate conversion changes axes,
 uses a region-local origin, and applies `-Scale`.
 
-The single atlas contains native procedural texture images at their native
-64×64 or 128×128 resolution. Only byte-identical RGBA images of the same
-size are deduplicated. No image is enlarged, reduced, tinted, or given a border.
-Unused outer atlas space is cropped to power-of-two width and height independently.
-Transparent pixels inside each packed image are retained. Nothing is resized or
-padded, and mesh geometry and native texture mapping remain unchanged. The shader and Blender
-loader read per-region dimensions, including larger or rectangular atlases.
-Base floor colour modulation remains a material parameter; blended layer tints
-are stored with the interpolation controls. Normal VTF mipmaps retain the
-full-resolution base level. `NOLOD` prevents texture-detail/picmip reduction from
-corrupting the atlas control bytes; it does not disable mipmaps or the filtering
-convars.
+The game export uses Source's built-in `VertexLitGeneric` materials, so
+Source handles lighting, flashlights, depth and texture filtering. VTFs retain the
+native cache image sizes and repeat directly using the model's UVs. Materials
+reuse byte-identical textures and retain per-floor tint. Water uses a translucent
+material with the cache image and tint. The game materials use hard terrain
+transitions. The Blender preview still shows the RT4 blend masks using its
+compact WebP atlas. Previous shader experiments are kept in
+[archive/terrain-shaders](../archive/terrain-shaders).
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
-The native-image atlas is **1024×512**, about **2.67 MiB** as lossless RGBA8888
-with mipmaps, replacing the former 8192×8192 per-tile bake. The manifest records
-native image rectangles and CRCs so pixel preservation can be checked.
-
-The glTF preview requires `EXT_texture_webp`. The converter's built-in
-encoder uses maximum lossless compression and preserves RGB under fully
-transparent pixels. The Source VTF is produced separately.
-
-## Required model shader: EGSM
-
-Keeping one atlas while independently repeating each original image requires
-an atlas-aware material shader. Garryscape includes its Lua/HLSL shader source,
-using **[Akabenko's x86-64 EGSM module](https://github.com/Akabenko/EGSM)**.
-GShader's post-processing library alone does not supply this native model shader.
-
-Install EGSM using [its installation instructions](https://github.com/Akabenko/EGSM#how-to-install):
-place the module in `garrysmod/lua/bin`, install its shader support files, and
-load it from the menu realm as instructed by EGSM. Restart GMod afterward.
-The converter installs Garryscape's shader source alongside the addon; it does
-not download or distribute the external DLL or edit `menu.lua` automatically.
-
-The shaders register once on the client. Native Source entities handle drawing;
-there are no per-frame Lua model conversions or draw loops. The shader wraps
-UVs within each native image, including bilinear/trilinear filtering at image
-edges without neighboring atlas images bleeding in. Atlas-safe anisotropic
-sampling follows `mat_forceaniso` (up to 16x; 0/1 uses isotropic trilinear
-filtering). `mat_filtertextures 0` selects nearest texels, and
-`mat_mipmaptextures 0` samples mip level zero. These settings also affect
-textures sampled during blending. Changes update shader constants through convar callbacks, without
-per-frame Lua polling or asset recompilation. Higher settings cost more GPU
-texture samples. Source ambient lighting,
-dynamic lights, and flashlight support use EGSM's standard Source constants.
-The image is unchanged and the source UVs retain their original repeat frequency.
-
-**Windows/EGSM GPU execution still needs in-game verification.** The module is
-required for correct native-model atlas rendering; stock `VertexLitGeneric`
-does not independently repeat packed images. Missing EGSM produces a diagnostic.
-Ground blending uses RT4's underlay corner texture priorities, overlay blend
-flags, rotated shape extensions, and neighboring edge/corner masks. The Rust
-converter prepares compact, deduplicated triangle interpolation controls inside
-the same atlas; it does not rasterize terrain or resize the native images.
-The shader evaluates those controls only on blended triangles. Blender's loader
-uses shared analytic mask nodes for the same transitions.
-
-Toggle blending at **Utilities → Garryscape → Settings → Ground blending**, or
-with `garryscape_ground_blending 0/1`. It defaults to enabled, is saved on the
-client, and changes immediately without rebuilding. Source's single model UV
-channel carries the precomputed blend address and terrain layer; the shader
-recovers the native repeat coordinates from the unchanged local positions.
-The glTF preview retains native UVs and adds a separate terrain-control channel.
-No per-frame Lua calculation or cache decoding is needed.
-
-HD water animation, depth fog and
-the original RT4 lighting model are not
-recreated by this atlas shader. Cache water RGBA is retained rather than replaced
-with an invented alpha clamp. Underwater geometry is exported independently of
-that remaining water-rendering work.
+The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
+The manifest records native image rectangles and CRCs for verification.
 
 ### Blender preview
 
@@ -264,7 +177,6 @@ cargo clippy --locked --manifest-path converter/Cargo.toml --all-targets -- -D w
 python tests/validate_region.py output/2009scape/regions/50_50
 python tests/test_script.py
 python tests/test_preview.py  # optional liblua 5.3/5.4 for the lifecycle harness
-python tests/test_hlsl.py     # optional native Microsoft HLSL compiler harness
 ```
 
 CI checks GitHub Actions workflows with [actionlint](https://github.com/rhysd/actionlint).
@@ -332,24 +244,6 @@ Windows StudioMDL and in-game rendering must be checked on Windows. Automated
 script tests use POSIX fixtures with PowerShell and a fake compiler to verify orchestration, not to claim a real
 MDL compilation. The Lua harness checks map isolation, terrain spawning and
 cleanup, missing-model diagnostics, and deferred player placement with noclip.
-
-The Lua harness checks API wiring. To check shader compilation and register
-usage, build the Rust helper on Windows and point the Python harness at it:
-
-```powershell
-rustc --edition 2024 tests/hlsl_compile.rs -o "$env:TEMP/hlsl_compile.exe"
-$env:GARRYSCAPE_HLSL_COMPILER = "$env:TEMP/hlsl_compile.exe"
-$env:GARRYSCAPE_EGSM_INCLUDES = 'C:/path/to/EGSM/include_files'
-python tests/test_hlsl.py
-```
-
-The helper loads Microsoft's `d3dcompiler_47.dll`. Set
-`GARRYSCAPE_D3DCOMPILER_DLL` to use another location. It compiles all ten vertex
-and ten pixel variants using EGSM's default flags. On Linux, build for
-`x86_64-pc-windows-gnullvm` with LLVM MinGW and use a Wine launcher that passes
-Windows paths for the source file, includes directory, and DLL. Compiler DLLs, upstream headers, and
-compiled test output are external. Actual GPU rendering still requires an
-in-game check.
 
 ## References
 

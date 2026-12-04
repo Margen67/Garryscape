@@ -215,8 +215,6 @@ mod tests {
                 material: 0,
                 underwater: false,
                 layer: 0,
-                tile: [0, 0],
-                blend_address: 0,
             }],
             pixels: vec![
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 0,

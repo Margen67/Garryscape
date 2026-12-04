@@ -127,10 +127,6 @@ pub(crate) struct Triangle {
     pub underwater: bool,
     /// Surface plane or underwater plane identifier.
     pub layer: u8,
-    /// Tile coordinates within the decoded region.
-    pub tile: [u8; 2],
-    /// Tile address in the packed interpolation control grid.
-    pub blend_address: u32,
 }
 /// Shader parameters for one native terrain material.
 #[derive(Clone, serde::Serialize)]
@@ -549,11 +545,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         material,
                         underwater: uw,
                         layer: layer as u8,
-                        tile: [x as u8, y as u8],
-                        blend_address: {
-                            let a = controls[(layer * 64 + x as usize) * 64 + y as usize];
-                            u32::from(a[0]) + u32::from(a[1]) * 256 + u32::from(a[2]) * 65536
-                        },
                     });
                     if uw {
                         underwater_triangles += 1;

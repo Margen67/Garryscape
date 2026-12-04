@@ -35,7 +35,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--stock-shader | --stock-shader-debug] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -115,16 +115,7 @@ fn run() -> Result<()> {
     let mut scale = 0.68_f32;
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
-    let mut shader_mode = export::ShaderMode::Egsm;
     while let Some(arg) = args.next() {
-        if arg == "--stock-shader" {
-            shader_mode = export::ShaderMode::Stock;
-            continue;
-        }
-        if arg == "--stock-shader-debug" {
-            shader_mode = export::ShaderMode::Debug;
-            continue;
-        }
         if arg == "--rebuild" {
             rebuild = true;
             continue;
@@ -157,7 +148,7 @@ fn run() -> Result<()> {
     let id = format!("{x}_{y}");
     let build = output.join(&name).join("regions").join(&id);
     fs::create_dir_all(&build)?;
-    let fingerprint = fingerprint(&cache_path, scale, &name, x, y, shader_mode)?;
+    let fingerprint = fingerprint(&cache_path, scale, &name, x, y)?;
     let marker = build.join("complete.json");
     if !rebuild {
         if let Ok(bytes) = fs::read(&marker) {
@@ -178,7 +169,7 @@ fn run() -> Result<()> {
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
     let baked = region::build(&mut cache, &world, scale)?;
-    export::write(&baked, &build, &name, &id, shader_mode)?;
+    export::write(&baked, &build, &name, &id)?;
     fs::write(
         build.join("cache-crcs.json"),
         serde_json::to_vec_pretty(&cache.verified)?,
@@ -190,7 +181,7 @@ fn run() -> Result<()> {
         )?,
     )?;
     println!(
-        "Exported terrain {x}/{y}: one model, one {}x{}px texture, {} triangles; no collision",
+        "Exported terrain {x}/{y}: one model, {}x{}px Blender atlas, {} triangles; no collision",
         baked.width,
         baked.height,
         baked.triangles.len()
@@ -209,9 +200,6 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
         build.join(format!("preview/{id}.webp")),
         build.join("preview/open_in_blender.py"),
         build.join("source/model.qc"),
-        build.join(format!(
-            "game/materials/models/garryscape/{name}/regions/{id}.vtf"
-        )),
         build.join("manifest.json"),
     ] {
         if !path.is_file() {
@@ -220,24 +208,23 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(build.join("manifest.json"))?)?;
-    if manifest
-        .get("shaderModule")
-        .and_then(serde_json::Value::as_str)
-        == Some("screenspace_general")
-    {
-        let shaders = build
-            .parent()
-            .and_then(Path::parent)
-            .context("Missing namespace output directory")?
-            .join("shaders");
-        for shader_file in [
-            "terrain_vs.hlsl",
-            "terrain_ps.hlsl",
-            "terrain_debug_ps.hlsl",
-        ] {
-            if !shaders.join(shader_file).is_file() {
-                return Ok(false);
-            }
+    let Some(textures) = manifest
+        .get("sourceTextures")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    for texture_value in textures {
+        let texture = texture_value
+            .as_str()
+            .context("Invalid texture name in manifest")?;
+        if !build
+            .join(format!(
+                "game/materials/models/garryscape/{name}/regions/{texture}.vtf"
+            ))
+            .is_file()
+        {
+            return Ok(false);
         }
     }
     for i in 0..manifest
@@ -281,14 +268,7 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
 )]
-fn fingerprint(
-    root: &Path,
-    scale: f32,
-    name: &str,
-    x: u8,
-    y: u8,
-    shader_mode: export::ShaderMode,
-) -> Result<u32> {
+fn fingerprint(root: &Path, scale: f32, name: &str, x: u8, y: u8) -> Result<u32> {
     let root = if root.join("main_file_cache.dat2").is_file()
         || root.join("main_file_cache.dat2.dat").is_file()
     {
@@ -305,15 +285,7 @@ fn fingerprint(
     hash.update(&fs::read(std::env::current_exe()?)?);
     hash.update(&scale.to_bits().to_le_bytes());
     hash.update(name.as_bytes());
-    hash.update(&[
-        x,
-        y,
-        match shader_mode {
-            export::ShaderMode::Egsm => 0,
-            export::ShaderMode::Stock => 1,
-            export::ShaderMode::Debug => 2,
-        },
-    ]);
+    hash.update(&[x, y]);
     for file in files {
         let filename = file
             .file_name()

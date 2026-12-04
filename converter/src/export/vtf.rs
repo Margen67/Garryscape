@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lossless RGBA8888 VTF 7.4. Full mip chain, generated once offline.
-use crate::region::RegionMesh;
 use anyhow::{Context as _, Result};
 use std::{
     fs::File,
@@ -20,10 +19,10 @@ use std::{
     clippy::integer_division_remainder_used,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn write(baked: &RegionMesh, path: &Path) -> Result<()> {
+pub(crate) fn write(pixels: &[u8], dimensions: [usize; 2], path: &Path) -> Result<()> {
     let mut levels = vec![];
-    let (mut width, mut height) = (baked.width, baked.height);
-    let mut previous = &*baked.pixels;
+    let [mut width, mut height] = dimensions;
+    let mut previous = pixels;
     while width > 1 || height > 1 {
         let next = downsample(previous, width, height);
         levels.push(next);
@@ -36,12 +35,9 @@ pub(crate) fn write(baked: &RegionMesh, path: &Path) -> Result<()> {
     header[4..8].copy_from_slice(&7_u32.to_le_bytes());
     header[8..12].copy_from_slice(&4_u32.to_le_bytes());
     header[12..16].copy_from_slice(&88_u32.to_le_bytes());
-    header[16..18].copy_from_slice(&(baked.width as u16).to_le_bytes());
-    header[18..20].copy_from_slice(&(baked.height as u16).to_le_bytes());
-    // Control bytes share the albedo atlas. Texture-detail/picmip reduction
-    // would destroy them; NOLOD protects the base level without disabling mips.
-    let no_lod = if baked.blending.rect[2] > 0 { 0x200 } else { 0 };
-    header[20..24].copy_from_slice(&(0x2000_u32 | 8 | 4 | 2 | no_lod).to_le_bytes());
+    header[16..18].copy_from_slice(&(dimensions[0] as u16).to_le_bytes());
+    header[18..20].copy_from_slice(&(dimensions[1] as u16).to_le_bytes());
+    header[20..24].copy_from_slice(&(0x2000_u32 | 2).to_le_bytes());
     header[24..26].copy_from_slice(&1_u16.to_le_bytes());
     header[48..52].copy_from_slice(&1_f32.to_le_bytes());
     header[52..56].copy_from_slice(&0_u32.to_le_bytes());
@@ -57,7 +53,7 @@ pub(crate) fn write(baked: &RegionMesh, path: &Path) -> Result<()> {
     for level in levels.iter().rev() {
         output.write_all(level)?;
     }
-    output.write_all(&baked.pixels)?;
+    output.write_all(pixels)?;
     output.flush()?;
     Ok(())
 }

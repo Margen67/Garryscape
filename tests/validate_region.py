@@ -71,6 +71,34 @@ def parse_dmx(path: Path) -> set[str]:
     return set(elements)
 
 
+def validate_vtf(path: Path) -> tuple[int, int, int]:
+    """Validate the header, mip chain and repeating sampling flags.
+
+    Returns:
+        Width, height and CRC32 of the original pixels.
+
+    """
+    data = path.read_bytes()
+    assert data[:4] == b"VTF\0"
+    assert struct.unpack_from("<II", data, 4) == (7, 4)
+    (header_size,) = struct.unpack_from("<I", data, 12)
+    assert header_size == 88
+    width, height = struct.unpack_from("<HH", data, 16)
+    assert width >= 1
+    assert height >= 1
+    assert width & (width - 1) == height & (height - 1) == 0
+    (flags,) = struct.unpack_from("<I", data, 20)
+    assert flags & 0x0C == 0, "native textures need repeating UVs"
+    assert struct.unpack_from("<I", data, 68) == (1,)
+    assert data[80:84] == b"\x30\x00\x00\x00"
+    assert struct.unpack_from("<I", data, 84) == (header_size,)
+    assert data[56] == max(width, height).bit_length()
+    assert len(data) == header_size + sum(
+        4 * max(width >> i, 1) * max(height >> i, 1) for i in range(data[56])
+    )
+    return width, height, zlib.crc32(data[-width * height * 4 :])
+
+
 def validate(root: str | Path) -> None:
     """Validate a converted region against its manifest and format invariants.
 
@@ -85,7 +113,6 @@ def validate(root: str | Path) -> None:
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
     assert manifest["collision"] is False
-    assert manifest["textureCount"] == 1
     assert all(v > 0 for v in manifest["trianglesPerFloor"])
     source = root / "source"
     ids: set[str] = set()
@@ -100,106 +127,29 @@ def validate(root: str | Path) -> None:
         list(source.glob("reference_*.dmx"))
     )
     materials = root / f"game/materials/models/garryscape/{namespace}/regions"
-    textures = list(materials.glob("*.vtf"))
-    assert len(textures) == 1
-    with textures[0].open("rb") as stream:
-        header = stream.read(88)
-    assert header[:4] == b"VTF\0"
-    assert struct.unpack_from("<II", header, 4) == (7, 4)
-    (header_size,) = struct.unpack_from("<I", header, 12)
-    assert header_size == 88
-    assert struct.unpack_from("<I", header, 68) == (1,)
-    assert header[80:84] == b"\x30\x00\x00\x00"
-    (image_offset,) = struct.unpack_from("<I", header, 84)
-    assert image_offset == header_size
-    width, height = struct.unpack_from("<HH", header, 16)
-    assert (width, height) == (manifest["atlasWidth"], manifest["atlasHeight"])
-    assert width >= 2
-    assert height >= 2
-    assert width & (width - 1) == height & (height - 1) == 0
-    assert header[56] == max(width, height).bit_length()
-    assert textures[0].stat().st_size == image_offset + sum(
-        4 * max(width >> i, 1) * max(height >> i, 1) for i in range(header[56])
-    )
-    base = textures[0].read_bytes()[-width * height * 4 :]
-    for image in manifest["atlasImages"]:
-        x, y, w, h = image["rect"]
-        raw = b"".join(
-            base[((y + j) * width + x) * 4 : ((y + j) * width + x + w) * 4] for j in range(h)
-        )
-        assert zlib.crc32(raw) == image["crc"], "native atlas image pixels changed"
-    assert struct.unpack_from("<I", header, 20)[0] & 0x200, "control data needs NOLOD protection"
-    blend = manifest["groundBlending"]
-    cx, cy, side, _ = blend["rect"]
-
-    def control(index: int) -> tuple[int, ...]:
-        assert 0 <= index < side * side
-        offset = ((cy + index // side) * width + cx + index % side) * 4
-        return tuple(base[offset : offset + 4])
-
-    def address(pixel: tuple[int, ...]) -> int:
-        return pixel[0] + 256 * pixel[1] + 65536 * pixel[2]
-
-    # EGSM uses sRGB reads for the albedo sampler. The shader restores encoded
-    # control bytes before interpreting addresses, masks and descriptor fields.
-    for byte in range(256):
-        encoded = byte / 255
-        linear = encoded / 12.92 if encoded <= 0.04045 else ((encoded + 0.055) / 1.055) ** 2.4
-        restored = linear * 12.92 if linear <= 0.0031308 else 1.055 * linear ** (1 / 2.4) - 0.055
-        assert round(restored * 255) == byte
-    checked: set[int] = set()
-    for cell, plan in enumerate(blend["grid"]):
-        pointer = address(control(cell))
-        if plan == 0:
-            assert pointer == 0
-            continue
-        if pointer in checked:
-            continue
-        checked.add(pointer)
-        layers = blend["plans"][plan]
-        assert control(pointer)[0] == len(layers)
-        pointer += 1
-        for layer in layers:
-            header = control(pointer)
-            pointer += 1
-            assert header[3] == len(layer["triangles"])
-            descriptor = address(header)
-            assert control(descriptor + 4)[0] + 256 * control(descriptor + 4)[1] > 0
-            for triangle in layer["triangles"]:
-                for vertex in triangle:
-                    assert control(pointer)[:3] == tuple(vertex)
-                    pointer += 1
-    assert checked, "no ground blending controls exported"
-    for path in materials.glob("*.vmt"):
-        vmt = path.read_text()
-        assert "\n\n" not in vmt
+    source_textures = {
+        name: validate_vtf(materials / f"{name}.vtf") for name in manifest["sourceTextures"]
+    }
+    assert len(source_textures) == manifest["textureCount"]
+    image_checksums = {tuple(image["rect"]): image["crc"] for image in manifest["atlasImages"]}
+    white_checksum = zlib.crc32(bytes([255] * 4))
+    for index, surface in enumerate(manifest["materials"]):
+        vmt = (materials / f"{region}_{index}.vmt").read_text()
+        assert vmt.startswith('"VertexLitGeneric"\n')
         assert vmt.endswith("}\n")
+        assert "\n\n" not in vmt
         assert "$surfaceprop" not in vmt
-        assert f'models/garryscape/{namespace}/regions/{region}"' in vmt
-        if manifest["shaderModule"] == "screenspace_general":
-            assert vmt.startswith('"screenspace_general"\n')
-            shader = "terrain_debug_ps30" if manifest.get("shaderDebug") else "terrain_ps30"
-            assert f'"$pixshader" "garryscape_{shader}"' in vmt
-            assert '"$vertexshader" "garryscape_terrain_vs30"' in vmt
-            assert f'"$c2_x" "{width}"' in vmt
-            assert f'"$c2_y" "{height}"' in vmt
-            constants = dict(re.findall(r'"(\$c\d_[xyzw])" "([^"]+)"', vmt))
-            region_x, region_y = map(int, region.split("_"))
-            assert int(constants["$c3_w"]) == region_x + 256 * region_y
-            assert math.isclose(
-                float(constants["$c2_w"]), manifest["regionMapping"][0], rel_tol=1e-7
-            )
-            control_x, control_y, _, _ = manifest["groundBlending"]["rect"]
-            packed_y, packed_x = divmod(int(constants["$c2_z"]), 2048)
-            assert (packed_x * 4, packed_y * 4) == (control_x, control_y)
-            assert all(not key.startswith("$c4_") for key in constants)
-            assert f'"$texture1" "models/garryscape/{namespace}/regions/{region}"' in vmt
-            assert '"$linearread_texture1" "1"' in vmt
-            assert "EGSMShader" not in vmt
-        else:
-            assert manifest["shaderModule"] == "EGSM"
-            assert vmt.startswith('"VertexLitGeneric"\n')
-            assert f'"$atlasdimensions" "[{width} {height} 0 0]"' in vmt
+        match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
+        assert match
+        texture_path = Path(match[1])
+        assert texture_path.parent.as_posix() == f"models/garryscape/{namespace}/regions"
+        rect = tuple(surface["rect"])
+        expected = (*rect[2:], image_checksums[rect]) if rect[2] else (1, 1, white_checksum)
+        assert source_textures[texture_path.name] == expected
+    blend = manifest["groundBlending"]
+    assert any(blend["grid"]), "no ground blending plans exported for Blender"
+    assert max(blend["grid"]) < len(blend["plans"])
+    width, height = manifest["atlasWidth"], manifest["atlasHeight"]
     folder = root / "preview"
     doc = json.loads((folder / f"{region}.gltf").read_text())
     assert doc["asset"]["version"] == "2.0"
@@ -275,7 +225,7 @@ def validate(root: str | Path) -> None:
         cross_y = ab[2] * ac[0] - ab[0] * ac[2]
         assert cross_y > 0, "backface or degenerate terrain face"
     print(  # ruff: ignore[print]
-        f"PASS: {count} triangles, four floors, one texture,",
+        f"PASS: {count} triangles, four floors, native textures,",
         "valid DMX graph/mips/winding, no collision",
     )
 

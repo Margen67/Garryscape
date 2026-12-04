@@ -51,14 +51,6 @@ class Preview(unittest.TestCase):
         """Check terrain spawning, cleanup, and player placement."""
         self.run_lua("tests/test_preview.lua")
 
-    def test_utilities_panel(self) -> None:
-        """Check the ground blending toggle in Utilities."""
-        self.run_lua("tests/test_utilities.lua")
-
-    def test_native_shader_setup(self) -> None:
-        """Check native atlas shader registration and parameters."""
-        self.run_lua("tests/test_atlas_shader.lua")
-
 
 if __name__ == "__main__":
     _ = unittest.main()

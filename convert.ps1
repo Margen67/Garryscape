@@ -14,8 +14,6 @@ param(
     [string]$Addon = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape',
     [switch]$PreviewOnly,
     [switch]$Rebuild,
-    [switch]$StockShader,
-    [switch]$StockShaderDebug,
     [Alias('h')][switch]$Help
 )
 
@@ -64,8 +62,6 @@ Usage: ./convert.ps1 regions X Y [options]
   -Addon PATH       Compiled model and material destination
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
   -Rebuild          Regenerate converted assets
-  -StockShader      Try stock screenspace_general for atlas rendering
-  -StockShaderDebug  Install a neon shader diagnostic without sampling the atlas
 Only terrain is implemented. Region coordinates are required. No collision.
 '@
     exit 0
@@ -132,13 +128,6 @@ try {
     $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
     $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--name', $Name, '--output', $Output)
     if ($Rebuild) { $converterArgs += '--rebuild' }
-    if ($StockShaderDebug) {
-        $StockShader = $true
-        $converterArgs += '--stock-shader-debug'
-    }
-    elseif ($StockShader) {
-        $converterArgs += '--stock-shader'
-    }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
 
@@ -175,30 +164,6 @@ try {
     "Addon destination: $Addon"
     $source = Join-Path $build 'source'
     $game = Join-Path $build 'game'
-    $shaderFiles = @()
-    if ($StockShader) {
-        $shaderDirectory = Join-Path $Output "$Name/shaders"
-        [void][IO.Directory]::CreateDirectory($shaderDirectory)
-        $helper = Join-Path $Output 'hlsl_compile.exe'
-        $rustc = Get-Command rustc -CommandType Application -TotalCount 1
-        Push-Location -LiteralPath $PSScriptRoot
-        try {
-            & $rustc.Source --edition 2024 -D warnings (Join-Path $PSScriptRoot 'tests/hlsl_compile.rs') -o $helper
-            if ($LASTEXITCODE -ne 0) { throw "Shader compiler helper build failed (exit $LASTEXITCODE)." }
-        }
-        finally {
-            Pop-Location
-        }
-        foreach ($stage in 'vs', 'ps') {
-            $shaderName = if ($StockShaderDebug -and $stage -eq 'ps') { 'terrain_debug_ps' } else { "terrain_$stage" }
-            $shader = Join-Path $shaderDirectory "$shaderName.hlsl"
-            $vcs = Join-Path $shaderDirectory "garryscape_${shaderName}30.vcs"
-            & $helper $shader "${stage}_3_0" $shaderDirectory --vcs $vcs
-            if ($LASTEXITCODE -ne 0) { throw "Stock shader compilation failed. Sources remain at $shaderDirectory." }
-            $shaderFiles += $vcs
-        }
-    }
-
     $model = Join-Path $game "models/garryscape/$region"
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.dx80.vtx', '.sw.vtx'
@@ -222,8 +187,6 @@ try {
         foreach ($suffix in $suffixes) { [IO.File]::Delete("$model$suffix") }
         [IO.File]::WriteAllText($log, '')
         $gameInfo = Join-Path $game 'gameinfo.txt'
-        $gameShaders = Join-Path $game 'shaders/fxc'
-        $temporaryShaders = @()
         Push-Location -LiteralPath $source
         try {
             [IO.File]::WriteAllText($gameInfo, @'
@@ -240,21 +203,12 @@ try {
 }
 }
 '@)
-            if ($shaderFiles.Count) { [void][IO.Directory]::CreateDirectory($gameShaders) }
-            foreach ($shaderFile in $shaderFiles) {
-                $temporaryShader = Join-Path $gameShaders ([IO.Path]::GetFileName($shaderFile))
-                $temporaryShaders += $temporaryShader
-                [IO.File]::Copy($shaderFile, $temporaryShader, $true)
-            }
             & $StudioMdl -game $game $qc 2>&1 | Tee-Object -LiteralPath $log
             if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $source" }
         }
         finally {
             Pop-Location
             [IO.File]::Delete($gameInfo)
-            foreach ($temporaryShader in $temporaryShaders) {
-                if ([IO.File]::Exists($temporaryShader)) { [IO.File]::Delete($temporaryShader) }
-            }
         }
         foreach ($suffix in $required) {
             $asset = Get-Item -LiteralPath "$model$suffix" -ErrorAction SilentlyContinue
@@ -282,29 +236,18 @@ try {
             }
         }
         $materials = "materials/models/garryscape/$Name/regions"
-        Copy-Asset (Join-Path $game "$materials/$id.vtf") (Join-Path $staged "$materials/$id.vtf")
+        $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
+        foreach ($texture in $manifest.sourceTextures) {
+            Copy-Asset (Join-Path $game "$materials/$texture.vtf") (Join-Path $staged "$materials/$texture.vtf")
+        }
         $vmts = @(Get-ChildItem -LiteralPath (Join-Path $game $materials) -Filter "${id}_*.vmt" -File)
         if (!$vmts.Count) { throw "No VMTs were generated for region $id." }
         foreach ($vmt in $vmts) {
             Copy-Asset $vmt.FullName (Join-Path $staged "$materials/$($vmt.Name)")
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
-        $luaFiles = @(
-            'autorun/server/garryscape_preview.lua'
-            'autorun/client/garryscape_utilities.lua'
-            'autorun/client/garryscape_shader.lua'
-            'garryscape/atlas_shader.lua'
-        )
-        if ($StockShader) {
-            $luaFiles = @($luaFiles | Where-Object { $_ -notlike 'autorun/client/*' })
-            $luaFiles += 'entities/garryscape_stock_terrain.lua'
-        }
-        foreach ($shaderFile in $shaderFiles) {
-            Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
-        }
-        foreach ($lua in $luaFiles) {
-            Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/lua/$lua") (Join-Path $staged "lua/$lua")
-        }
+        $lua = 'lua/autorun/server/garryscape_preview.lua'
+        Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')
         if (Test-Path -LiteralPath $Addon) { Remove-Item -LiteralPath $Addon -Recurse -Force }
         [IO.Directory]::Move($staged, $Addon)
@@ -314,7 +257,6 @@ try {
     }
     "Installed compiled region and preview Lua in $Addon"
     'Sources, glTF and compile.log remain in the output directory.'
-    if (!$StockShader) { 'The atlas materials require EGSM on the game client. See .github/README.md.' }
 }
 catch {
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")

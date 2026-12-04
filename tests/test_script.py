@@ -27,8 +27,9 @@ preview=b/'preview';preview.mkdir(exist_ok=True)
 (preview/f'{key}.webp').write_bytes(b'atlas')
 (preview/f'{key}.gltf').write_text('{}')
 m=b/'game/materials/models/garryscape'/ns/'regions';m.mkdir(parents=True,exist_ok=True)
-(m/f'{key}_0.vmt').write_text('material');(m/f'{key}.vtf').write_text('texture')
-(b/'manifest.json').write_text(json.dumps({'model':f'models/garryscape/{ns}/regions/{key}.mdl'}))
+(m/f'{key}_0.vmt').write_text('material');(m/f'{key}_tex_0.vtf').write_text('texture')
+model=f'models/garryscape/{ns}/regions/{key}.mdl'
+(b/'manifest.json').write_text(json.dumps({'model':model, 'sourceTextures':[f'{key}_tex_0']}))
 (b/'complete.json').write_text('fingerprint')
 """
 COMPILER = """#!/usr/bin/env python3
@@ -79,25 +80,6 @@ class Script(unittest.TestCase):
         _ = shutil.copy(
             REPO / "addons/garryscape/lua/autorun/server/garryscape_preview.lua",
             self.repo / "addons/garryscape/lua/autorun/server",
-        )
-        (self.repo / "addons/garryscape/lua/autorun/client").mkdir(parents=True)
-        (self.repo / "addons/garryscape/lua/garryscape").mkdir(parents=True)
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/autorun/client/garryscape_utilities.lua",
-            self.repo / "addons/garryscape/lua/autorun/client",
-        )
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/autorun/client/garryscape_shader.lua",
-            self.repo / "addons/garryscape/lua/autorun/client",
-        )
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/garryscape/atlas_shader.lua",
-            self.repo / "addons/garryscape/lua/garryscape",
-        )
-        (self.repo / "addons/garryscape/lua/entities").mkdir()
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/entities/garryscape_stock_terrain.lua",
-            self.repo / "addons/garryscape/lua/entities",
         )
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
@@ -196,9 +178,6 @@ exit 0
             )
         )
         self.assertTrue((self.addon / "lua/autorun/server/garryscape_preview.lua").is_file())
-        self.assertTrue((self.addon / "lua/autorun/client/garryscape_shader.lua").is_file())
-        self.assertTrue((self.addon / "lua/autorun/client/garryscape_utilities.lua").is_file())
-        self.assertTrue((self.addon / "lua/garryscape/atlas_shader.lua").is_file())
 
     def test_default_installs_under_garrysmod_directory(self) -> None:
         """Resolve the default addon destination beneath garrysmod."""
@@ -229,7 +208,7 @@ exit $LASTEXITCODE""",
         addon = game / "garrysmod/addons/garryscape"
         self.assertTrue((addon / "models/garryscape/2009scape/regions/50_50.mdl").is_file())
         self.assertTrue(
-            (addon / "materials/models/garryscape/2009scape/regions/50_50.vtf").is_file()
+            (addon / "materials/models/garryscape/2009scape/regions/50_50_tex_0.vtf").is_file()
         )
         self.assertTrue((addon / "lua/autorun/server/garryscape_preview.lua").is_file())
         self.assertFalse((game / "addons/garryscape").exists())
@@ -287,42 +266,6 @@ exit $LASTEXITCODE""",
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("would delete source", r.stderr)
         self.assertTrue((self.repo / "convert.ps1").is_file())
-
-    def test_stock_shaders_install_without_egsm_loader(self) -> None:
-        """Install both compiled stock stages and omit the EGSM autorun loader."""
-        self.exe(
-            self.bin / "rustc",
-            r"""#!/usr/bin/env python3
-import pathlib, sys
-helper = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-helper.write_text(
-    "#!/usr/bin/env python3\n"
-    "import pathlib, sys\n"
-    "pathlib.Path(sys.argv[-1]).write_text(sys.argv[2])\n"
-)
-helper.chmod(0o755)
-""",
-        )
-        for mode, pixel in [
-            ("-StockShader", "garryscape_terrain_ps30.vcs"),
-            ("-StockShaderDebug", "garryscape_terrain_debug_ps30.vcs"),
-        ]:
-            with self.subTest(mode=mode):
-                result = self.run_script(mode)
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                shaders = self.addon / "shaders/fxc"
-                self.assertEqual((shaders / "garryscape_terrain_vs30.vcs").read_text(), "vs_3_0")
-                self.assertEqual((shaders / pixel).read_text(), "ps_3_0")
-                shared = self.path / "relative output/2009scape/shaders"
-                self.assertEqual((shared / pixel).read_text(), "ps_3_0")
-                self.assertTrue((self.path / "relative output/hlsl_compile.exe").is_file())
-                game = shared.parent / "regions/50_50/game"
-                self.assertFalse((game / "gameinfo.txt").exists())
-                self.assertFalse(list((game / "shaders").rglob("*.vcs")))
-                self.assertFalse((self.addon / "lua/autorun/client/garryscape_shader.lua").exists())
-                self.assertTrue(
-                    (self.addon / "lua/entities/garryscape_stock_terrain.lua").is_file()
-                )
 
     def test_preview_does_not_compile_or_install(self) -> None:
         """Export the preview without running StudioMDL or installing the addon."""
