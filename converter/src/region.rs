@@ -125,8 +125,6 @@ pub(crate) struct Triangle {
     pub material: usize,
     /// Whether this triangle belongs to the underwater map group.
     pub underwater: bool,
-    /// Surface plane or underwater plane identifier.
-    pub layer: u8,
 }
 /// Shader parameters for one native terrain material.
 #[derive(Clone, serde::Serialize)]
@@ -544,7 +542,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         water,
                         material,
                         underwater: uw,
-                        layer: layer as u8,
                     });
                     if uw {
                         underwater_triangles += 1;

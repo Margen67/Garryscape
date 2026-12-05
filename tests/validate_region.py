@@ -147,7 +147,7 @@ def validate(root: str | Path) -> None:
         expected = (*rect[2:], image_checksums[rect]) if rect[2] else (1, 1, white_checksum)
         assert source_textures[texture_path.name] == expected
     blend = manifest["groundBlending"]
-    assert any(blend["grid"]), "no ground blending plans exported for Blender"
+    assert any(blend["grid"]), "no decoded ground blending plans"
     assert max(blend["grid"]) < len(blend["plans"])
     width, height = manifest["atlasWidth"], manifest["atlasHeight"]
     folder = root / "preview"
@@ -157,20 +157,45 @@ def validate(root: str | Path) -> None:
     assert doc["buffers"][0]["uri"] == f"{region}.bin"
     buffer = (folder / doc["buffers"][0]["uri"]).read_bytes()
     assert len(buffer) == doc["buffers"][0]["byteLength"]
-    assert len(doc["textures"]) == len(doc["meshes"]) == 1
-    texture = doc["textures"][0]
+    assert len(doc["meshes"]) == 1
+    assert len(doc["textures"]) == len(doc["images"]) == len(source_textures)
     webp_extension = "EXT_texture_webp"
-    assert "source" not in texture
     assert webp_extension in doc["extensionsUsed"]
     assert webp_extension in doc["extensionsRequired"]
-    assert texture["extensions"][webp_extension]["source"] == 0
-    assert doc["images"] == [{"uri": f"{region}.webp"}]
-    webp = (folder / f"{region}.webp").read_bytes()
-    assert webp[:4] == b"RIFF"
-    assert webp[8:16] == b"WEBPVP8L"
-    assert webp[20] == 0x2F
-    (dimensions,) = struct.unpack_from("<I", webp, 21)
-    assert ((dimensions & 0x3FFF) + 1, (dimensions >> 14 & 0x3FFF) + 1) == (width, height)
+    sampler = doc["samplers"][0]
+    assert sampler["wrapS"] == sampler["wrapT"] == 10497
+    for material in doc["materials"]:
+        name = material["name"]
+        surface = manifest["materials"][int(name.rsplit("_", 1)[1])]
+        pbr = material["pbrMetallicRoughness"]
+        assert pbr["baseColorFactor"] == [
+            *surface["tint"][:3],
+            surface["tint"][3] if surface["water"] else 1,
+        ]
+        texture = doc["textures"][pbr["baseColorTexture"]["index"]]
+        assert "source" not in texture
+        image = doc["images"][texture["extensions"][webp_extension]["source"]]
+        base = Path(image["uri"]).stem
+        vmt = (materials / f"{name}.vmt").read_text()
+        assert f'/{base}"' in vmt
+        webp = (folder / image["uri"]).read_bytes()
+        assert webp[:4] == b"RIFF"
+        # WebP can store pixels directly in VP8L or place an extended header first.
+        assert webp[8:12] == b"WEBP"
+        if webp[12:16] == b"VP8L":
+            assert webp[20] == 0x2F
+            (dimensions,) = struct.unpack_from("<I", webp, 21)
+            assert ((dimensions & 0x3FFF) + 1, (dimensions >> 14 & 0x3FFF) + 1) == (
+                source_textures[base][:2]
+            )
+        else:
+            assert webp[12:16] == b"VP8X"
+            assert (
+                tuple(
+                    int.from_bytes(webp[offset : offset + 3], "little") + 1 for offset in (24, 27)
+                )
+                == source_textures[base][:2]
+            )
     assert not (folder / f"{region}.png").exists()
     assert all(not material["doubleSided"] for material in doc["materials"])
     count = sum(
@@ -214,7 +239,7 @@ def validate(root: str | Path) -> None:
             heights = [v[1] for v in vertices if abs(v[0] - px) < 1e-5 and abs(v[2] - pz) < 1e-5]
             assert heights, f"no shoreline vertices at {x}/{y}"
             assert all(abs(h) < 1e-5 for h in heights), f"shoreline gap at {x}/{y}: {heights}"
-    assert all("TEXCOORD_1" in p["attributes"] for p in doc["meshes"][0]["primitives"])
+    assert all("TEXCOORD_1" not in p["attributes"] for p in doc["meshes"][0]["primitives"])
     normals = array(1, 3)
     assert all(all(math.isfinite(v) for v in a) for a in vertices + normals)
     assert all(abs(sum(v * v for v in n) - 1) < 1e-5 for n in normals)

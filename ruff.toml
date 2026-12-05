@@ -4,7 +4,7 @@ line-length = 100
 
 [per-file-target-version]
 # Official Blender 4.3 builds embed Python 3.11.
-"tools/preview_atlas.py" = "py311"
+"tools/open_in_blender.py" = "py311"
 
 [lint]
 select = ["ALL"]
@@ -28,4 +28,4 @@ notice-rgx = '# SPDX-License-Identifier: AGPL-3\.0-or-later'
     "too-many-branches", "too-many-locals", "too-many-statements",
 ]
 # Blender runs this file as a standalone script with no package around it.
-"tools/preview_atlas.py" = ["implicit-namespace-package"]
+"tools/open_in_blender.py" = ["implicit-namespace-package"]

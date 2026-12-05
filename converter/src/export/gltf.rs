@@ -70,7 +70,13 @@ fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     clippy::suboptimal_flops,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn write(baked: &RegionMesh, path: &Path, id: &str) -> Result<()> {
+pub(crate) fn write(
+    baked: &RegionMesh,
+    path: &Path,
+    id: &str,
+    texture_names: &[String],
+    material_textures: &[usize],
+) -> Result<()> {
     let mut bin = vec![];
     let mut views = vec![];
     let vertices = baked
@@ -106,24 +112,6 @@ pub(crate) fn write(baked: &RegionMesh, path: &Path, id: &str) -> Result<()> {
         &floats(vertices.iter().flat_map(|v| v.uv)),
         Some(34962),
     );
-    // A separate preview-only UV channel carries local terrain coordinates and
-    // layer. Original repeat UVs remain untouched in TEXCOORD_0.
-    let terrain = view(
-        &mut bin,
-        &mut views,
-        &floats(baked.triangles.iter().flat_map(|t| {
-            t.vertices
-                .map(|v| {
-                    [
-                        (v.pos[0] * baked.mapping[0] + 4096.) / 128.,
-                        (v.pos[1] * baked.mapping[0] + 4096.) / 128. + f32::from(t.layer) * 128.,
-                    ]
-                })
-                .into_iter()
-                .flatten()
-        })),
-        Some(34962),
-    );
     let min = [
         baked.bounds[0][0] * 0.0254,
         baked.bounds[0][2] * 0.0254,
@@ -139,12 +127,10 @@ pub(crate) fn write(baked: &RegionMesh, path: &Path, id: &str) -> Result<()> {
         json!({"bufferView":normal,"componentType":5_126_i32,"count":vertices.len(),"type":"VEC3"}),
         json!({"bufferView":uv,"componentType":5_126_i32,"count":vertices.len(),"type":"VEC2"}),
     ];
-    accessors.push(
-        json!({"bufferView":terrain,"componentType":5_126_i32,"count":vertices.len(),"type":"VEC2"}),
-    );
     let mut primitives = vec![];
     let mut materials = vec![];
-    for (material, surface) in baked.materials.iter().enumerate() {
+    for (material, (surface, &binding)) in baked.materials.iter().zip(material_textures).enumerate()
+    {
         let water = surface.water;
         let indices = baked
             .triangles
@@ -165,20 +151,23 @@ pub(crate) fn write(baked: &RegionMesh, path: &Path, id: &str) -> Result<()> {
         accessors.push(
             json!({"bufferView":index,"componentType":5_125_i32,"count":indices.len(),"type":"SCALAR"}),
         );
-        let pbr = if surface.texture >= 0_i32 {
-            json!({"baseColorTexture":{"index":0_i32},"baseColorFactor":surface.tint,"metallicFactor":0_i32,"roughnessFactor":1_i32})
-        } else {
-            json!({"baseColorFactor":surface.tint,"metallicFactor":0_i32,"roughnessFactor":1_i32})
-        };
-        materials.push(json!({"name":format!("{id}_{material}"),"pbrMetallicRoughness":pbr,"alphaMode":if water {"BLEND"}else{"OPAQUE"},"doubleSided":false,
-            "extras":{"garryscapeAtlas":{"rect":surface.rect,"atlasWidth":baked.width,"atlasHeight":baked.height,"nativeTexture":surface.texture,"requiresAtlasWrap":true,"binding":material}}}));
-        primitives.push(json!({"attributes":{"POSITION":0_i32,"NORMAL":1_i32,"TEXCOORD_0":2_i32,"TEXCOORD_1":3_i32},"indices":accessor,"material":material,"mode":4_i32}));
+        let [red, green, blue, opacity] = surface.tint;
+        let tint = [red, green, blue, if water { opacity } else { 1. }];
+        let pbr = json!({"baseColorTexture":{"index":binding},"baseColorFactor":tint,"metallicFactor":0_i32,"roughnessFactor":1_i32});
+        materials.push(json!({"name":format!("{id}_{material}"),"pbrMetallicRoughness":pbr,"alphaMode":if water {"BLEND"}else{"OPAQUE"},"doubleSided":false,"extensions":{"KHR_materials_specular":{"specularFactor":0_i32}}}));
+        primitives.push(json!({"attributes":{"POSITION":0_i32,"NORMAL":1_i32,"TEXCOORD_0":2_i32},"indices":accessor,"material":materials.len() - 1,"mode":4_i32}));
     }
     pad(&mut bin, 0);
     fs::create_dir_all(path)?;
     let buffer_name = format!("{id}.bin");
-    let image_name = format!("{id}.webp");
-    let document = json!({"asset":{"version":"2.0","generator":"Garryscape offline converter"},"scene":0_i32,"scenes":[{"nodes":[0_i32]}],"nodes":[{"name":"terrain","mesh":0_i32}],"meshes":[{"name":"region","primitives":primitives}],"materials":materials,"extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"textures":[{"sampler":0_i32,"extensions":{"EXT_texture_webp":{"source":0_i32}}}],"samplers":[{"magFilter":9_729_i32,"minFilter":9_987_i32,"wrapS":33_071_i32,"wrapT":33_071_i32}],"images":[{"uri":image_name}],"buffers":[{"uri":buffer_name,"byteLength":bin.len()}],"bufferViews":views,"accessors":accessors});
+    let images = texture_names
+        .iter()
+        .map(|name| json!({"uri":format!("{name}.webp")}))
+        .collect::<Vec<_>>();
+    let textures = (0..images.len())
+        .map(|source| json!({"sampler":0_i32,"extensions":{"EXT_texture_webp":{"source":source}}}))
+        .collect::<Vec<_>>();
+    let document = json!({"asset":{"version":"2.0","generator":"Garryscape offline converter"},"scene":0_i32,"scenes":[{"nodes":[0_i32]}],"nodes":[{"name":"terrain","mesh":0_i32}],"meshes":[{"name":"region","primitives":primitives}],"materials":materials,"extensionsUsed":["EXT_texture_webp","KHR_materials_specular"],"extensionsRequired":["EXT_texture_webp"],"textures":textures,"samplers":[{"magFilter":9_729_i32,"minFilter":9_987_i32,"wrapS":10_497_i32,"wrapT":10_497_i32}],"images":images,"buffers":[{"uri":buffer_name,"byteLength":bin.len()}],"bufferViews":views,"accessors":accessors});
     fs::write(path.join(&buffer_name), bin)?;
     fs::write(
         path.join(format!("{id}.gltf")),
@@ -201,7 +190,7 @@ mod tests {
         clippy::absolute_paths,
         reason = "qualified names identify the format or IO operation directly"
     )]
-    fn preview_requires_its_external_webp_atlas() {
+    fn preview_uses_external_repeating_webp() {
         let positions = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
         let vertices = positions.map(|pos| Vertex {
             pos,
@@ -214,7 +203,6 @@ mod tests {
                 water: false,
                 material: 0,
                 underwater: false,
-                layer: 0,
             }],
             pixels: vec![
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 0,
@@ -247,8 +235,8 @@ mod tests {
                     .as_nanos()
             ))
             .join("fixture");
-        write(&baked, &directory, "fixture").unwrap();
-        crate::export::write_webp(&baked, &directory, "fixture").unwrap();
+        write(&baked, &directory, "fixture", &["fixture".into()], &[0]).unwrap();
+        crate::export::write_webp(&baked.pixels, 2, 2, &directory.join("fixture.webp")).unwrap();
         let encoded = fs::read(directory.join("fixture.webp")).unwrap();
         let decoded = webp::Decoder::new(&encoded).decode().unwrap();
         assert_eq!(&*decoded, baked.pixels.as_slice());

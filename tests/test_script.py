@@ -24,7 +24,7 @@ s=b/'source';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}.mdl"\\n')
 (b/'game').mkdir(exist_ok=True)
 preview=b/'preview';preview.mkdir(exist_ok=True)
-(preview/f'{key}.webp').write_bytes(b'atlas')
+(preview/f'{key}_tex_0.webp').write_bytes(b'texture')
 (preview/f'{key}.gltf').write_text('{}')
 m=b/'game/materials/models/garryscape'/ns/'regions';m.mkdir(parents=True,exist_ok=True)
 (m/f'{key}_0.vmt').write_text('material');(m/f'{key}_tex_0.vtf').write_text('texture')
@@ -275,7 +275,9 @@ exit $LASTEXITCODE""",
         self.assertFalse(self.counter.exists())
         self.assertFalse(self.addon.exists())
         self.assertTrue(
-            (self.path / "relative output/2009scape/regions/50_50/preview/50_50.webp").is_file()
+            (
+                self.path / "relative output/2009scape/regions/50_50/preview/50_50_tex_0.webp"
+            ).is_file()
         )
 
     def test_region_required(self) -> None:

@@ -70,9 +70,8 @@ output/2009scape/regions/50_50/
   preview/
     50_50.gltf
     50_50.bin
-    50_50.webp
+    50_50_tex_*.webp
     open_in_blender.py
-    ground_blending.json
   source/
     model.qc
     reference_0.dmx ... reference_4.dmx
@@ -111,9 +110,8 @@ The game export uses Source's built-in `VertexLitGeneric` materials, so
 Source handles lighting, flashlights, depth and texture filtering. VTFs retain the
 native cache image sizes and repeat directly using the model's UVs. Materials
 reuse byte-identical textures and retain per-floor tint. Water uses a translucent
-material with the cache image and tint. The game materials use hard terrain
-transitions. The Blender preview still shows the RT4 blend masks using its
-compact WebP atlas. Previous shader experiments are kept in
+material with the cache image and tint. Both exports use hard terrain
+transitions. Previous shader experiments are kept in
 [archive/terrain-shaders](../archive/terrain-shaders).
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
@@ -122,10 +120,9 @@ The manifest records native image rectangles and CRCs for verification.
 
 ### Blender preview
 
-Standard glTF material descriptions cannot express repeating subrectangles of
-one atlas. The `.gltf` therefore carries native UVs and atlas metadata, and its
-companion Blender loader builds the equivalent material nodes without changing
-mesh vertices, triangles, or UVs:
+The preview uses the same native texture pixels, repeat UVs, per-material
+tints, and water opacity as the Source export. It stores the images as
+lossless WebP and uses standard glTF materials with Blender's own lighting.
 
 ```bash
 # After conversion, open the preview in a new Blender process:
@@ -136,9 +133,7 @@ The script looks for Blender on `PATH` and in Steam's default Windows install
 location. You can also open the script in Blender's Text Editor and choose
 **Run Script** to import into the current scene.
 
-Use that loader for correct atlas wrapping. Plain glTF import preserves the
-geometry and metadata but does not configure the custom atlas material. The
-folder contains one lossless WebP atlas and one binary mesh buffer.
+Direct glTF import in Blender also works.
 
 Unchanged input/configuration reuses converted files and the compiled model.
 Changing the StudioMDL executable triggers compilation again; `-Rebuild` forces

@@ -14,22 +14,18 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Encode the original RGBA pixels using libwebp's maximum lossless settings.
-fn write_webp(baked: &RegionMesh, preview: &Path, id: &str) -> Result<()> {
+fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<()> {
     let mut config = WebPConfig::new().map_err(|()| anyhow!("Could not initialize libwebp"))?;
     // Match libwebp's lossless preset 9 and preserve RGB under zero alpha.
     config.lossless = 1_i32;
     config.method = 6_i32;
     config.quality = 100.;
     config.exact = 1_i32;
-    let encoder = Encoder::from_rgba(
-        &baked.pixels,
-        u32::try_from(baked.width)?,
-        u32::try_from(baked.height)?,
-    );
+    let encoder = Encoder::from_rgba(pixels, u32::try_from(width)?, u32::try_from(height)?);
     let atlas = encoder
         .encode_advanced(&config)
         .map_err(|error| anyhow!("Could not encode lossless WebP: {error:?}"))?;
-    fs::write(preview.join(format!("{id}.webp")), &*atlas).context("Writing the preview atlas")
+    fs::write(path, &*atlas).context("Writing the preview texture")
 }
 
 /// Remove an old generated file if it exists.
@@ -105,10 +101,10 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
         fs::create_dir_all(p)?;
     }
     remove_legacy_sources(&source, namespace, id)?;
-    write_webp(baked, &preview, id)?;
-    gltf::write(baked, &preview, id)?;
     for obsolete in [
         preview.join(format!("{id}.png")),
+        preview.join(format!("{id}.webp")),
+        preview.join("ground_blending.json"),
         root.join("preview-atlas.png"),
         root.join("preview-encoding.json"),
         root.join("game/gameinfo.txt"),
@@ -120,27 +116,18 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
         remove_generated_file(&obsolete)?;
     }
     remove_generated_file(&materials.join(format!("{id}.vtf")))?;
-    let source_textures = write_native_materials(baked, &materials, namespace, id)?;
+    let (source_textures, material_textures) =
+        write_native_materials(baked, &materials, &preview, namespace, id)?;
+    gltf::write(baked, &preview, id, &source_textures, &material_textures)?;
     fs::write(
         preview.join("open_in_blender.py"),
-        include_str!("../../tools/preview_atlas.py"),
-    )?;
-    fs::write(
-        preview.join("ground_blending.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "blending":baked.blending,"mapping":baked.mapping,
-        "floors":baked.blending.floors.iter().map(|(&id,f)| (id.to_string(),serde_json::json!({
-            "rect":baked.atlas_images.iter().find(|i|i.source_ids.contains(&f.texture)).map_or([0;4],|i|i.rect),
-            "tint":baked.blending.tints.get(&id),"texture":f.texture,"scale":f.scale
-        }))).collect::<BTreeMap<_,_>>(),
-            "triangles":baked.triangles.iter().map(|t|t.layer).collect::<Vec<_>>()
-        }))?,
+        include_str!("../../tools/open_in_blender.py"),
     )?;
     dmx::write(baked, &source, namespace, id)?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema":4_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
+            "schema":5_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"collision":false,"padding":0_i32,"resizedImages":0_i32,
             "materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
             "groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
@@ -164,19 +151,23 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
 fn write_native_materials(
     baked: &RegionMesh,
     materials: &Path,
+    preview: &Path,
     namespace: &str,
     id: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<usize>)> {
     let mut textures = BTreeMap::new();
+    let mut names = Vec::new();
+    let mut material_textures = Vec::new();
     for (index, surface) in baked.materials.iter().enumerate() {
         let [origin_x, origin_y, width, height] = surface.rect;
-        let texture = match textures.entry(surface.rect) {
+        let binding = match textures.entry(surface.rect) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let name = format!("{id}_tex_{index}");
                 let path = materials.join(format!("{name}.vtf"));
                 if width == 0 {
                     vtf::write(&[255; 4], [1, 1], &path)?;
+                    write_webp(&[255; 4], 1, 1, &preview.join(format!("{name}.webp")))?;
                 } else {
                     let mut pixels = Vec::with_capacity(width * height * 4);
                     for row in origin_y..origin_y + height {
@@ -184,10 +175,20 @@ fn write_native_materials(
                         pixels.extend_from_slice(&baked.pixels[start..start + width * 4]);
                     }
                     vtf::write(&pixels, [width, height], &path)?;
+                    write_webp(
+                        &pixels,
+                        width,
+                        height,
+                        &preview.join(format!("{name}.webp")),
+                    )?;
                 }
-                entry.insert(name)
+                let binding_index = names.len();
+                names.push(name);
+                entry.insert(binding_index)
             }
         };
+        material_textures.push(*binding);
+        let texture = &names[*binding];
         let [red, green, blue, opacity] = surface.tint;
         let alpha = if surface.water {
             format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
@@ -199,5 +200,5 @@ fn write_native_materials(
             format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"models/garryscape/{namespace}/regions/{texture}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
         )?;
     }
-    Ok(textures.into_values().collect())
+    Ok((names, material_textures))
 }

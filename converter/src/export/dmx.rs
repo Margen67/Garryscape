@@ -273,7 +273,6 @@ mod tests {
             water: false,
             material: 0,
             underwater: false,
-            layer: 3,
         };
         let a = body(core::slice::from_ref(&t), "50_50", 0);
         let b = body(&[t], "50_50", 1);

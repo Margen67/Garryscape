@@ -181,9 +181,7 @@ fn run() -> Result<()> {
         )?,
     )?;
     println!(
-        "Exported terrain {x}/{y}: one model, {}x{}px Blender atlas, {} triangles; no collision",
-        baked.width,
-        baked.height,
+        "Exported terrain {x}/{y}: one model, {} triangles; no collision",
         baked.triangles.len()
     );
     Ok(())
@@ -197,7 +195,6 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     for path in [
         build.join(format!("preview/{id}.gltf")),
         build.join(format!("preview/{id}.bin")),
-        build.join(format!("preview/{id}.webp")),
         build.join("preview/open_in_blender.py"),
         build.join("source/model.qc"),
         build.join("manifest.json"),
@@ -218,11 +215,12 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
         let texture = texture_value
             .as_str()
             .context("Invalid texture name in manifest")?;
-        if !build
-            .join(format!(
-                "game/materials/models/garryscape/{name}/regions/{texture}.vtf"
-            ))
-            .is_file()
+        if !build.join(format!("preview/{texture}.webp")).is_file()
+            || !build
+                .join(format!(
+                    "game/materials/models/garryscape/{name}/regions/{texture}.vtf"
+                ))
+                .is_file()
         {
             return Ok(false);
         }
