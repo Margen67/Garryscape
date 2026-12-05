@@ -46,6 +46,9 @@ if len(paths) != 1:
 path = paths[0]
 startup_types = {"Camera": "CAMERA", "Cube": "MESH", "Light": "LIGHT"}
 scene = cast("bpy.types.Scene | None", bpy.context.scene)
+if scene is not None:
+    scene.eevee.taa_samples = 1
+    scene.eevee.use_taa_reprojection = False
 startup_objects = tuple(scene.objects) if scene is not None else ()
 clear_startup_scene = (
     not bpy.data.filepath
