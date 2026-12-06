@@ -205,24 +205,30 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(build.join("manifest.json"))?)?;
-    let Some(textures) = manifest
-        .get("sourceTextures")
-        .and_then(serde_json::Value::as_array)
-    else {
+    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(6) {
         return Ok(false);
-    };
-    for texture_value in textures {
-        let texture = texture_value
-            .as_str()
-            .context("Invalid texture name in manifest")?;
-        if !build.join(format!("preview/{texture}.webp")).is_file()
-            || !build
-                .join(format!(
-                    "game/materials/models/garryscape/{name}/regions/{texture}.vtf"
-                ))
-                .is_file()
-        {
+    }
+    for (key, directory, extension) in [
+        (
+            "sourceTextures",
+            format!("game/materials/garryscape/{name}"),
+            "vtf",
+        ),
+        ("previewTextures", "preview".to_owned(), "webp"),
+    ] {
+        let Some(textures) = manifest.get(key).and_then(serde_json::Value::as_array) else {
             return Ok(false);
+        };
+        for texture_value in textures {
+            let texture = texture_value
+                .as_str()
+                .context("Invalid texture name in manifest")?;
+            if !build
+                .join(format!("{directory}/{texture}.{extension}"))
+                .is_file()
+            {
+                return Ok(false);
+            }
         }
     }
     for i in 0..manifest
@@ -232,7 +238,7 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     {
         if !build
             .join(format!(
-                "game/materials/models/garryscape/{name}/regions/{id}_{i}.vmt"
+                "game/materials/models/garryscape/{name}/regions/{id}/{i}.vmt"
             ))
             .is_file()
         {

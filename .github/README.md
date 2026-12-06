@@ -78,9 +78,11 @@ output/2009scape/regions/50_50/
     compile.log
   game/
     models/garryscape/2009scape/regions/50_50.{mdl,vvd,dx90.vtx,...}
-    materials/models/garryscape/2009scape/regions/
-      50_50_tex_*.vtf
-      50_50_0.vmt ... 50_50_22.vmt
+    materials/garryscape/2009scape/
+      <cache-texture-id>.vtf
+      _white.vtf
+    materials/models/garryscape/2009scape/regions/50_50/
+      0.vmt ... 23.vmt
   manifest.json
   cache-crcs.json
   complete.json

@@ -235,15 +235,16 @@ try {
                 Copy-Asset "$model$suffix" (Join-Path $staged "models/garryscape/$region$suffix")
             }
         }
-        $materials = "materials/models/garryscape/$Name/regions"
+        $materials = "materials/models/garryscape/$region"
+        $textures = "materials/garryscape/$Name"
         $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
         foreach ($texture in $manifest.sourceTextures) {
-            Copy-Asset (Join-Path $game "$materials/$texture.vtf") (Join-Path $staged "$materials/$texture.vtf")
+            Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
         }
-        $vmts = @(Get-ChildItem -LiteralPath (Join-Path $game $materials) -Filter "${id}_*.vmt" -File)
-        if (!$vmts.Count) { throw "No VMTs were generated for region $id." }
-        foreach ($vmt in $vmts) {
-            Copy-Asset $vmt.FullName (Join-Path $staged "$materials/$($vmt.Name)")
+        if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
+        for ($index = 0; $index -lt $manifest.materialCount; $index++) {
+            $vmt = "$materials/$index.vmt"
+            Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $lua = 'lua/autorun/server/garryscape_preview.lua'

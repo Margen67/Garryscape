@@ -126,15 +126,16 @@ def validate(root: str | Path) -> None:
     assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(
         list(source.glob("reference_*.dmx"))
     )
-    materials = root / f"game/materials/models/garryscape/{namespace}/regions"
+    materials = root / f"game/materials/models/garryscape/{namespace}/regions/{region}"
+    textures = root / f"game/materials/garryscape/{namespace}"
     source_textures = {
-        name: validate_vtf(materials / f"{name}.vtf") for name in manifest["sourceTextures"]
+        name: validate_vtf(textures / f"{name}.vtf") for name in manifest["sourceTextures"]
     }
     assert len(source_textures) == manifest["textureCount"]
     image_checksums = {tuple(image["rect"]): image["crc"] for image in manifest["atlasImages"]}
     white_checksum = zlib.crc32(bytes([255] * 4))
     for index, surface in enumerate(manifest["materials"]):
-        vmt = (materials / f"{region}_{index}.vmt").read_text()
+        vmt = (materials / f"{index}.vmt").read_text()
         assert vmt.startswith('"VertexLitGeneric"\n')
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
@@ -142,9 +143,10 @@ def validate(root: str | Path) -> None:
         match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
         assert match
         texture_path = Path(match[1])
-        assert texture_path.parent.as_posix() == f"models/garryscape/{namespace}/regions"
+        assert texture_path.parent.as_posix() == f"garryscape/{namespace}"
         rect = tuple(surface["rect"])
         expected = (*rect[2:], image_checksums[rect]) if rect[2] else (1, 1, white_checksum)
+        assert texture_path.name == (str(surface["texture"]) if rect[2] else "_white")
         assert source_textures[texture_path.name] == expected
     blend = manifest["groundBlending"]
     assert any(blend["grid"]), "no decoded ground blending plans"
@@ -158,7 +160,7 @@ def validate(root: str | Path) -> None:
     buffer = (folder / doc["buffers"][0]["uri"]).read_bytes()
     assert len(buffer) == doc["buffers"][0]["byteLength"]
     assert len(doc["meshes"]) == 1
-    assert len(doc["textures"]) == len(doc["images"]) == len(source_textures)
+    assert len(doc["textures"]) == len(doc["images"]) == len(manifest["previewTextures"])
     webp_extension = "EXT_texture_webp"
     assert webp_extension in doc["extensionsUsed"]
     assert webp_extension in doc["extensionsRequired"]
@@ -175,9 +177,8 @@ def validate(root: str | Path) -> None:
         texture = doc["textures"][pbr["baseColorTexture"]["index"]]
         assert "source" not in texture
         image = doc["images"][texture["extensions"][webp_extension]["source"]]
-        base = Path(image["uri"]).stem
-        vmt = (materials / f"{name}.vmt").read_text()
-        assert f'/{base}"' in vmt
+        assert Path(image["uri"]).stem in manifest["previewTextures"]
+        expected_dimensions = tuple(surface["rect"][2:]) if surface["rect"][2] else (1, 1)
         webp = (folder / image["uri"]).read_bytes()
         assert webp[:4] == b"RIFF"
         # WebP can store pixels directly in VP8L or place an extended header first.
@@ -186,7 +187,7 @@ def validate(root: str | Path) -> None:
             assert webp[20] == 0x2F
             (dimensions,) = struct.unpack_from("<I", webp, 21)
             assert ((dimensions & 0x3FFF) + 1, (dimensions >> 14 & 0x3FFF) + 1) == (
-                source_textures[base][:2]
+                expected_dimensions
             )
         else:
             assert webp[12:16] == b"VP8X"
@@ -194,7 +195,7 @@ def validate(root: str | Path) -> None:
                 tuple(
                     int.from_bytes(webp[offset : offset + 3], "little") + 1 for offset in (24, 27)
                 )
-                == source_textures[base][:2]
+                == expected_dimensions
             )
     assert not (folder / f"{region}.png").exists()
     assert all(not material["doubleSided"] for material in doc["materials"])

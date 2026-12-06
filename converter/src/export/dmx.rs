@@ -102,7 +102,7 @@ impl Dmx {
     clippy::absolute_paths,
     reason = "qualified names identify the format or IO operation directly"
 )]
-pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
+pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     let mut d = Dmx {
         text: "<!-- dmx encoding keyvalues2 1 format model 1 -->\n".into(),
         body: number,
@@ -209,7 +209,7 @@ pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
     d.end();
     for material in materials {
         let base = 20_usize.saturating_add(material.saturating_mul(2));
-        let name = format!("{id}_{material}");
+        let name = material.to_string();
         d.begin("DmeFaceSet", base, &name);
         d.reference("material", base.saturating_add(1));
         d.array(
@@ -237,11 +237,11 @@ pub(crate) fn body(triangles: &[Triangle], id: &str, number: usize) -> String {
 }
 /// Write DMX mesh bodies and the QC that compiles them into one model.
 pub(crate) fn write(baked: &RegionMesh, source: &Path, namespace: &str, id: &str) -> Result<()> {
-    let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/\"\n$upaxis Z\n$staticprop\n$surfaceprop dirt\n");
+    let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/{id}/\"\n$upaxis Z\n$staticprop\n$surfaceprop dirt\n");
     for (i, triangles) in baked.triangles.chunks(BODY_TRIANGLES).enumerate() {
         fs::write(
             source.join(format!("reference_{i}.dmx")),
-            body(triangles, id, i),
+            body(triangles, i),
         )?;
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
@@ -274,8 +274,8 @@ mod tests {
             material: 0,
             underwater: false,
         };
-        let a = body(core::slice::from_ref(&t), "50_50", 0);
-        let b = body(&[t], "50_50", 1);
+        let a = body(core::slice::from_ref(&t), 0);
+        let b = body(&[t], 1);
         assert!(a.contains("\"textureCoordinates\" \"vector2_array\"\n[\n\"0 0\""));
         assert!(a.contains("format model 1"));
         assert!(!b.contains("00000000-0000-0000-0000-"));

@@ -6,7 +6,7 @@ pub(crate) mod vtf;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::Path,
@@ -95,9 +95,11 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
     let materials = root
         .join("game/materials/models/garryscape")
         .join(namespace)
-        .join("regions");
+        .join("regions")
+        .join(id);
+    let source_images = root.join("game/materials/garryscape").join(namespace);
     let preview = root.join("preview");
-    for p in [&source, &materials, &preview] {
+    for p in [&source, &materials, &source_images, &preview] {
         fs::create_dir_all(p)?;
     }
     remove_legacy_sources(&source, namespace, id)?;
@@ -115,10 +117,9 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
     ] {
         remove_generated_file(&obsolete)?;
     }
-    remove_generated_file(&materials.join(format!("{id}.vtf")))?;
-    let (source_textures, material_textures) =
-        write_native_materials(baked, &materials, &preview, namespace, id)?;
-    gltf::write(baked, &preview, id, &source_textures, &material_textures)?;
+    let (preview_textures, material_textures, source_textures) =
+        write_native_materials(baked, &materials, &source_images, &preview, namespace, id)?;
+    gltf::write(baked, &preview, id, &preview_textures, &material_textures)?;
     fs::write(
         preview.join("open_in_blender.py"),
         include_str!("../../tools/open_in_blender.py"),
@@ -127,8 +128,8 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema":5_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
-            "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"collision":false,"padding":0_i32,"resizedImages":0_i32,
+            "schema":6_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
+            "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"previewTextures":preview_textures,"collision":false,"padding":0_i32,"resizedImages":0_i32,
             "materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
             "groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
@@ -151,44 +152,55 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
 fn write_native_materials(
     baked: &RegionMesh,
     materials: &Path,
+    source_images: &Path,
     preview: &Path,
     namespace: &str,
     id: &str,
-) -> Result<(Vec<String>, Vec<usize>)> {
+) -> Result<(Vec<String>, Vec<usize>, BTreeSet<String>)> {
     let mut textures = BTreeMap::new();
     let mut names = Vec::new();
+    let mut source_textures = BTreeSet::new();
     let mut material_textures = Vec::new();
     for (index, surface) in baked.materials.iter().enumerate() {
         let [origin_x, origin_y, width, height] = surface.rect;
-        let binding = match textures.entry(surface.rect) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let name = format!("{id}_tex_{index}");
-                let path = materials.join(format!("{name}.vtf"));
-                if width == 0 {
-                    vtf::write(&[255; 4], [1, 1], &path)?;
-                    write_webp(&[255; 4], 1, 1, &preview.join(format!("{name}.webp")))?;
-                } else {
-                    let mut pixels = Vec::with_capacity(width * height * 4);
-                    for row in origin_y..origin_y + height {
-                        let start = (row * baked.width + origin_x) * 4;
-                        pixels.extend_from_slice(&baked.pixels[start..start + width * 4]);
-                    }
-                    vtf::write(&pixels, [width, height], &path)?;
-                    write_webp(
-                        &pixels,
-                        width,
-                        height,
-                        &preview.join(format!("{name}.webp")),
-                    )?;
-                }
-                let binding_index = names.len();
-                names.push(name);
-                entry.insert(binding_index)
-            }
+        let texture = if width == 0 {
+            "_white".to_owned()
+        } else {
+            surface.texture.to_string()
         };
-        material_textures.push(*binding);
-        let texture = &names[*binding];
+        let new_source_texture = source_textures.insert(texture.clone());
+        let preview_binding = textures.entry(surface.rect);
+        if new_source_texture || matches!(preview_binding, Entry::Vacant(_)) {
+            let (pixels, dimensions) = if width == 0 {
+                (vec![255; 4], [1, 1])
+            } else {
+                let mut pixels = Vec::with_capacity(width * height * 4);
+                for row in origin_y..origin_y + height {
+                    let start = (row * baked.width + origin_x) * 4;
+                    pixels.extend_from_slice(&baked.pixels[start..start + width * 4]);
+                }
+                (pixels, [width, height])
+            };
+            if new_source_texture {
+                vtf::write(
+                    &pixels,
+                    dimensions,
+                    &source_images.join(format!("{texture}.vtf")),
+                )?;
+            }
+            if let Entry::Vacant(entry) = preview_binding {
+                let name = format!("{id}_tex_{index}");
+                write_webp(
+                    &pixels,
+                    dimensions[0],
+                    dimensions[1],
+                    &preview.join(format!("{name}.webp")),
+                )?;
+                let _binding = entry.insert(names.len());
+                names.push(name);
+            }
+        }
+        material_textures.push(textures[&surface.rect]);
         let [red, green, blue, opacity] = surface.tint;
         let alpha = if surface.water {
             format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
@@ -196,9 +208,9 @@ fn write_native_materials(
             String::new()
         };
         fs::write(
-            materials.join(format!("{id}_{index}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"models/garryscape/{namespace}/regions/{texture}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
+            materials.join(format!("{index}.vmt")),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
         )?;
     }
-    Ok((names, material_textures))
+    Ok((names, material_textures, source_textures))
 }
