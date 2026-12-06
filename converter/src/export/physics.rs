@@ -348,6 +348,147 @@ fn sweep_rectangles(rectangles: &[Rectangle], axis: usize) -> Option<Vec<Rectang
     Some(result)
 }
 
+/// Detect a shared edge or an overlap. A sole corner cannot join two patches.
+fn rectangles_touch(left: Rectangle, right: Rectangle) -> bool {
+    let [[ax0, ax1], [ay0, ay1]] = left.axes;
+    let [[bx0, bx1], [by0, by1]] = right.axes;
+    let x_start = ax0.max(bx0);
+    let x_end = ax1.min(bx1);
+    let y_start = ay0.max(by0);
+    let y_end = ay1.min(by1);
+    (x_start < x_end && y_start <= y_end) || (x_start <= x_end && y_start < y_end)
+}
+
+/// Find the connected patches at one height so each can choose its own sweep direction.
+fn rectangle_components(mut remaining: Vec<(usize, Rectangle)>) -> Vec<Vec<(usize, Rectangle)>> {
+    let mut components = Vec::new();
+    let mut work = Vec::new();
+    while let Some(first) = remaining.pop() {
+        let mut component = Vec::new();
+        work.push(first);
+        while let Some(entry) = work.pop() {
+            remaining.retain(|&other| {
+                if rectangles_touch(entry.1, other.1) {
+                    work.push(other);
+                    false
+                } else {
+                    true
+                }
+            });
+            component.push(entry);
+        }
+        component.sort_unstable_by_key(|&(index, _)| index);
+        components.push(component);
+    }
+    components
+}
+
+/// Extract the largest covered grid rectangle, then repartition the remaining cells.
+/// This handles floors where a side entrance would split the main room in either sweep.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "coordinate indices come from the rectangular grid built here"
+)]
+fn largest_first(rectangles: &[Rectangle]) -> Option<Vec<Rectangle>> {
+    let coords = [0_usize, 1].map(|axis| {
+        rectangles
+            .iter()
+            .flat_map(|rectangle| rectangle.axes[axis])
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    let [xs, ys] = coords;
+    let width = xs.len().saturating_sub(1);
+    let height = ys.len().saturating_sub(1);
+    let mut cells = vec![vec![false; width]; height];
+    for &Rectangle {
+        axes: [[left, right], [top, bottom]],
+    } in rectangles
+    {
+        let left_col = xs.binary_search(&left).ok()?;
+        let right_col = xs.binary_search(&right).ok()?;
+        let top_row = ys.binary_search(&top).ok()?;
+        let bottom_row = ys.binary_search(&bottom).ok()?;
+        for row in cells.get_mut(top_row..bottom_row)? {
+            for cell in row.get_mut(left_col..right_col)? {
+                if *cell {
+                    return None;
+                }
+                *cell = true;
+            }
+        }
+    }
+    let mut best = (0, [0; 4]);
+    for top in 0..height {
+        let mut common = vec![true; width];
+        for (bottom, row) in cells.iter().enumerate().skip(top) {
+            for (covered, &cell) in common.iter_mut().zip(row) {
+                *covered &= cell;
+            }
+            for (left, run) in
+                common
+                    .chunk_by(|left, right| left == right)
+                    .scan(0_usize, |start, run| {
+                        let offset = *start;
+                        *start = start.saturating_add(run.len());
+                        Some((offset, run))
+                    })
+            {
+                if !run[0] {
+                    continue;
+                }
+                let area = run
+                    .len()
+                    .saturating_mul(bottom.saturating_sub(top).saturating_add(1));
+                if area > best.0 {
+                    best = (
+                        area,
+                        [
+                            left,
+                            left.saturating_add(run.len()),
+                            top,
+                            bottom.saturating_add(1),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    let (_, [left, right, top, bottom]) = best;
+    if left == right {
+        return None;
+    }
+    for row in &mut cells[top..bottom] {
+        row[left..right].fill(false);
+    }
+    let mut remaining = Vec::new();
+    for (row_index, row) in cells.iter().enumerate() {
+        let mut left_col = 0_usize;
+        for run in row.chunk_by(|first, second| first == second) {
+            let right_col = left_col.saturating_add(run.len());
+            if run[0] {
+                remaining.push(Rectangle {
+                    axes: [
+                        [xs[left_col], xs[right_col]],
+                        [ys[row_index], ys[row_index.saturating_add(1)]],
+                    ],
+                });
+            }
+            left_col = right_col;
+        }
+    }
+    let mut patched = [0_usize, 1]
+        .into_iter()
+        .filter_map(|axis| sweep_rectangles(&remaining, axis))
+        .min_by_key(Vec::len)?;
+    patched.push(Rectangle {
+        axes: [[xs[left], xs[right]], [ys[top], ys[bottom]]],
+    });
+    Some(patched)
+}
+
 /// Preserve the exact covered area while trying both sweep directions for flat floors.
 #[allow(
     clippy::indexing_slicing,
@@ -386,30 +527,37 @@ fn repartition_rectangles(polygons: &mut [Option<Vec<Point>>]) {
             .or_insert_with(Vec::new)
             .push((index, Rectangle { axes }));
     }
-    for (height_key, entries) in levels {
-        let rectangles: Vec<_> = entries.iter().map(|&(_, rectangle)| rectangle).collect();
-        let Some(best) = [0_usize, 1]
-            .into_iter()
-            .filter_map(|axis| sweep_rectangles(&rectangles, axis))
-            .min_by_key(Vec::len)
-        else {
-            continue;
-        };
-        if best.len() >= entries.len() {
-            continue;
-        }
-        let mut replacement = best.into_iter();
-        let height = f32::from_bits(height_key);
-        for (index, _) in entries {
-            polygons[index] = replacement.next().map(|rectangle| {
-                let [[min_x, max_x], [min_y, max_y]] = rectangle.axes.map(|axis| axis.map(decode));
-                vec![
-                    Point([min_x, min_y, height]),
-                    Point([max_x, min_y, height]),
-                    Point([max_x, max_y, height]),
-                    Point([min_x, max_y, height]),
-                ]
-            });
+    for (height_key, level) in levels {
+        for entries in rectangle_components(level) {
+            if entries.len() <= 2 {
+                continue;
+            }
+            let rectangles: Vec<_> = entries.iter().map(|&(_, rectangle)| rectangle).collect();
+            let Some(best) = [0_usize, 1]
+                .into_iter()
+                .filter_map(|axis| sweep_rectangles(&rectangles, axis))
+                .chain(largest_first(&rectangles))
+                .min_by_key(Vec::len)
+            else {
+                continue;
+            };
+            if best.len() >= entries.len() {
+                continue;
+            }
+            let mut replacement = best.into_iter();
+            let height = f32::from_bits(height_key);
+            for (index, _) in entries {
+                polygons[index] = replacement.next().map(|rectangle| {
+                    let [[min_x, max_x], [min_y, max_y]] =
+                        rectangle.axes.map(|axis| axis.map(decode));
+                    vec![
+                        Point([min_x, min_y, height]),
+                        Point([max_x, min_y, height]),
+                        Point([max_x, max_y, height]),
+                        Point([min_x, max_y, height]),
+                    ]
+                });
+            }
         }
     }
 }
@@ -533,6 +681,36 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "the room and its entrances form valid rectangles"
+    )]
+    fn largest_first_keeps_a_room_with_two_offset_entrances_in_one_hull() {
+        let strips = [
+            Rectangle {
+                axes: [[0, 1], [3, 5]],
+            },
+            Rectangle {
+                axes: [[1, 3], [1, 7]],
+            },
+            Rectangle {
+                axes: [[3, 6], [0, 7]],
+            },
+            Rectangle {
+                axes: [[6, 9], [1, 7]],
+            },
+        ];
+        for axis in [0_usize, 1] {
+            assert_eq!(sweep_rectangles(&strips, axis).unwrap().len(), 4);
+        }
+        let repartitioned = largest_first(&strips).unwrap();
+        assert_eq!(repartitioned.len(), 3);
+        assert!(repartitioned
+            .iter()
+            .any(|rectangle| rectangle.axes == [[1, 9], [1, 7]]));
+    }
 
     #[test]
     #[allow(
