@@ -147,6 +147,72 @@ def compiled_positions(path: Path) -> list[tuple[float, float, float]]:
     ]
 
 
+def compiled_hulls(data: bytes) -> list[list[Point]]:
+    """Read convex hull points from StudioMDL's VPHY compact ledge tree.
+
+    Returns:
+        Hull vertices converted from IVP meters to Source model coordinates.
+
+    """
+    header_size, _, solids, _ = struct.unpack_from("<4I", data)
+    assert solids == 1
+    (solid_bytes,) = struct.unpack_from("<I", data, header_size)
+    solid = header_size + 4
+    limit = solid + solid_bytes
+    assert data[solid : solid + 4] == b"VPHY"
+    surface = solid + 28
+    (root,) = struct.unpack_from("<i", data, surface + 32)
+    nodes = [surface + root]
+    visited: set[int] = set()
+    hulls: list[list[Point]] = []
+    while nodes:
+        node = nodes.pop()
+        assert node not in visited
+        visited.add(node)
+        assert surface <= node <= limit - 28
+        right, leaf = struct.unpack_from("<2i", data, node)
+        if right:
+            nodes.extend((node + 28, node + right))
+            continue
+        assert leaf
+        ledge = node + leaf
+        assert surface <= ledge <= limit - 16
+        (vertex_offset,) = struct.unpack_from("<i", data, ledge)
+        (triangle_count,) = struct.unpack_from("<H", data, ledge + 12)
+        assert ledge + 16 + triangle_count * 16 <= limit
+        indices = {
+            struct.unpack_from("<H", data, ledge + 20 + triangle * 16 + edge * 4)[0]
+            for triangle in range(triangle_count)
+            for edge in range(3)
+        }
+        points: list[Point] = []
+        for index in indices:
+            position = ledge + vertex_offset + index * 16
+            assert surface <= position <= limit - 12
+            x, y, z = struct.unpack_from("<3f", data, position)
+            points.append((x / 0.0254, z / 0.0254, -y / 0.0254))
+        assert points
+        hulls.append(points)
+    return hulls
+
+
+def validate_undersides(data: bytes, expected: list[list[Point]]) -> None:
+    """Check that each ceiling kept all its lower corners on one baked plane."""
+    if not expected:
+        return
+    hulls = [
+        [(x, y, z) for x, y, z in points if math.isclose(z, floor, abs_tol=0.01)]
+        for points in compiled_hulls(data)
+        if (floor := min(z for _, _, z in points)) < max(z for _, _, z in points)
+    ]
+    for corners in expected:
+        assert any(
+            len(bottom) == len(corners)
+            and all(any(math.dist(point, target) <= 0.01 for point in bottom) for target in corners)
+            for bottom in hulls
+        ), f"Compiled ceiling lost its flat underside near {corners[0]}"
+
+
 def validate(root: str | Path) -> None:
     """Validate a converted region against its manifest and format invariants.
 
@@ -224,6 +290,7 @@ def validate(root: str | Path) -> None:
             vertex_index = 0
             top_faces: list[Face] = []
             top_vertices: set[Point] = set()
+            undersides: list[list[Point]] = []
             for _ in range(count):
                 top, bottom, next_corner = faces[face_index]
                 span = bottom - top
@@ -239,10 +306,11 @@ def validate(root: str | Path) -> None:
                     bottom_corners = vertices[bottom : bottom + span]
                     heights = [z for _, _, z in corners]
                     lowest, highest = min(heights), max(heights)
-                    underside = min(lowest, highest - 0.125)
+                    underside = min(lowest, highest - 0.5)
                     for (x, y, _), (bx, by, bz) in zip(corners, bottom_corners, strict=True):
                         assert (bx, by) == (x, y)
                         assert math.isclose(bz, underside, abs_tol=0.001)
+                    undersides.append([(-y, x, z) for x, y, z in bottom_corners])
                     face_index = top_end + span - 2
                     vertex_index = bottom + span
                 else:
@@ -262,6 +330,7 @@ def validate(root: str | Path) -> None:
                 assert top_vertices.issubset(positions), f"{prop} collision is misaligned"
                 phy_data = physics.read_bytes()
                 terrain_physics_bytes += len(phy_data)
+                validate_undersides(phy_data, undersides)
                 mdl_data = mdl.read_bytes()
                 size, _, solids, checksum = struct.unpack_from("<4I", phy_data)
                 assert size == 16

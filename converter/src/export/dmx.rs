@@ -275,8 +275,8 @@ fn collision_body(
         vertices.extend(polygon.iter().copied().map(vertex));
         let bottom = vertices.len();
         if ceiling {
-            // Use only the clearance needed for a nonzero hull on a completely flat roof.
-            const MIN_CEILING_THICKNESS: f32 = 0.125;
+            // Thinner flat hulls lost their lower corners in the compiled VPhysics mesh.
+            const MIN_CEILING_THICKNESS: f32 = 0.5;
             let (lowest, highest) = polygon.iter().fold(
                 (f32::INFINITY, f32::NEG_INFINITY),
                 |(low, high), &[_, _, height]| (low.min(height), high.max(height)),
