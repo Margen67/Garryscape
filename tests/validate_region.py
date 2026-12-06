@@ -237,7 +237,9 @@ def validate(root: str | Path) -> None:
                 if top_end < len(faces) and faces[top_end][0] == bottom:
                     ceiling_hulls += 1
                     bottom_corners = vertices[bottom : bottom + span]
-                    underside = min(z for _, _, z in corners) - 8
+                    heights = [z for _, _, z in corners]
+                    lowest, highest = min(heights), max(heights)
+                    underside = min(lowest, highest - 0.125)
                     for (x, y, _), (bx, by, bz) in zip(corners, bottom_corners, strict=True):
                         assert (bx, by) == (x, y)
                         assert math.isclose(bz, underside, abs_tol=0.001)

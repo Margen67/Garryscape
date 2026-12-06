@@ -275,11 +275,13 @@ fn collision_body(
         vertices.extend(polygon.iter().copied().map(vertex));
         let bottom = vertices.len();
         if ceiling {
-            let underside = polygon
-                .iter()
-                .map(|&[_, _, z]| z)
-                .fold(f32::INFINITY, f32::min)
-                - 8.;
+            // Use only the clearance needed for a nonzero hull on a completely flat roof.
+            const MIN_CEILING_THICKNESS: f32 = 0.125;
+            let (lowest, highest) = polygon.iter().fold(
+                (f32::INFINITY, f32::NEG_INFINITY),
+                |(low, high), &[_, _, height]| (low.min(height), high.max(height)),
+            );
+            let underside = lowest.min(highest - MIN_CEILING_THICKNESS);
             vertices.extend(polygon.iter().map(|&[x, y, _]| vertex([x, y, underside])));
         } else {
             let mut center = [0.; 3];
