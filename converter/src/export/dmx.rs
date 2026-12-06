@@ -236,39 +236,46 @@ fn mesh_body(verts: &[Vertex], faces: &BTreeMap<usize, Vec<[usize; 3]>>, number:
     }
     d.text
 }
-/// Extrude each convex terrain patch into one independently indexed hull input.
-#[allow(clippy::float_arithmetic, reason = "extrude terrain in Source units")]
+/// Give each patch a single underside vertex so the baked hull needs fewer faces.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::arithmetic_side_effects,
+    reason = "calculate the support point of a bounded polygon in Source units"
+)]
 fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     for polygon in patches {
         let start = vertices.len();
-        vertices.extend(polygon.iter().map(|&pos| Vertex {
-            pos,
-            normal: [0., 0., 1.],
-            uv: [0., 0.],
-        }));
+        let mut center = [0.; 3];
+        let mut corners = 0_f32;
+        for &pos in polygon {
+            vertices.push(Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0., 0.],
+            });
+            for (sum, coord) in center.iter_mut().zip(pos) {
+                *sum += coord;
+            }
+            corners += 1.;
+        }
         let bottom = vertices.len();
-        vertices.extend(polygon.iter().map(|&[x, y, z]| Vertex {
-            pos: [x, y, z - 2.],
+        let [x, y, z] = center.map(|sum| sum / corners);
+        vertices.push(Vertex {
+            pos: [x, y, z - 4.],
             normal: [0., 0., 1.],
             uv: [0., 0.],
-        }));
+        });
+        // One connecting side is enough for StudioMDL to group the point cloud.
+        faces.push([start, bottom, start.saturating_add(1)]);
         for corner in 1..polygon.len().saturating_sub(1) {
-            let next = corner.saturating_add(1);
             faces.push([
                 start,
                 start.saturating_add(corner),
-                start.saturating_add(next),
-            ]);
-            faces.push([
-                bottom,
-                bottom.saturating_add(next),
-                bottom.saturating_add(corner),
+                start.saturating_add(corner).saturating_add(1),
             ]);
         }
-        // Only connectivity and the vertex cloud matter to the convex hull builder.
-        faces.push([start, bottom, start.saturating_add(1)]);
     }
     mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0)
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Merge adjoining coplanar terrain faces before baking convex collision.
+//! Merge adjoining terrain faces before baking convex collision.
 use crate::region::Triangle;
+use core::mem;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 /// A terrain point in DMX space.
@@ -29,22 +30,29 @@ fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
         .zip(points.iter().copied().cycle().skip(1))
 }
 
-/// Trace the polygon boundary after removing the shared edge.
-fn boundary(left: &[Point], left_edge: usize, right: &[Point], right_edge: usize) -> Vec<Point> {
-    left.iter()
-        .copied()
-        .cycle()
-        .skip(left_edge.saturating_add(1))
-        .take(left.len())
-        .chain(
-            right
-                .iter()
-                .copied()
-                .cycle()
-                .skip(right_edge.saturating_add(2))
-                .take(right.len().saturating_sub(2)),
-        )
-        .collect()
+/// Remove every shared edge and trace the remaining perimeter.
+fn boundary(left: &[Point], right: &[Point]) -> Option<Vec<Point>> {
+    let mut segments = BTreeMap::new();
+    for (first, second) in edges(left).chain(edges(right)) {
+        let key = (first.key(), second.key());
+        if segments.remove(&(key.1, key.0)).is_none() && segments.insert(key, second).is_some() {
+            return None;
+        }
+    }
+    let mut remaining = BTreeMap::new();
+    for ((first, _), second) in segments {
+        if remaining.insert(first, second).is_some() {
+            return None;
+        }
+    }
+    let start = *remaining.first_key_value()?.0;
+    let mut outline = Vec::with_capacity(remaining.len());
+    let mut key = start;
+    while let Some(next) = remaining.remove(&key) {
+        outline.push(next);
+        key = next.key();
+    }
+    (key == start && remaining.is_empty()).then_some(outline)
 }
 
 /// Turn in the projected terrain plane.
@@ -87,21 +95,22 @@ fn corners(points: &[Point]) -> Vec<Point> {
     clippy::min_ident_chars,
     reason = "plane coordinates use standard axis notation"
 )]
-fn same_plane(points: &[Point], basis: [Point; 3]) -> bool {
+fn within_height(mut points: impl Iterator<Item = Point>, basis: [Point; 3]) -> bool {
     let [a, b, c] = basis.map(|point| point.0.map(f64::from));
     let [ux, uy, uz] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let [vx, vy, vz] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
-    let tolerance = nz.abs() * 0.001_f64;
-    points.iter().all(|point| {
+    // Keep source vertices within one Source unit of the candidate plane.
+    let tolerance = nz.abs();
+    points.all(|point| {
         let [x, y, z] = point.0.map(f64::from);
         (nx * (x - a[0]) + ny * (y - a[1]) + nz * (z - a[2])).abs() <= tolerance
     })
 }
 
-/// Check that removing an edge preserves one convex polygon on the original plane.
+/// Check convexity and bound the height error against all original vertices.
 #[allow(clippy::float_arithmetic, reason = "compare planar turn directions")]
-fn mergeable(points: &[Point]) -> bool {
+fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>) -> bool {
     let mut vertices = BTreeSet::new();
     if !points.iter().all(|point| vertices.insert(point.key())) {
         return false;
@@ -110,7 +119,7 @@ fn mergeable(points: &[Point]) -> bool {
     let &[first, second, third, ..] = outline.as_slice() else {
         return false;
     };
-    if outline.len() > 12 || !same_plane(points, [first, second, third]) {
+    if outline.len() > 12 || !within_height(samples, [first, second, third]) {
         return false;
     }
     let direction = turn(first, second, third).is_sign_positive();
@@ -120,7 +129,7 @@ fn mergeable(points: &[Point]) -> bool {
     convex
 }
 
-/// Coalesce adjacent faces without changing material boundaries, terrain height, or holes.
+/// Coalesce adjacent faces while protecting material boundaries and holes.
 #[allow(
     clippy::indexing_slicing,
     reason = "edge indices originate from the current polygon list"
@@ -129,6 +138,10 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
     let mut polygons: Vec<_> = triangles
         .iter()
         .map(|triangle| Some(triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec()))
+        .collect();
+    let mut samples: Vec<_> = triangles
+        .iter()
+        .map(|triangle| triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec())
         .collect();
     let mut lookup = BTreeMap::new();
     for (index, polygon) in polygons.iter().enumerate() {
@@ -152,8 +165,8 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
             if removed[index] {
                 continue;
             }
-            for (edge, (first, second)) in edges(outline).enumerate() {
-                let Some(&(other, other_edge)) = lookup
+            for (first, second) in edges(outline) {
+                let Some(&(other, _)) = lookup
                     .get(&(second.key(), first.key()))
                     .and_then(BTreeSet::first)
                 else {
@@ -165,9 +178,14 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
                 let Some(other_polygon) = polygons[other].as_ref() else {
                     continue;
                 };
-                let joined = boundary(outline, edge, other_polygon, other_edge);
-                if mergeable(&joined) {
-                    neighbors[index] = Some(joined);
+                let Some(joined) = boundary(outline, other_polygon) else {
+                    continue;
+                };
+                if mergeable(
+                    &joined,
+                    samples[index].iter().chain(&samples[other]).copied(),
+                ) {
+                    neighbors[index] = Some((joined, other));
                     removed[other] = true;
                     any_merged = true;
                     break;
@@ -196,7 +214,9 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
                     }
                 }
             }
-            if let Some(next) = joined {
+            if let Some((next, other)) = joined {
+                let mut joined_samples = mem::take(&mut samples[other]);
+                samples[index].append(&mut joined_samples);
                 for (edge, (first, second)) in edges(&next).enumerate() {
                     let _: bool = lookup
                         .entry((first.key(), second.key()))

@@ -217,22 +217,20 @@ def validate(root: str | Path) -> None:
             top_faces: list[Face] = []
             top_vertices: set[Point] = set()
             for _ in range(count):
-                top = faces[face_index][0]
-                bottom = faces[face_index + 1][0]
+                top, bottom, next_corner = faces[face_index]
                 span = bottom - top
                 assert top == vertex_index
+                assert next_corner == top + 1
                 assert 3 <= span <= 12
-                bridge = face_index + 2 * (span - 2)
-                assert faces[bridge] == (top, bottom, top + 1)
-                top_faces.extend(faces[face_index:bridge:2])
-                for index in range(top, bottom):
-                    x, y, z = vertices[index]
-                    bx, by, bz = vertices[index + span]
-                    assert (bx, by) == (x, y)
-                    assert math.isclose(bz, z - 2, abs_tol=0.001)
-                    top_vertices.add((round(-y, 2), round(x, 2), round(z, 2)))
-                face_index = bridge + 1
-                vertex_index += 2 * span
+                end = face_index + span - 1
+                top_faces.extend(faces[face_index + 1 : end])
+                corners = vertices[top:bottom]
+                bx, by, bz = vertices[bottom]
+                for actual, axis in zip((bx, by, bz + 4), zip(*corners, strict=True), strict=True):
+                    assert math.isclose(actual, sum(axis) / span, abs_tol=0.001)
+                top_vertices.update((round(-y, 2), round(x, 2), round(z, 2)) for x, y, z in corners)
+                face_index = end
+                vertex_index = bottom + 1
             assert face_index == len(faces)
             assert vertex_index == len(vertices)
             assert math.isclose(projected_area(vertices, top_faces), render_area, rel_tol=1e-6)
