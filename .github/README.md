@@ -102,6 +102,12 @@ into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
 
 Edit the region texture-to-surface mapping in [collision/textures.json](../collision/textures.json).
+
+Collision for each model is capped at 20,000 DMX vertices, 10,000 DMX triangles,
+and 800,000 bytes in its compiled `.phy` file. These limits also apply to all
+terrain models in a region combined. The converter checks DMX input before
+compilation. The launcher checks physics sizes before installing both fresh
+builds and cached output.
 The converter warns once per unmapped texture ID and uses concrete. StudioMDL
 bakes each solid model's terrain hulls into its Source physics companion. The water model stays
 non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds one

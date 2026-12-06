@@ -255,7 +255,10 @@ fn mesh_body(
     clippy::arithmetic_side_effects,
     reason = "construct convex hull support points in Source units"
 )]
-fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> String {
+fn collision_body(
+    ground: &[Vec<[f32; 3]>],
+    overhead: &[Vec<[f32; 3]>],
+) -> (String, super::collision::CollisionCounts) {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     let vertex = |pos| Vertex {
@@ -311,7 +314,14 @@ fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> Strin
             }
         }
     }
-    mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[])
+    let counts = super::collision::CollisionCounts {
+        vertices: vertices.len(),
+        triangles: faces.len(),
+    };
+    (
+        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+        counts,
+    )
 }
 
 /// Write static scenery assets and a single convex blocking proxy when applicable.
@@ -387,6 +397,11 @@ pub(super) fn write_scenery(
             [3, 0, 4],
             [3, 4, 7],
         ];
+        super::collision::CollisionCounts {
+            vertices: vertices.len(),
+            triangles: faces.len(),
+        }
+        .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
         fs::write(
             source.join("collision.dmx"),
             mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
@@ -398,13 +413,13 @@ pub(super) fn write_scenery(
 }
 
 /// Write DMX mesh bodies and the QC that compiles them into one model.
-pub(crate) fn write(
+pub(super) fn write(
     triangles: &[Triangle],
     source: &Path,
     region_path: &str,
     surface_prop: &str,
     max_triangles: NonZeroUsize,
-) -> Result<()> {
+) -> Result<super::collision::CollisionCounts> {
     let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n$surfaceprop {surface_prop}\n");
     let bodies = triangles.chunks(max_triangles.get());
     let body_count = bodies.len();
@@ -413,6 +428,7 @@ pub(crate) fn write(
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+    let mut counts = super::collision::CollisionCounts::default();
     if surface_prop != "water" {
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
             .iter()
@@ -420,10 +436,12 @@ pub(crate) fn write(
             .partition(|triangle| triangle.overhead);
         let ground_patches = super::physics::patches(&ground);
         let overhead_patches = super::physics::patches(&overhead);
-        fs::write(
-            source.join("collision.dmx"),
-            collision_body(&ground_patches, &overhead_patches),
-        )?;
+        let (collision, collision_counts) = collision_body(&ground_patches, &overhead_patches);
+        counts = collision_counts;
+        counts.check(&format!(
+            "Model garryscape/{region_path}/{surface_prop}.mdl"
+        ))?;
+        fs::write(source.join("collision.dmx"), collision)?;
         writeln!(qc, "$collisionmodel \"collision.dmx\"\n{{\n    $concave\n    $weldposition -1\n    $maxconvexpieces {}\n}}",
             ground_patches.len().saturating_add(overhead_patches.len()))?;
     }
@@ -444,7 +462,7 @@ pub(crate) fn write(
             super::remove_generated_file(&entry.path())?;
         }
     }
-    Ok(())
+    Ok(counts)
 }
 #[cfg(test)]
 mod tests {

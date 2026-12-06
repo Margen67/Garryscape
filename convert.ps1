@@ -248,6 +248,24 @@ try {
                 throw "StudioMDL reported errors. See $log."
             }
         }
+    }
+    $maxPhysicsBytes = 800000
+    $terrainPhysicsBytes = [long]0
+    $terrainModelPaths = @($manifest.models.model)
+    foreach ($entry in $models) {
+        if (!$entry.solid) { continue }
+        $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
+        $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
+        if ($physicsBytes -gt $maxPhysicsBytes) {
+            throw "Model $($entry.model) exceeds the collision PHY budget: $physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game."
+        }
+        if ($entry.model -cin $terrainModelPaths) { $terrainPhysicsBytes += $physicsBytes }
+    }
+    if ($terrainPhysicsBytes -gt $maxPhysicsBytes) {
+        throw "Combined terrain collision exceeds the PHY budget: $terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game."
+    }
+
+    if (!$reuse) {
         [IO.File]::Copy($complete, $compiled, $true)
         [IO.File]::WriteAllText($toolMarker, "$toolSignature`n")
     }

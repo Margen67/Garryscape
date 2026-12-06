@@ -175,6 +175,9 @@ def validate(root: str | Path) -> None:
     collision_triangles = 0
     ground_hulls = 0
     ceiling_hulls = 0
+    collision_vertices = 0
+    collision_faces = 0
+    terrain_physics_bytes = 0
     for model in manifest["models"]:
         prop = model["surfaceProp"]
         assert model["model"] == f"{model_root}/{prop}.mdl"
@@ -215,6 +218,8 @@ def validate(root: str | Path) -> None:
             assert pieces
             count = int(pieces[1])
             _, vertices, faces = parse_dmx(source / "collision.dmx", count * 8)
+            collision_vertices += len(vertices)
+            collision_faces += len(faces)
             face_index = 0
             vertex_index = 0
             top_faces: list[Face] = []
@@ -254,12 +259,20 @@ def validate(root: str | Path) -> None:
                 positions = compiled_positions(mdl.with_suffix(".vvd"))
                 assert top_vertices.issubset(positions), f"{prop} collision is misaligned"
                 phy_data = physics.read_bytes()
+                terrain_physics_bytes += len(phy_data)
                 mdl_data = mdl.read_bytes()
                 size, _, solids, checksum = struct.unpack_from("<4I", phy_data)
                 assert size == 16
                 assert solids == 1
                 assert checksum == struct.unpack_from("<I", mdl_data, 8)[0]
                 assert f"Model has {count} convex sub-parts" in (source / "compile.log").read_text()
+    assert manifest["collisionDmx"] == {
+        "vertices": collision_vertices,
+        "triangles": collision_faces,
+    }
+    assert collision_vertices <= 20_000
+    assert collision_faces <= 10_000
+    assert terrain_physics_bytes <= 800_000
     assert manifest["collision"] == bool(collision_triangles)
     assert 0 <= collision_triangles <= manifest["triangles"]
     if region == "50_50":
@@ -307,9 +320,16 @@ def validate(root: str | Path) -> None:
         source = root / "source" / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
+        if model["solid"]:
+            _, vertices, faces = parse_dmx(source / "collision.dmx", 10_000)
+            assert len(vertices) <= 20_000
+            assert len(faces) <= 10_000
         if compiled:
             assert (root / "game" / path).is_file()
-            assert (root / "game" / path.with_suffix(".phy")).is_file() == model["solid"]
+            phy = root / "game" / path.with_suffix(".phy")
+            assert phy.is_file() == model["solid"]
+            if model["solid"]:
+                assert phy.stat().st_size <= 800_000
     for name in scenery["textures"]:
         assert (textures / f"{name}.vtf").is_file()
     for path in scenery["materials"]:

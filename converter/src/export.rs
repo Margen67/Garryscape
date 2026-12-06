@@ -22,7 +22,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 18;
+pub(crate) const OUTPUT_SCHEMA: u64 = 19;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -202,7 +202,7 @@ pub(crate) fn write(
         preview.join("open_in_blender.py"),
         include_str!("../../tools/open_in_blender.py"),
     )?;
-    let (models, water_bounds) = collision::write_models(
+    let (models, water_bounds, collision_counts) = collision::write_models(
         baked,
         root,
         &format!("{namespace}/regions/{id}"),
@@ -218,7 +218,7 @@ pub(crate) fn write(
             "underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
-            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,
+            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"collisionDmx":collision_counts,
             "scenery":scenery,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,

@@ -58,6 +58,30 @@ pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
     Ok(props)
 }
 
+/// Totals across all terrain collision meshes in one region.
+#[derive(Default, Serialize)]
+pub(super) struct CollisionCounts {
+    /// Points sent to `StudioMDL`.
+    pub vertices: usize,
+    /// Triangle faces sent to `StudioMDL`.
+    pub triangles: usize,
+}
+
+impl CollisionCounts {
+    /// Reject collision that exceeds the input budgets for the named scope.
+    pub(super) fn check(&self, scope: &str) -> Result<()> {
+        const MAX_VERTICES: usize = 20_000;
+        const MAX_TRIANGLES: usize = 10_000;
+        ensure!(
+            self.vertices <= MAX_VERTICES && self.triangles <= MAX_TRIANGLES,
+            "{scope} collision exceeds the DMX budget: {} vertices (limit {MAX_VERTICES}), {} triangles (limit {MAX_TRIANGLES})",
+            self.vertices,
+            self.triangles
+        );
+        Ok(())
+    }
+}
+
 /// Opposite corners of the region water volume.
 #[derive(Serialize)]
 pub(super) struct WaterBounds([[f32; 3]; 2]);
@@ -69,7 +93,7 @@ pub(super) fn write_models(
     region_path: &str,
     props: &[String],
     max_triangles: NonZeroUsize,
-) -> Result<(Vec<TerrainModel>, Option<WaterBounds>)> {
+) -> Result<(Vec<TerrainModel>, Option<WaterBounds>, CollisionCounts)> {
     let mut groups: BTreeMap<&str, Vec<Triangle>> = BTreeMap::new();
     for triangle in &baked.triangles {
         let prop = props
@@ -79,11 +103,14 @@ pub(super) fn write_models(
     }
     let mut models = Vec::new();
     let mut water = None;
+    let mut counts = CollisionCounts::default();
     for (prop, triangles) in groups {
         let model = format!("garryscape/{region_path}/{prop}");
         let source = root.join("source").join(prop);
         fs::create_dir_all(&source)?;
-        super::dmx::write(&triangles, &source, region_path, prop, max_triangles)?;
+        let collision = super::dmx::write(&triangles, &source, region_path, prop, max_triangles)?;
+        counts.vertices = counts.vertices.saturating_add(collision.vertices);
+        counts.triangles = counts.triangles.saturating_add(collision.triangles);
         let solid = prop != "water";
         if !solid {
             water = Some(water_bounds(&triangles, baked));
@@ -95,7 +122,8 @@ pub(super) fn write_models(
         });
     }
     ensure!(!models.is_empty(), "Region has no terrain models");
-    Ok((models, water))
+    counts.check("Combined terrain")?;
+    Ok((models, water, counts))
 }
 
 /// Match `StudioMDL`'s default 90-degree yaw from DMX to compiled model space.
@@ -131,4 +159,24 @@ fn water_bounds(triangles: &[Triangle], baked: &RegionMesh) -> WaterBounds {
         .fold(mins[2], f32::min);
     mins[2] = (bottom.min(maxs[2] - 1.) - 1.).floor();
     WaterBounds([mins, maxs])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CollisionCounts;
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "the exact limit must be accepted")]
+    fn terrain_dmx_budget_accepts_the_limit_and_rejects_either_excess() {
+        let mut counts = CollisionCounts {
+            vertices: 20_000,
+            triangles: 10_000,
+        };
+        counts.check("Model").unwrap();
+        counts.vertices = 20_001;
+        assert!(counts.check("Model").is_err());
+        counts.vertices = 20_000;
+        counts.triangles = 10_001;
+        assert!(counts.check("Model").is_err());
+    }
 }
