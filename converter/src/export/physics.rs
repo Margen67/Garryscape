@@ -255,10 +255,31 @@ fn merge_flat(polygons: &mut [Option<Vec<Point>>], samples: &[Vec<Point>]) {
     }
 }
 
+/// Reserve flat, grid-aligned rectangles before triangular border details can absorb them.
+fn flat_rectangle(outline: &[Point], mut samples: impl Iterator<Item = Point>) -> bool {
+    let shape = corners(outline);
+    let &[first, _, _, _] = shape.as_slice() else {
+        return false;
+    };
+    let [_, _, height] = first.key();
+    edges(&shape).all(|(start, end)| {
+        let [start_x, start_y, _] = start.key();
+        let [end_x, end_y, _] = end.key();
+        start_x == end_x || start_y == end_y
+    }) && samples.all(|point| {
+        let [_, _, sample_height] = point.key();
+        sample_height == height
+    })
+}
+
 /// Coalesce adjacent faces while protecting material boundaries and holes.
 #[allow(
     clippy::indexing_slicing,
     reason = "edge indices originate from the current polygon list"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the two merge phases share the same edge index and update loop"
 )]
 pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
     let mut polygons: Vec<_> = triangles
@@ -280,6 +301,7 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
             }
         }
     }
+    let mut rectangles_only = true;
     loop {
         let mut neighbors = vec![None; polygons.len()];
         let mut removed = vec![false; polygons.len()];
@@ -307,10 +329,10 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
                 let Some(joined) = boundary(outline, other_polygon) else {
                     continue;
                 };
-                if mergeable(
-                    &joined,
-                    samples[index].iter().chain(&samples[other]).copied(),
-                ) {
+                let source = samples[index].iter().chain(&samples[other]).copied();
+                if (!rectangles_only || flat_rectangle(&joined, source.clone()))
+                    && mergeable(&joined, source)
+                {
                     neighbors[index] = Some((joined, other));
                     removed[other] = true;
                     any_merged = true;
@@ -319,7 +341,11 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
             }
         }
         if !any_merged {
-            break;
+            if !rectangles_only {
+                break;
+            }
+            rectangles_only = false;
+            continue;
         }
         for (index, (polygon, (joined, remove))) in polygons
             .iter_mut()
