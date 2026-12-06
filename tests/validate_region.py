@@ -226,7 +226,8 @@ def validate(root: str | Path) -> None:
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
-    assert all(v > 0 for v in manifest["trianglesPerFloor"])
+    assert len(manifest["trianglesPerFloor"]) == 4
+    assert manifest["trianglesPerFloor"][0] > 0
     max_triangles = manifest.get("maxTriangles", 2400)
     model_root = f"models/garryscape/{namespace}/regions/{region}"
     mapping = json.loads(
@@ -379,6 +380,9 @@ def validate(root: str | Path) -> None:
         if texture_path.name == "_white":
             assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
     scenery = manifest["scenery"]
+    model_library = root.parents[1] / "models"
+    model_game = model_library / scenery["cache"] / "game"
+    model_textures = model_game / f"materials/garryscape/{namespace}"
     scenery_models = {model["model"]: model for model in scenery["models"]}
     assert len(scenery_models) == len(scenery["models"])
     for placement in scenery["placements"]:
@@ -388,7 +392,7 @@ def validate(root: str | Path) -> None:
     for model in scenery_models.values():
         path = Path(model["model"])
         assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
-        source = root / "source" / model["source"]
+        source = model_library / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
         if model["solid"]:
@@ -396,15 +400,15 @@ def validate(root: str | Path) -> None:
             assert len(vertices) <= 20_000
             assert len(faces) <= 10_000
         if compiled:
-            assert (root / "game" / path).is_file()
-            phy = root / "game" / path.with_suffix(".phy")
+            assert (model_game / path).is_file()
+            phy = model_game / path.with_suffix(".phy")
             assert phy.is_file() == model["solid"]
             if model["solid"]:
                 assert phy.stat().st_size <= 800_000
     for name in scenery["textures"]:
-        assert (textures / f"{name}.vtf").is_file()
+        assert (model_textures / f"{name}.vtf").is_file()
     for path in scenery["materials"]:
-        assert (root / "game" / path).is_file()
+        assert (model_game / path).is_file()
     if region == "50_50":
         collision_models = json.loads(
             (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()

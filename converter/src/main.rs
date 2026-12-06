@@ -165,7 +165,11 @@ fn run() -> Result<()> {
     let build = namespace_root.join("regions").join(&id);
     let shared_images = namespace_root.join("textures");
     fs::create_dir_all(&build)?;
-    let fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, x, y)?;
+    let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name)?;
+    let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
+    region_hash.update(&[x, y]);
+    let fingerprint = region_hash.finalize();
+    let models = namespace_root.join("models");
     let marker = build.join("complete.json");
     if !rebuild {
         if let Ok(bytes) = fs::read(&marker) {
@@ -176,7 +180,7 @@ fn run() -> Result<()> {
                         == Some(env!("CARGO_PKG_VERSION"))
                     && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(fingerprint))
-                    && outputs_present(&build, &name, &id, &shared_images)?
+                    && outputs_present(&build, &name, &id, &shared_images, &models)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -193,9 +197,10 @@ fn run() -> Result<()> {
     let placements = scenery::load(&mut cache, &world, scale)?;
     let scenery = export::scenery::write(
         &mut cache,
-        &build,
+        &models,
         &name,
         &shared_images,
+        model_fingerprint,
         scale,
         max_triangles,
         placements,
@@ -234,7 +239,13 @@ fn run() -> Result<()> {
     clippy::too_many_lines,
     reason = "validate all reusable output paths together"
 )]
-fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> Result<bool> {
+fn outputs_present(
+    build: &Path,
+    name: &str,
+    id: &str,
+    shared_images: &Path,
+    models_root: &Path,
+) -> Result<bool> {
     for path in [
         build.join(format!("preview/{id}.gltf")),
         build.join(format!("preview/{id}.bin")),
@@ -292,11 +303,16 @@ fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> 
     let Some(scenery_models) = scenery.get("models").and_then(serde_json::Value::as_array) else {
         return Ok(false);
     };
+    let model_cache = scenery
+        .get("cache")
+        .and_then(serde_json::Value::as_str)
+        .context("Missing shared scenery cache key")?;
+    let scenery_game = models_root.join(model_cache).join("game");
     for (field, base, suffix) in [
-        ("materials", build.join("game"), ""),
+        ("materials", scenery_game.clone(), ""),
         (
             "textures",
-            build.join(format!("game/materials/garryscape/{name}")),
+            scenery_game.join(format!("materials/garryscape/{name}")),
             ".vtf",
         ),
     ] {
@@ -318,11 +334,13 @@ fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> 
             .get("surfaceProp")
             .and_then(serde_json::Value::as_str)
             .context("Invalid model surface property")?;
-        let location = model
+        let source = model
             .get("source")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or(prop);
-        let source = build.join("source").join(location);
+            .map_or_else(
+                || build.join("source").join(prop),
+                |location| models_root.join(location),
+            );
         if model.get("solid").and_then(serde_json::Value::as_bool) == Some(true)
             && !source.join("collision.dmx").is_file()
         {
@@ -385,8 +403,6 @@ fn fingerprint(
     scale: f32,
     max_triangles: core::num::NonZeroUsize,
     name: &str,
-    x: u8,
-    y: u8,
 ) -> Result<u32> {
     let root = if root.join("main_file_cache.dat2").is_file()
         || root.join("main_file_cache.dat2.dat").is_file()
@@ -400,12 +416,12 @@ fn fingerprint(
         .collect::<std::io::Result<Vec<_>>>()?;
     files.sort();
     let mut hash = crc32fast::Hasher::new();
+    hash.update(root.canonicalize()?.as_os_str().as_encoded_bytes());
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&fs::read(std::env::current_exe()?)?);
     hash.update(&scale.to_bits().to_le_bytes());
     hash.update(&max_triangles.get().to_le_bytes());
     hash.update(name.as_bytes());
-    hash.update(&[x, y]);
     for file in files {
         let filename = file
             .file_name()

@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use core::num::NonZeroUsize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -31,7 +31,7 @@ struct Variant {
     textures: BTreeMap<u16, u16>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 /// One scenery model and its compilation dependencies.
 struct Asset {
@@ -41,8 +41,12 @@ struct Asset {
     surface_prop: String,
     /// Whether compiled physics or placement collision is required.
     solid: bool,
-    /// Compilation input directory relative to the source root.
+    /// Compilation input directory relative to the namespace model library.
     source: String,
+    /// Material paths relative to the shared game output.
+    materials: Vec<String>,
+    /// Texture file stems used by this model.
+    textures: BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +65,8 @@ struct Instance {
 #[derive(Default, Serialize)]
 /// Compiled assets and placement information for a region.
 pub(crate) struct Export {
+    /// Namespace-local cache directory associated with the source cache and options.
+    cache: String,
     /// Model assets compiled for the region.
     models: Vec<Asset>,
     /// Scenery placements in the region.
@@ -238,6 +244,7 @@ pub(crate) fn write(
     root: &Path,
     namespace: &str,
     shared: &Path,
+    fingerprint: u32,
 
     scale: f32,
     max_triangles: NonZeroUsize,
@@ -248,8 +255,18 @@ pub(crate) fn write(
         serde_json::from_str(include_str!("../../../collision/models.json"))?;
     let texture_surfaces: BTreeMap<u16, String> =
         serde_json::from_str(include_str!("../../../collision/textures.json"))?;
-    let images = root.join("game/materials/garryscape").join(namespace);
-    let mut native = Textures::new(cache)?;
+    let cache_key = format!("{fingerprint:08x}");
+    let game = root.join(&cache_key).join("game");
+    let images = game.join("materials/garryscape").join(namespace);
+    fs::create_dir_all(&images)?;
+    let library_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(&cache_key).join("convert.lock"))?;
+    library_lock.lock()?;
+    let mut decoder = None;
     let mut groups = BTreeMap::new();
     for placement in placements {
         let key = Variant {
@@ -261,22 +278,46 @@ pub(crate) fn write(
         groups
             .entry(placement.model)
             .or_insert_with(BTreeMap::new)
-            .entry(key)
+            .entry((key, placement.solid))
             .or_insert_with(Vec::new)
             .push(placement);
     }
-    let mut result = Export::default();
+    let mut result = Export {
+        cache: cache_key.clone(),
+        ..Export::default()
+    };
     let mut unavailable = BTreeSet::new();
-    fs::create_dir_all(&images)?;
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
-        let data = cache
-            .file(7, u32::from(model_id), 0)
-            .with_context(|| format!("Loading model {model_id}"))?;
-        let mesh = model::decode(&data).with_context(|| format!("Decoding model {model_id}"))?;
-        let multiple = variants.len() > 1;
-        for (variant, instances) in variants {
-            let (triangles, bindings) = geometry(&mesh, &variant, scale);
+        let mut mesh_cache = None;
+        for ((variant, solid), instances) in variants {
+            let variant_key = crc32fast::hash(&serde_json::to_vec(&(&variant, solid))?);
+            let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
+            let source_dir = root.join(&source);
+            let metadata = source_dir.join("asset.json");
+            if let Some(asset) = read_asset(&metadata, &source_dir, &game, &images)? {
+                add_asset(&mut result, asset, instances);
+                continue;
+            }
+            if mesh_cache.is_none() {
+                let data = cache
+                    .file(7, u32::from(model_id), 0)
+                    .with_context(|| format!("Loading model {model_id}"))?;
+                mesh_cache = Some(
+                    model::decode(&data).with_context(|| format!("Decoding model {model_id}"))?,
+                );
+            }
+            let mesh = mesh_cache
+                .as_ref()
+                .context("Missing decoded scenery model")?;
+            if decoder.is_none() {
+                decoder = Some(Textures::new(cache)?);
+            }
+            let native = decoder
+                .as_mut()
+                .context("Missing scenery texture decoder")?;
+
+            let (triangles, bindings) = geometry(mesh, &variant, scale);
             if triangles.is_empty() {
                 continue;
             }
@@ -297,21 +338,23 @@ pub(crate) fn write(
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
                 "Invalid scenery surface property {surface:?} for {model_id}"
             );
-            let stem = if multiple {
-                format!(
-                    "{surface}_{:08x}",
-                    crc32fast::hash(&serde_json::to_vec(&variant)?)
-                )
-            } else {
-                surface.to_owned()
+            let base_variant = variant.scale == [128; 3]
+                && !variant.mirror
+                && variant.colors.is_empty()
+                && variant.textures.is_empty();
+            let stem = match (base_variant, solid) {
+                (true, true) => surface.to_owned(),
+                (true, false) => format!("{surface}_nonsolid"),
+                _ => format!("{surface}_{variant_key:08x}"),
             };
             let path = format!("{namespace}/models/{model_id}");
-            let source = format!("scenery/{model_id}/{stem}");
-            let source_dir = root.join("source").join(&source);
             let material_root = format!("materials/models/garryscape/{path}");
-            let materials = root.join("game").join(&material_root);
+            let materials = game.join(&material_root);
+            let mut asset_materials = Vec::new();
+            let mut asset_textures = BTreeSet::new();
             fs::create_dir_all(&source_dir)?;
             fs::create_dir_all(&materials)?;
+            super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
             let mut names = Vec::new();
             for (index, texture) in bindings.into_iter().enumerate() {
                 let uses_palette = texture.is_none();
@@ -330,7 +373,10 @@ pub(crate) fn write(
                     || if uses_palette { "_palette" } else { "_white" }.to_owned(),
                     |id| id.to_string(),
                 );
-                if result.textures.insert(texture_name.clone()) {
+                let _: bool = asset_textures.insert(texture_name.clone());
+                if result.textures.insert(texture_name.clone())
+                    && !images.join(format!("{texture_name}.vtf")).is_file()
+                {
                     if let Some(texture_id) = available {
                         let id = i32::from(texture_id);
                         let image = native
@@ -370,10 +416,9 @@ pub(crate) fn write(
                 };
                 fs::write(materials.join(format!("{name}.vmt")),
                     format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{surface}\"\n{cutout}}}\n"))?;
-                result.materials.push(format!("{material_root}/{name}.vmt"));
+                asset_materials.push(format!("{material_root}/{name}.vmt"));
                 names.push(name);
             }
-            let solid = instances.iter().any(|placement| placement.solid);
             dmx::write_scenery(
                 &triangles,
                 &names,
@@ -384,22 +429,59 @@ pub(crate) fn write(
                 solid,
                 max_triangles,
             )?;
-            let model = format!("models/garryscape/{path}/{stem}.mdl");
-            for placement in instances {
-                result.placements.push(Instance {
-                    model: model.clone(),
-                    position: placement.position,
-                    yaw: placement.yaw,
-                    solid: placement.solid,
-                });
-            }
-            result.models.push(Asset {
-                model,
+            let asset = Asset {
+                model: format!("models/garryscape/{path}/{stem}.mdl"),
                 surface_prop: surface.to_owned(),
                 solid,
                 source,
-            });
+                materials: asset_materials,
+                textures: asset_textures,
+            };
+            super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
+            add_asset(&mut result, asset, instances);
         }
     }
     Ok(result)
+}
+
+/// Check references before reusing an already exported scenery variant.
+fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Result<Option<Asset>> {
+    let Ok(data) = fs::read(metadata) else {
+        return Ok(None);
+    };
+    let asset: Asset = serde_json::from_slice(&data)?;
+    if !asset.materials.iter().all(|path| game.join(path).is_file())
+        || !asset
+            .textures
+            .iter()
+            .all(|name| images.join(format!("{name}.vtf")).is_file())
+        || (asset.solid && !source.join("collision.dmx").is_file())
+    {
+        return Ok(None);
+    }
+    let Ok(qc) = fs::read_to_string(source.join("model.qc")) else {
+        return Ok(None);
+    };
+    for line in qc.lines().filter(|line| line.starts_with("$body ")) {
+        let name = line.split('"').nth(1).context("Invalid shared model QC")?;
+        if !source.join(name).is_file() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(asset))
+}
+
+/// Add one shared model and its region-specific spawn positions to the manifest.
+fn add_asset(export: &mut Export, asset: Asset, instances: Vec<Placement>) {
+    for instance in instances {
+        export.placements.push(Instance {
+            model: asset.model.clone(),
+            position: instance.position,
+            yaw: instance.yaw,
+            solid: instance.solid,
+        });
+    }
+    export.materials.extend(asset.materials.iter().cloned());
+    export.textures.extend(asset.textures.iter().cloned());
+    export.models.push(asset);
 }

@@ -22,6 +22,19 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $PSNativeCommandArgumentPassing = 'Standard'
 
+function Lock-ModelLibrary([string]$Path) {
+    $deadline = [DateTime]::UtcNow.AddMinutes(5)
+    while ($true) {
+        try {
+            return [IO.File]::Open($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        catch [IO.IOException] {
+            if ([DateTime]::UtcNow -ge $deadline) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 function Get-FullPath {
     param([string]$Path)
 
@@ -69,6 +82,7 @@ Only terrain is implemented. Region coordinates are required.
     exit 0
 }
 
+$sharedLock = $null
 try {
     if ($Kind -cne 'regions') { throw 'Only regions are implemented.' }
     if ($X -notmatch '^[0-9]{1,3}$' -or $Y -notmatch '^[0-9]{1,3}$') {
@@ -180,7 +194,13 @@ try {
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
     $models = @($manifest.models)
-    if ($manifest.scenery -and $manifest.scenery.models) { $models += @($manifest.scenery.models) }
+    $modelLibrary = Join-Path $Output "$Name/models"
+    $sceneryGame = $game
+    if ($manifest.scenery -and $manifest.scenery.models) {
+        $models += @($manifest.scenery.models)
+        $sceneryGame = Join-Path $modelLibrary "$($manifest.scenery.cache)/game"
+        $sharedLock = Lock-ModelLibrary (Join-Path $sceneryGame 'compile.lock')
+    }
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.dx80.vtx', '.sw.vtx', '.phy'
     $complete = Join-Path $build 'complete.json'
@@ -189,7 +209,7 @@ try {
     $compilerFlags = '-fastbuild', '-verbose'
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
     $toolSignature = "$toolHash $($compilerFlags -join ' ')"
-    $missingOutputs = foreach ($entry in $models) {
+    $missingOutputs = foreach ($entry in $manifest.models) {
         $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
         foreach ($suffix in $expected) {
@@ -201,22 +221,39 @@ try {
     $reuse = !$Rebuild -and $validOutputs -and [IO.File]::Exists($toolMarker) -and [IO.File]::Exists($compiled) -and
     $toolSignature -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
     (Get-FileHash -LiteralPath $complete).Hash -ceq (Get-FileHash -LiteralPath $compiled).Hash
-    if (!$reuse) {
-        $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
-        [IO.File]::Delete($compiled)
-        foreach ($entry in $models) {
-            $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
-            $modelSource = Join-Path $source ($entry.source ?? $entry.surfaceProp)
-            $qc = Join-Path $modelSource 'model.qc'
-            $log = Join-Path $modelSource 'compile.log'
-            "Compiling $qc"
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stem))
-            foreach ($suffix in $suffixes) { [IO.File]::Delete("$stem$suffix") }
-            [IO.File]::WriteAllText($log, '')
-            $gameInfo = Join-Path $game 'gameinfo.txt'
-            Push-Location -LiteralPath $modelSource
-            try {
-                [IO.File]::WriteAllText($gameInfo, @'
+    if (!$reuse) { [IO.File]::Delete($compiled) }
+    $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
+    $sharedCount = 0
+    foreach ($entry in $models) {
+        $isShared = [bool]$entry.source
+        if (!$isShared -and $reuse) { continue }
+        $modelGame = if ($isShared) { $sceneryGame } else { $game }
+        $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
+        $modelSource = if ($isShared) { Join-Path $modelLibrary $entry.source } else { Join-Path $source $entry.surfaceProp }
+        $expected = if ($entry.solid) { $required + '.phy' } else { $required }
+        $assetMarker = Join-Path $modelSource 'compiled-tool.txt'
+        if ($isShared -and [IO.File]::Exists($assetMarker) -and
+            $toolSignature -ceq [IO.File]::ReadAllText($assetMarker).Trim()) {
+            $missing = foreach ($suffix in $expected) {
+                $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
+                if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
+            }
+            if (!$missing) {
+                $sharedCount++
+                continue
+            }
+        }
+        if ($isShared) { [IO.File]::Delete($assetMarker) }
+        $qc = Join-Path $modelSource 'model.qc'
+        $log = Join-Path $modelSource 'compile.log'
+        "Compiling $qc"
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stem))
+        foreach ($suffix in $suffixes) { [IO.File]::Delete("$stem$suffix") }
+        [IO.File]::WriteAllText($log, '')
+        $gameInfo = Join-Path $modelGame 'gameinfo.txt'
+        Push-Location -LiteralPath $modelSource
+        try {
+            [IO.File]::WriteAllText($gameInfo, @'
 "GameInfo"
 {
 "game" "Garryscape asset build"
@@ -230,31 +267,32 @@ try {
 }
 }
 '@)
-                & $StudioMdl -game $game @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
-                if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
-            }
-            finally {
-                Pop-Location
-                [IO.File]::Delete($gameInfo)
-            }
-            $expected = if ($entry.solid) { $required + '.phy' } else { $required }
-            foreach ($suffix in $expected) {
-                $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
-                if (!$asset -or $asset.PSIsContainer -or !$asset.Length) {
-                    throw "StudioMDL did not produce $stem$suffix. See $log."
-                }
-            }
-            if (Select-String -LiteralPath $log -Pattern $failurePattern -Quiet) {
-                throw "StudioMDL reported errors. See $log."
+            & $StudioMdl -game $modelGame @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
+            if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
+        }
+        finally {
+            Pop-Location
+            [IO.File]::Delete($gameInfo)
+        }
+        foreach ($suffix in $expected) {
+            $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
+            if (!$asset -or $asset.PSIsContainer -or !$asset.Length) {
+                throw "StudioMDL did not produce $stem$suffix. See $log."
             }
         }
+        if (Select-String -LiteralPath $log -Pattern $failurePattern -Quiet) {
+            throw "StudioMDL reported errors. See $log."
+        }
+        if ($isShared) { [IO.File]::WriteAllText($assetMarker, "$toolSignature`n") }
     }
+    if ($sharedCount) { "Reused $sharedCount compiled scenery models." }
     $maxPhysicsBytes = 800000
     $terrainPhysicsBytes = [long]0
     $terrainModelPaths = @($manifest.models.model)
     foreach ($entry in $models) {
         if (!$entry.solid) { continue }
-        $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
+        $modelGame = if ($entry.source) { $sceneryGame } else { $game }
+        $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
         $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
         if ($physicsBytes -gt $maxPhysicsBytes) {
             throw "Model $($entry.model) exceeds the collision PHY budget: $physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game."
@@ -278,10 +316,11 @@ try {
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
         foreach ($entry in $models) {
+            $modelGame = if ($entry.source) { $sceneryGame } else { $game }
             $stem = $entry.model.Substring(0, $entry.model.Length - 4)
             $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
             foreach ($suffix in $shipped) {
-                $file = Join-Path $game "$stem$suffix"
+                $file = Join-Path $modelGame "$stem$suffix"
                 if ([IO.File]::Exists($file)) {
                     Copy-Asset $file (Join-Path $staged "$stem$suffix")
                 }
@@ -289,9 +328,7 @@ try {
         }
         $materials = "materials/models/garryscape/$region"
         $textures = "materials/garryscape/$Name"
-        $sourceTextures = @($manifest.sourceTextures)
-        if ($manifest.scenery -and $manifest.scenery.textures) { $sourceTextures += @($manifest.scenery.textures) }
-        foreach ($texture in ($sourceTextures | Sort-Object -Unique)) {
+        foreach ($texture in $manifest.sourceTextures) {
             Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
         }
         if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
@@ -300,8 +337,12 @@ try {
             Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
         }
         if ($manifest.scenery) {
+            foreach ($texture in $manifest.scenery.textures) {
+                if ($texture -cin $manifest.sourceTextures) { continue }
+                Copy-Asset (Join-Path $sceneryGame "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
+            }
             foreach ($vmt in $manifest.scenery.materials) {
-                Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
+                Copy-Asset (Join-Path $sceneryGame $vmt) (Join-Path $staged $vmt)
             }
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
@@ -321,4 +362,7 @@ try {
 catch {
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")
     exit 1
+}
+finally {
+    if ($sharedLock) { $sharedLock.Dispose() }
 }

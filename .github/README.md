@@ -139,6 +139,11 @@ The manifest records WebP checksums for verification.
 ### Static scenery
 
 The region export reads scenery placements and model definitions from the cache.
+Scenery DMX, compiled models, and material files are shared by regions under
+`output/<namespace>/models/`. Within that library, a cache and build-options
+key separates incompatible exports. Moving to a new region or rebuilding a
+region reuses valid scenery assets already exported from the same cache with
+the same options. Scenery placement lists stay in the region manifest.
 The addon places compiled models using the cache's movement clipping flags.
 Non-blocking instances are spawned without collision. Blocking models use
 simple baked convex proxies. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
