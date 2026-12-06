@@ -303,7 +303,7 @@ def validate(root: str | Path) -> None:
         assert "source" not in texture
         image = doc["images"][texture["extensions"][webp_extension]["source"]]
         texture_id = str(surface["texture"]) if surface["rect"][2] else "_white"
-        assert image["uri"] == f"../../../../textures/{texture_id}.webp"
+        assert image["uri"] == f"../../../textures/{texture_id}.webp"
         expected_dimensions = tuple(surface["rect"][2:]) if surface["rect"][2] else (1, 1)
         webp = (folder / image["uri"]).read_bytes()
         assert zlib.crc32(webp) == manifest["previewTextures"][texture_id]

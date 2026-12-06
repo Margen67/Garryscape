@@ -162,7 +162,7 @@ pub(crate) fn write(
     let buffer_name = format!("{id}.bin");
     let images = texture_names
         .iter()
-        .map(|name| json!({"uri":format!("../../../../textures/{name}.webp")}))
+        .map(|name| json!({"uri":format!("../../../textures/{name}.webp")}))
         .collect::<Vec<_>>();
     let textures = (0..images.len())
         .map(|source| json!({"sampler":0_i32,"extensions":{"EXT_texture_webp":{"source":source}}}))
@@ -235,7 +235,7 @@ mod tests {
         ));
         let directory = root.join("namespace/regions/fixture/preview");
         write(&baked, &directory, "fixture", &["123".into()], &[0]).unwrap();
-        let shared = directory.join("../../../../textures");
+        let shared = root.join("namespace/textures");
         fs::create_dir_all(&shared).unwrap();
         let texture = shared.join("123.webp");
         let checksum = crate::export::write_webp(&baked.pixels, 2, 2, &texture).unwrap();
@@ -247,7 +247,7 @@ mod tests {
             serde_json::from_slice(&fs::read(directory.join("fixture.gltf")).unwrap()).unwrap();
         assert_eq!(
             document["images"][0]["uri"],
-            "../../../../textures/123.webp"
+            "../../../textures/123.webp"
         );
         assert_eq!(document["extensionsRequired"][0], "EXT_texture_webp");
         assert_eq!(

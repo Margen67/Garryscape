@@ -24,7 +24,7 @@ s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
 (b/'game').mkdir(exist_ok=True)
 preview=b/'preview';preview.mkdir(exist_ok=True)
-textures=out/'textures';textures.mkdir(exist_ok=True)
+textures=out/ns/'textures';textures.mkdir(exist_ok=True)
 (textures/'123.webp').write_bytes(b'texture')
 (preview/f'{key}.gltf').write_text('{}')
 m=b/'game/materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exist_ok=True)
@@ -283,7 +283,7 @@ exit $LASTEXITCODE""",
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.counter.exists())
         self.assertFalse(self.addon.exists())
-        self.assertTrue((self.path / "relative output/textures/123.webp").is_file())
+        self.assertTrue((self.path / "relative output/2009scape/textures/123.webp").is_file())
 
     def test_region_required(self) -> None:
         """Reject conversion without both region coordinates."""

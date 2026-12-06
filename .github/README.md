@@ -66,7 +66,7 @@ rather than silently substituting a texture.
 For `regions 50 50`, namespace `2009scape`:
 
 ```text
-output/
+output/2009scape/
   textures/<cache-texture-id>.webp
 output/2009scape/regions/50_50/
   preview/
@@ -125,7 +125,7 @@ transitions. Previous shader experiments are kept in
 [archive/terrain-shaders](../archive/terrain-shaders).
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
-All previews in an output folder share lossless WebPs by cache texture ID in `textures/`.
+Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/textures/`.
 Use separate output folders for caches whose IDs represent different images.
 The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
 The manifest records native image rectangles and CRCs for verification.
