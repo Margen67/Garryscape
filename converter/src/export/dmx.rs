@@ -93,21 +93,35 @@ impl Dmx {
 }
 /// Serialize native triangles as a root-bound DMX mesh body.
 pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
-    named_body(triangles, number, &[])
+    named_body(triangles, number, &[], false)
 }
 
 /// Write a DMX body with explicit material names.
-fn named_body(triangles: &[Triangle], number: usize, names: &[String]) -> String {
+fn named_body(triangles: &[Triangle], number: usize, names: &[String], weld: bool) -> String {
     let mut faces = BTreeMap::<usize, Vec<_>>::new();
     let mut vertices = Vec::new();
+    let mut vertex_indices = BTreeMap::new();
     for triangle in triangles {
-        let first = vertices.len();
-        faces.entry(triangle.material).or_default().push([
-            first,
-            first.saturating_add(1),
-            first.saturating_add(2),
-        ]);
-        vertices.extend(triangle.vertices);
+        let indices = triangle.vertices.map(|vertex| {
+            if weld {
+                let key = (
+                    triangle.material,
+                    vertex.pos.map(f32::to_bits),
+                    vertex.normal.map(f32::to_bits),
+                    vertex.uv.map(f32::to_bits),
+                );
+                *vertex_indices.entry(key).or_insert_with(|| {
+                    let index = vertices.len();
+                    vertices.push(vertex);
+                    index
+                })
+            } else {
+                let index = vertices.len();
+                vertices.push(vertex);
+                index
+            }
+        });
+        faces.entry(triangle.material).or_default().push(indices);
     }
     mesh_body(&vertices, &faces, number, names)
 }
@@ -348,7 +362,7 @@ pub(super) fn write_scenery(
     for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
         fs::write(
             source.join(format!("reference_{index}.dmx")),
-            named_body(chunk, index, names),
+            named_body(chunk, index, names, true),
         )?;
         writeln!(qc, "$body scenery_{index} \"reference_{index}.dmx\"")?;
     }

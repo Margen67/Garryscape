@@ -131,7 +131,9 @@ translucent blending, and fog tinted by the cache water color. Fog viewed
 through the surface depends on vertical depth below it. The PowerShell installer
 builds both HLSL stages using Windows D3DCompile. The glTF preview retains the
 static cache texture. Both exports use hard terrain transitions.
-The **Water fog** checkbox in **Utilities → Garryscape → Settings** controls the depth pass.
+In **Utilities → Garryscape → Settings**, **Water fog** controls the depth pass.
+Turn off **Custom water shader** to use the stock translucent material and
+disable the custom water animation and its depth pass.
 
 When replacing an existing addon, the installer saves the previous version in
 `%TEMP%` as `garryscape-previous-<guid>`.

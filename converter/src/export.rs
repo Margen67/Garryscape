@@ -23,7 +23,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 24;
+pub(crate) const OUTPUT_SCHEMA: u64 = 25;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -333,7 +333,25 @@ fn write_native_materials(
             }
         };
         material_textures.push(binding);
-        if let Some([red, green, blue]) = surface.water_color {
+        let [red, green, blue, opacity] = surface.tint;
+        let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
+            String::new()
+        } else {
+            format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
+        };
+        let (suffix, blend) = if surface.water {
+            (
+                "_stock",
+                format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n"),
+            )
+        } else {
+            ("", String::new())
+        };
+        fs::write(
+            materials.join(format!("{index}{suffix}.vmt")),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}{blend}}}\n"),
+        )?;
+        if let Some([fog_red, fog_green, fog_blue]) = surface.water_color {
             let uv_scale = surface.scale / 1024.;
             let distance_scale = 2. / baked.scale;
             fs::write(
@@ -355,9 +373,9 @@ fn write_native_materials(
 "$linearread_texture1" "1"
 "$linearread_basetexture" "1"
 "$linearwrite" "1"
-"$c0_x" "{red}"
-"$c0_y" "{green}"
-"$c0_z" "{blue}"
+"$c0_x" "{fog_red}"
+"$c0_y" "{fog_green}"
+"$c0_z" "{fog_blue}"
 "$c0_w" "{uv_scale}"
 "$c1_y" "{distance_scale}"
 "Proxies"
@@ -373,18 +391,7 @@ fn write_native_materials(
 "#
                 ),
             )?;
-            continue;
         }
-        let [red, green, blue, _] = surface.tint;
-        let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
-            String::new()
-        } else {
-            format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
-        };
-        fs::write(
-            materials.join(format!("{index}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}}}\n"),
-        )?;
     }
     Ok(ExportedTextures {
         names,

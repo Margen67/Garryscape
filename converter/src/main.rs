@@ -289,16 +289,21 @@ fn outputs_present(
             return Ok(false);
         }
     }
-    for i in 0..manifest
-        .get("materialCount")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-    {
-        if !build
-            .join(format!(
-                "game/materials/models/garryscape/{name}/regions/{id}/{i}.vmt"
-            ))
-            .is_file()
+    let Some(materials) = manifest
+        .get("materials")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    let material_directory = build.join(format!(
+        "game/materials/models/garryscape/{name}/regions/{id}"
+    ));
+    for (index, material) in materials.iter().enumerate() {
+        if !material_directory.join(format!("{index}.vmt")).is_file()
+            || (material.get("water").and_then(serde_json::Value::as_bool) == Some(true)
+                && !material_directory
+                    .join(format!("{index}_stock.vmt"))
+                    .is_file())
         {
             return Ok(false);
         }

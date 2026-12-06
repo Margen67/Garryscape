@@ -378,6 +378,11 @@ try {
         for ($index = 0; $index -lt $manifest.materialCount; $index++) {
             $vmt = "$materials/$index.vmt"
             Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
+            $surface = if ($manifest.materials) { $manifest.materials[$index] }
+            if ($surface.water) {
+                $stockVmt = "$materials/${index}_stock.vmt"
+                Copy-Asset (Join-Path $game $stockVmt) (Join-Path $staged $stockVmt)
+            }
         }
         if ($manifest.scenery) {
             foreach ($texture in $manifest.scenery.textures) {

@@ -409,11 +409,7 @@ pub(crate) fn write(
                     .is_some_and(|image| {
                         image.pixels.iter().any(|&[_, _, _, opacity]| opacity < 255)
                     });
-                let cutout = if alpha {
-                    "\"$alphatest\" \"1\"\n\"$nocull\" \"1\"\n"
-                } else {
-                    ""
-                };
+                let cutout = if alpha { "\"$alphatest\" \"1\"\n" } else { "" };
                 fs::write(materials.join(format!("{name}.vmt")),
                     format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{surface}\"\n{cutout}}}\n"))?;
                 asset_materials.push(format!("{material_root}/{name}.vmt"));
