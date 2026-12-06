@@ -5,6 +5,7 @@ pub(crate) mod gltf;
 pub(crate) mod vtf;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
+use core::num::NonZeroUsize;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
@@ -90,7 +91,13 @@ fn remove_legacy_sources(source: &Path, namespace: &str, id: &str) -> Result<()>
     clippy::float_arithmetic,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) -> Result<()> {
+pub(crate) fn write(
+    baked: &RegionMesh,
+    root: &Path,
+    namespace: &str,
+    id: &str,
+    max_triangles: NonZeroUsize,
+) -> Result<()> {
     let source = root.join("source");
     let materials = root
         .join("game/materials/models/garryscape")
@@ -124,13 +131,13 @@ pub(crate) fn write(baked: &RegionMesh, root: &Path, namespace: &str, id: &str) 
         preview.join("open_in_blender.py"),
         include_str!("../../tools/open_in_blender.py"),
     )?;
-    dmx::write(baked, &source, namespace, id)?;
+    dmx::write(baked, &source, namespace, id, max_triangles)?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema":6_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"previewTextures":preview_textures,"collision":false,"padding":0_i32,"resizedImages":0_i32,
-            "materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
+            "maxTriangles":max_triangles.get(),"materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
             "groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),

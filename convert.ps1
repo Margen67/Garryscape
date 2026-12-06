@@ -8,6 +8,7 @@ param(
     [Parameter(Position = 2)][string]$Y,
     [string]$Cache,
     [double]$Scale = 0.68,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaxTriangles = 2400,
     [string]$Name = '2009scape',
     [string]$Output = (Join-Path $PSScriptRoot 'output'),
     [string]$StudioMdl = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe',
@@ -56,6 +57,7 @@ if ($Help -or !$PSBoundParameters.Count) {
 Usage: ./convert.ps1 regions X Y [options]
   -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
   -Scale NUMBER     Model scale (default: 0.68)
+  -MaxTriangles N   Maximum triangles per DMX body (default: 2400)
   -Name NAME        Namespace (default: 2009scape; empty string uses 530)
   -Output PATH      Build and preview directory (default: output beside this script)
   -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
@@ -126,7 +128,7 @@ try {
     $cli = Join-Path $PSScriptRoot 'converter/target/release/garryscape-convert'
     if ($IsWindows) { $cli += '.exe' }
     $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--name', $Name, '--output', $Output)
+    $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--max-triangles', $MaxTriangles, '--name', $Name, '--output', $Output)
     if ($Rebuild) { $converterArgs += '--rebuild' }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }

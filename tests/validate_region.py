@@ -11,7 +11,7 @@ import zlib
 from pathlib import Path
 
 
-def parse_dmx(path: Path) -> set[str]:
+def parse_dmx(path: Path, max_triangles: int) -> set[str]:
     """Validate DMX element references and return their IDs.
 
     Returns:
@@ -55,7 +55,7 @@ def parse_dmx(path: Path) -> set[str]:
                 )
         if kind == "DmeVertexData":
             count = len(fields["positions"][1])
-            assert 0 < count <= 7200
+            assert 0 < count <= 3 * max_triangles
             assert count % 3 == 0
             for name in ("normals", "textureCoordinates", "jointWeights", "jointIndices"):
                 assert len(fields[name][1]) == count
@@ -116,8 +116,9 @@ def validate(root: str | Path) -> None:
     assert all(v > 0 for v in manifest["trianglesPerFloor"])
     source = root / "source"
     ids: set[str] = set()
+    max_triangles = manifest.get("maxTriangles", 2400)
     for path in sorted(source.glob("reference_*.dmx")):
-        group = parse_dmx(path)
+        group = parse_dmx(path, max_triangles)
         assert not ids.intersection(group), "DMX bodies share UUIDs"
         ids.update(group)
     qc = (source / "model.qc").read_text()

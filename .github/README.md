@@ -27,6 +27,7 @@ Defaults:
 | Setting | Path/value |
 | --- | --- |
 | Cache | `$env:USERPROFILE/2009scape/cache/runescape` |
+| Max triangles per DMX body | 2400 (override with -MaxTriangles or --max-triangles) |
 | Scale | `0.68` |
 | Namespace | `2009scape` |
 | StudioMDL | `C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe` |
@@ -82,7 +83,7 @@ output/2009scape/regions/50_50/
       <cache-texture-id>.vtf
       _white.vtf
     materials/models/garryscape/2009scape/regions/50_50/
-      0.vmt ... 23.vmt
+      0.vmt ... 22.vmt
   manifest.json
   cache-crcs.json
   complete.json

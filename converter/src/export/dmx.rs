@@ -3,10 +3,10 @@
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
 use crate::region::{RegionMesh, Triangle};
 use anyhow::Result;
-use core::fmt::Write as _;
+use core::{fmt::Write as _, num::NonZeroUsize};
 use std::{fs, path::Path};
-/// Maximum native triangles per DMX body to avoid importer limits.
-const BODY_TRIANGLES: usize = 2400;
+/// Default triangle cap per DMX body to avoid importer crashes.
+pub(crate) const DEFAULT_MAX_TRIANGLES: NonZeroUsize = NonZeroUsize::new(2400).unwrap();
 /// Keyvalues2 model-format DMX text builder.
 struct Dmx {
     /// Accumulated DMX document.
@@ -236,9 +236,17 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     d.text
 }
 /// Write DMX mesh bodies and the QC that compiles them into one model.
-pub(crate) fn write(baked: &RegionMesh, source: &Path, namespace: &str, id: &str) -> Result<()> {
+pub(crate) fn write(
+    baked: &RegionMesh,
+    source: &Path,
+    namespace: &str,
+    id: &str,
+    max_triangles: NonZeroUsize,
+) -> Result<()> {
     let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/{id}/\"\n$upaxis Z\n$staticprop\n$surfaceprop dirt\n");
-    for (i, triangles) in baked.triangles.chunks(BODY_TRIANGLES).enumerate() {
+    let bodies = baked.triangles.chunks(max_triangles.get());
+    let body_count = bodies.len();
+    for (i, triangles) in bodies.enumerate() {
         fs::write(
             source.join(format!("reference_{i}.dmx")),
             body(triangles, i),
@@ -247,6 +255,22 @@ pub(crate) fn write(baked: &RegionMesh, source: &Path, namespace: &str, id: &str
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     fs::write(source.join("model.qc"), qc)?;
+    for result in fs::read_dir(source)? {
+        let entry = result?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| {
+                name.strip_prefix("reference_")?
+                    .strip_suffix(".dmx")?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .is_some_and(|index| index >= body_count)
+        {
+            super::remove_generated_file(&entry.path())?;
+        }
+    }
     Ok(())
 }
 #[cfg(test)]
