@@ -8,6 +8,7 @@ import re
 import struct
 import sys
 import zlib
+from collections import Counter
 from pathlib import Path
 
 
@@ -99,6 +100,25 @@ def validate_vtf(path: Path) -> tuple[int, int, int]:
     return width, height, zlib.crc32(data[-width * height * 4 :])
 
 
+def compiled_positions(path: Path) -> list[tuple[float, float, float]]:
+    """Read LOD zero positions from the compiled model's VVD companion.
+
+    Returns:
+        Model-space positions rounded to one hundredth of a Source unit.
+
+    """
+    data = path.read_bytes()
+    assert data.startswith(b"IDSV")
+    count = struct.unpack_from("<I", data, 16)[0]
+    vertices = struct.unpack_from("<I", data, 56)[0]
+    return [
+        (round(x, 2), round(y, 2), round(z, 2))
+        for x, y, z in (
+            struct.unpack_from("<fff", data, vertices + index * 48 + 16) for index in range(count)
+        )
+    ]
+
+
 def validate(root: str | Path) -> None:
     """Validate a converted region against its manifest and format invariants.
 
@@ -121,6 +141,9 @@ def validate(root: str | Path) -> None:
     assert {entry["surfaceProp"] for entry in manifest["models"]} == {
         mapping.get(str(surface["texture"]), "concrete") for surface in manifest["materials"]
     }
+    compiled = (root / "compiled.json").is_file() and (root / "compiled.json").read_bytes() == (
+        root / "complete.json"
+    ).read_bytes()
     collision_triangles = 0
     for model in manifest["models"]:
         prop = model["surfaceProp"]
@@ -139,12 +162,22 @@ def validate(root: str | Path) -> None:
             assert model["collisionPath"] is None
             mins, maxs = manifest["waterBounds"]
             assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
+            if compiled:
+                positions = compiled_positions((root / "game" / model["model"]).with_suffix(".vvd"))
+                axes = list(zip(*positions, strict=True))
+                assert all(round(mins[axis], 2) == min(axes[axis]) for axis in range(2))
+                assert all(round(maxs[axis], 2) == max(axes[axis]) for axis in range(3))
         else:
             geometry = json.loads((root / "game" / model["collisionPath"]).read_text())
             assert geometry
             assert len(geometry) % 3 == 0
             assert all(len(point) == 3 and all(map(math.isfinite, point)) for point in geometry)
             collision_triangles += len(geometry) // 3
+            if compiled:
+                positions = compiled_positions((root / "game" / model["model"]).with_suffix(".vvd"))
+                assert Counter(positions) == Counter(
+                    (round(x, 2), round(y, 2), round(z, 2)) for x, y, z in geometry
+                ), f"{prop} collision and compiled vertices are misaligned"
     assert manifest["collision"] == bool(collision_triangles)
     assert 0 <= collision_triangles <= manifest["triangles"]
     if region == "50_50":

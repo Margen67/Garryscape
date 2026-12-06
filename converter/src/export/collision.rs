@@ -93,7 +93,11 @@ pub(super) fn write_models(
             fs::create_dir_all(path.parent().context("Missing collision directory")?)?;
             let vertices: Vec<_> = triangles
                 .iter()
-                .flat_map(|triangle| triangle.vertices.map(|vertex| vertex.pos))
+                .flat_map(|triangle| {
+                    triangle
+                        .vertices
+                        .map(|vertex| compiled_position(vertex.pos))
+                })
                 .collect();
             fs::write(path, serde_json::to_vec(&vertices)?)?;
             Some(relative)
@@ -108,13 +112,26 @@ pub(super) fn write_models(
     Ok((models, water))
 }
 
+/// Match `StudioMDL`'s default 90-degree yaw from DMX to compiled model space.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "quarter-turn coordinate conversion"
+)]
+fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [-y, x, z]
+}
+
 /// Enclose the water triangles above the underwater terrain.
 #[allow(clippy::float_arithmetic, reason = "bounds are in Source units")]
 fn water_bounds(triangles: &[Triangle], baked: &RegionMesh) -> WaterBounds {
     let mut mins = [f32::INFINITY; 3];
     let mut maxs = [f32::NEG_INFINITY; 3];
     for vertex in triangles.iter().flat_map(|triangle| triangle.vertices) {
-        for ((min, max), coord) in mins.iter_mut().zip(&mut maxs).zip(vertex.pos) {
+        for ((min, max), coord) in mins
+            .iter_mut()
+            .zip(&mut maxs)
+            .zip(compiled_position(vertex.pos))
+        {
             *min = min.min(coord);
             *max = max.max(coord);
         }
