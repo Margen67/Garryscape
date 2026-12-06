@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Merge adjoining coplanar terrain faces before baking convex collision.
 use crate::region::Triangle;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 /// A terrain point in DMX space.
 #[derive(Clone, Copy)]
@@ -128,32 +128,44 @@ fn mergeable(points: &[Point]) -> bool {
 pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
     let mut polygons: Vec<_> = triangles
         .iter()
-        .map(|triangle| triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec())
+        .map(|triangle| Some(triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec()))
         .collect();
-    loop {
-        let mut lookup = BTreeMap::new();
-        for (index, polygon) in polygons.iter().enumerate() {
-            for (edge, (first, second)) in edges(polygon).enumerate() {
-                let _: &mut (usize, usize) = lookup
+    let mut lookup = BTreeMap::new();
+    for (index, polygon) in polygons.iter().enumerate() {
+        if let Some(outline) = polygon.as_ref() {
+            for (edge, (first, second)) in edges(outline).enumerate() {
+                let _: bool = lookup
                     .entry((first.key(), second.key()))
-                    .or_insert((index, edge));
+                    .or_insert_with(BTreeSet::new)
+                    .insert((index, edge));
             }
         }
+    }
+    loop {
         let mut neighbors = vec![None; polygons.len()];
         let mut removed = vec![false; polygons.len()];
         let mut any_merged = false;
         for (index, polygon) in polygons.iter().enumerate() {
+            let Some(outline) = polygon.as_ref() else {
+                continue;
+            };
             if removed[index] {
                 continue;
             }
-            for (edge, (first, second)) in edges(polygon).enumerate() {
-                let Some(&(other, other_edge)) = lookup.get(&(second.key(), first.key())) else {
+            for (edge, (first, second)) in edges(outline).enumerate() {
+                let Some(&(other, other_edge)) = lookup
+                    .get(&(second.key(), first.key()))
+                    .and_then(BTreeSet::first)
+                else {
                     continue;
                 };
                 if other <= index || removed[other] {
                     continue;
                 }
-                let joined = boundary(polygon, edge, &polygons[other], other_edge);
+                let Some(other_polygon) = polygons[other].as_ref() else {
+                    continue;
+                };
+                let joined = boundary(outline, edge, other_polygon, other_edge);
                 if mergeable(&joined) {
                     neighbors[index] = Some(joined);
                     removed[other] = true;
@@ -165,16 +177,39 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
         if !any_merged {
             break;
         }
-        polygons = polygons
-            .into_iter()
-            .zip(neighbors)
-            .zip(removed)
-            .filter(|&(_, skip)| !skip)
-            .map(|((polygon, joined), _)| joined.unwrap_or(polygon))
-            .collect();
+        for (index, (polygon, (joined, remove))) in polygons
+            .iter_mut()
+            .zip(neighbors.into_iter().zip(removed))
+            .enumerate()
+        {
+            if !remove && joined.is_none() {
+                continue;
+            }
+            if let Some(previous) = polygon.take() {
+                for (edge, (first, second)) in edges(&previous).enumerate() {
+                    let key = (first.key(), second.key());
+                    if let Entry::Occupied(mut entry) = lookup.entry(key) {
+                        let _: bool = entry.get_mut().remove(&(index, edge));
+                        if entry.get().is_empty() {
+                            drop(entry.remove());
+                        }
+                    }
+                }
+            }
+            if let Some(next) = joined {
+                for (edge, (first, second)) in edges(&next).enumerate() {
+                    let _: bool = lookup
+                        .entry((first.key(), second.key()))
+                        .or_default()
+                        .insert((index, edge));
+                }
+                *polygon = Some(next);
+            }
+        }
     }
     polygons
         .iter()
+        .flatten()
         .map(|polygon| corners(polygon).into_iter().map(|point| point.0).collect())
         .collect()
 }

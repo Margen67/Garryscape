@@ -126,9 +126,9 @@ transitions. Previous shader experiments are kept in
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
 Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/textures/`.
-Use separate output folders for caches whose IDs represent different images.
+WebP and VTF encodings are reused across regions in that namespace. The exporter validates cached files against the native pixels and encoder schema.
 The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
-The manifest records native image rectangles and CRCs for verification.
+The manifest records WebP checksums for verification.
 
 ### Blender preview
 

@@ -256,8 +256,6 @@ def validate(root: str | Path) -> None:
         name: validate_vtf(textures / f"{name}.vtf") for name in manifest["sourceTextures"]
     }
     assert len(source_textures) == manifest["textureCount"]
-    image_checksums = {tuple(image["rect"]): image["crc"] for image in manifest["atlasImages"]}
-    white_checksum = zlib.crc32(bytes([255] * 4))
     for index, surface in enumerate(manifest["materials"]):
         vmt = (materials / f"{index}.vmt").read_text()
         assert vmt.startswith('"VertexLitGeneric"\n')
@@ -269,14 +267,13 @@ def validate(root: str | Path) -> None:
         assert match
         texture_path = Path(match[1])
         assert texture_path.parent.as_posix() == f"garryscape/{namespace}"
-        rect = tuple(surface["rect"])
-        expected = (*rect[2:], image_checksums[rect]) if rect[2] else (1, 1, white_checksum)
-        assert texture_path.name == (str(surface["texture"]) if rect[2] else "_white")
-        assert source_textures[texture_path.name] == expected
-    blend = manifest["groundBlending"]
-    assert any(blend["grid"]), "no decoded ground blending plans"
-    assert max(blend["grid"]) < len(blend["plans"])
-    width, height = manifest["atlasWidth"], manifest["atlasHeight"]
+        assert texture_path.name == (
+            str(surface["texture"]) if surface["texture"] >= 0 else "_white"
+        )
+        if texture_path.name == "_white":
+            assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
+    assert "atlasImages" not in manifest
+    assert "groundBlending" not in manifest
     folder = root / "preview"
     doc = json.loads((folder / f"{region}.gltf").read_text())
     assert doc["asset"]["version"] == "2.0"
@@ -302,9 +299,9 @@ def validate(root: str | Path) -> None:
         texture = doc["textures"][pbr["baseColorTexture"]["index"]]
         assert "source" not in texture
         image = doc["images"][texture["extensions"][webp_extension]["source"]]
-        texture_id = str(surface["texture"]) if surface["rect"][2] else "_white"
+        texture_id = str(surface["texture"]) if surface["texture"] >= 0 else "_white"
         assert image["uri"] == f"../../../textures/{texture_id}.webp"
-        expected_dimensions = tuple(surface["rect"][2:]) if surface["rect"][2] else (1, 1)
+        expected_dimensions = source_textures[texture_id][:2]
         webp = (folder / image["uri"]).read_bytes()
         assert zlib.crc32(webp) == manifest["previewTextures"][texture_id]
         assert webp[:4] == b"RIFF"
@@ -334,9 +331,6 @@ def validate(root: str | Path) -> None:
         assert count == 11475
         assert manifest["trianglesPerFloor"] == [8847, 1100, 724, 62]
         assert manifest["underwaterTriangles"] == 742
-        assert (width, height) == (1024, 512)
-        assert manifest["padding"] == 0
-        assert manifest["resizedImages"] == 0
         assert any(m["alphaMode"] == "BLEND" for m in doc["materials"]), (
             "missing water transparency"
         )

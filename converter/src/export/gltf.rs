@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::region::RegionMesh;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 /// Align a binary glTF buffer to a four-byte boundary.
@@ -127,18 +127,24 @@ pub(crate) fn write(
         json!({"bufferView":normal,"componentType":5_126_i32,"count":vertices.len(),"type":"VEC3"}),
         json!({"bufferView":uv,"componentType":5_126_i32,"count":vertices.len(),"type":"VEC2"}),
     ];
+    let mut material_indices = vec![Vec::new(); baked.materials.len()];
+    for (index, triangle) in baked.triangles.iter().enumerate() {
+        let first = index as u32 * 3;
+        material_indices
+            .get_mut(triangle.material)
+            .context("Triangle refers to a missing material")?
+            .extend([first, first + 1, first + 2]);
+    }
     let mut primitives = vec![];
     let mut materials = vec![];
-    for (material, (surface, &binding)) in baked.materials.iter().zip(material_textures).enumerate()
+    for (material, ((surface, &binding), indices)) in baked
+        .materials
+        .iter()
+        .zip(material_textures)
+        .zip(material_indices)
+        .enumerate()
     {
         let water = surface.water;
-        let indices = baked
-            .triangles
-            .iter()
-            .enumerate()
-            .filter(|&(_, t)| t.material == material)
-            .flat_map(|(i, _)| [i as u32 * 3, i as u32 * 3 + 1, i as u32 * 3 + 2])
-            .collect::<Vec<_>>();
         if indices.is_empty() {
             continue;
         }
@@ -204,24 +210,15 @@ mod tests {
                 material: 0,
                 underwater: false,
             }],
-            pixels: vec![
-                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 0,
-            ],
+            images: std::collections::BTreeMap::new(),
             materials: vec![crate::region::Surface {
-                rect: [0, 0, 2, 2],
                 tint: [1.; 4],
                 texture: 0,
                 water: false,
                 scale: 128.,
             }],
-            atlas_images: vec![],
-            blending: crate::blending::Blending::default(),
-            mapping: [1., 4096., 0., 0.],
             underwater_triangles: 0,
-            width: 2,
-            height: 2,
             tiles: 1,
-            unique_tiles: 1,
             bounds: [[0., 0., 0.], [1., 1., 0.]],
             plane_triangles: [1, 0, 0, 0],
         };
@@ -238,17 +235,17 @@ mod tests {
         let shared = root.join("namespace/textures");
         fs::create_dir_all(&shared).unwrap();
         let texture = shared.join("123.webp");
-        let checksum = crate::export::write_webp(&baked.pixels, 2, 2, &texture).unwrap();
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 0,
+        ];
+        let checksum = crate::export::write_webp(&pixels, 2, 2, &texture).unwrap();
         let encoded = fs::read(texture).unwrap();
         assert_eq!(checksum, crc32fast::hash(&encoded));
         let decoded = webp::Decoder::new(&encoded).decode().unwrap();
-        assert_eq!(&*decoded, baked.pixels.as_slice());
+        assert_eq!(&*decoded, pixels.as_slice());
         let document: Value =
             serde_json::from_slice(&fs::read(directory.join("fixture.gltf")).unwrap()).unwrap();
-        assert_eq!(
-            document["images"][0]["uri"],
-            "../../../textures/123.webp"
-        );
+        assert_eq!(document["images"][0]["uri"], "../../../textures/123.webp");
         assert_eq!(document["extensionsRequired"][0], "EXT_texture_webp");
         assert_eq!(
             document["textures"][0]["extensions"]["EXT_texture_webp"]["source"],

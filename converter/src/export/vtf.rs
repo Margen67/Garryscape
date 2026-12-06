@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lossless RGBA8888 VTF 7.4. Full mip chain, generated once offline.
 use anyhow::{Context as _, Result};
-use std::{
-    fs::File,
-    io::{BufWriter, Write as _},
-    path::Path,
-};
-/// Write an RGBA8888 VTF with a complete alpha-aware mip chain.
+/// Encode an RGBA8888 VTF with a complete alpha-aware mip chain.
 #[allow(
     clippy::little_endian_bytes,
     reason = "the output file format specifies little-endian byte order"
@@ -19,7 +14,7 @@ use std::{
     clippy::integer_division_remainder_used,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn write(pixels: &[u8], dimensions: [usize; 2], path: &Path) -> Result<()> {
+pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Result<Vec<u8>> {
     let mut levels = vec![];
     let [mut width, mut height] = dimensions;
     let mut previous = pixels;
@@ -48,14 +43,12 @@ pub(crate) fn write(pixels: &[u8], dimensions: [usize; 2], path: &Path) -> Resul
     header[68..72].copy_from_slice(&1_u32.to_le_bytes());
     header[80..84].copy_from_slice(&[0x30, 0, 0, 0]);
     header[84..88].copy_from_slice(&88_u32.to_le_bytes());
-    let mut output = BufWriter::new(File::create(path)?);
-    output.write_all(&header)?;
+    let mut output = header.to_vec();
     for level in levels.iter().rev() {
-        output.write_all(level)?;
+        output.extend_from_slice(level);
     }
-    output.write_all(pixels)?;
-    output.flush()?;
-    Ok(())
+    output.extend_from_slice(pixels);
+    Ok(output)
 }
 /// Generate the next VTF mip without resizing the base image.
 #[allow(

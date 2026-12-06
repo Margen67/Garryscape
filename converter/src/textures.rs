@@ -78,34 +78,6 @@ pub(crate) struct Textures {
     /// Texture IDs currently being generated, for cycle detection.
     active: HashSet<i32>,
 }
-#[cfg(test)]
-impl Textures {
-    pub(crate) fn fixture(images: BTreeMap<i32, (usize, Vec<[u8; 4]>)>) -> Self {
-        Self {
-            images: images
-                .into_iter()
-                .map(|(id, (size, pixels))| {
-                    (
-                        id,
-                        Texture {
-                            pixels,
-                            size,
-                            effect: 0,
-                            brightness: 0,
-                            boost: 0,
-                            dependency: vec![],
-                        },
-                    )
-                })
-                .collect(),
-            effects: vec![],
-            sizes: vec![],
-            brightness: vec![],
-            boost: vec![],
-            active: HashSet::new(),
-        }
-    }
-}
 impl Textures {
     /// Read texture metadata from the native cache.
     #[allow(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Native terrain geometry and an exact-copy texture atlas. No rasterized tiles.
+//! Native terrain geometry and decoded native textures.
 use crate::{
     binary::Reader,
     cache::Cache,
@@ -17,12 +17,6 @@ pub(crate) struct Floor {
     pub texture: i32,
     /// Native texture repeat scale.
     pub scale: f32,
-    /// Whether the overlay requests interpolation into adjacent tiles.
-    pub blend: bool,
-    /// Native floor blend ordering priority.
-    pub priority: u8,
-    /// Packed native underwater fog color.
-    pub water_color: u32,
 }
 impl Floor {
     /// Calculate the native floor multiplier from texture brightness metadata.
@@ -68,9 +62,6 @@ impl Floor {
             rgb: 0,
             texture: -1,
             scale: 128.,
-            blend: false,
-            priority: 8,
-            water_color: 1_190_717,
         };
         loop {
             let op = r.u8()?;
@@ -83,16 +74,13 @@ impl Floor {
                 }
                 (false, 3) | (true, 9) => f.scale = f32::from(r.u16()?),
                 (true, 2) => f.texture = i32::from(r.u8()?),
-                (false, 4) | (true, 5 | 8 | 10) => {}
-                (true, 7) => {
+                (false, 4) | (true, 5 | 8 | 10 | 12) => {}
+                (true, 7 | 13) => {
                     let _consumed = r.u24()?;
                 }
-                (true, 14) => {
+                (true, 11 | 14) => {
                     let _consumed = r.u8()?;
                 }
-                (true, 11) => f.priority = r.u8()?,
-                (true, 13) => f.water_color = r.u24()?,
-                (true, 12) => f.blend = true,
                 _ => bail!(
                     "Unknown {} floor opcode {op}",
                     if overlay { "overlay" } else { "underlay" }
@@ -129,8 +117,6 @@ pub(crate) struct Triangle {
 /// Shader parameters for one native terrain material.
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct Surface {
-    /// Packed texture rectangle: x, y, width and height.
-    pub rect: [usize; 4],
     /// Native RGBA multiplier derived from floor and texture metadata.
     pub tint: [f32; 4],
     /// Procedural texture ID, or -1 for an untextured floor.
@@ -140,17 +126,7 @@ pub(crate) struct Surface {
     /// Native texture repeat scale.
     pub scale: f32,
 }
-/// An exact-copy atlas image shared by matching source textures.
-#[derive(serde::Serialize)]
-pub(crate) struct AtlasImage {
-    /// Cache IDs whose pixel data and dimensions are identical.
-    pub source_ids: Vec<i32>,
-    /// Packed texture rectangle: x, y, width and height.
-    pub rect: [usize; 4],
-    /// CRC32 of the unmodified native RGBA image.
-    pub crc: u32,
-}
-/// Complete terrain geometry, native texture atlas and export metadata.
+/// Complete terrain geometry, native textures and export metadata.
 #[allow(
     clippy::absolute_paths,
     reason = "qualified names identify the format or IO operation directly"
@@ -158,149 +134,20 @@ pub(crate) struct AtlasImage {
 pub(crate) struct RegionMesh {
     /// Native terrain triangles, including underwater terrain.
     pub triangles: Vec<Triangle>,
-    /// Packed atlas bytes in RGBA order.
-    pub pixels: Vec<u8>,
-    /// Atlas width after power-of-two cropping of unused space.
-    pub width: usize,
-    /// Atlas height after power-of-two cropping of unused space.
-    pub height: usize,
+    /// Decoded textures keyed by cache ID.
+    pub images: BTreeMap<i32, crate::textures::Texture>,
     /// Number of source texture images requested by the region.
     pub tiles: usize,
-    /// Number of distinct native images after exact deduplication.
-    pub unique_tiles: usize,
     /// Minimum and maximum Source-space positions.
     pub bounds: [[f32; 3]; 2],
     /// Triangle counts for the four surface planes.
     pub plane_triangles: [usize; 4],
     /// Number of triangles decoded from underwater terrain.
     pub underwater_triangles: usize,
-    /// Native terrain materials indexing the shared atlas.
+    /// Native terrain materials.
     pub materials: Vec<Surface>,
-    /// Native image rectangles and deduplication provenance.
-    pub atlas_images: Vec<AtlasImage>,
-    /// Offline RT4 interpolation plans and control image.
-    pub blending: crate::blending::Blending,
-    /// World-to-tile mapping parameters consumed by the atlas shader.
-    pub mapping: [f32; 4],
 }
-/// Packed RGBA pixels, atlas dimensions, image metadata and source-ID rectangles.
-#[allow(
-    unmarked_unchecked_type_aliases,
-    reason = "concrete alias has no generic bounds"
-)]
-type PackedAtlas = (
-    Vec<u8>,
-    [usize; 2],
-    Vec<AtlasImage>,
-    BTreeMap<i32, [usize; 4]>,
-);
-/// Deduplicate and pack native images without resizing or padding.
-#[allow(
-    clippy::indexing_slicing,
-    reason = "indices follow validated native tables and allocated image dimensions"
-)]
-#[allow(
-    clippy::absolute_paths,
-    reason = "qualified names identify the format or IO operation directly"
-)]
-#[allow(
-    clippy::min_ident_chars,
-    reason = "retain coordinate and channel notation shared with the native reference algorithm"
-)]
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
-)]
-fn pack(textures: &Textures, control_side: Option<usize>) -> Result<PackedAtlas> {
-    let mut unique: Vec<(usize, Option<&crate::textures::Texture>, Vec<i32>)> = vec![];
-    for (&id, image) in &textures.images {
-        ensure!(
-            image.pixels.len() == image.size * image.size,
-            "Invalid native texture dimensions"
-        );
-        if let Some(&mut (_, _, ref mut ids)) = unique.iter_mut().find(|&&mut (size, other, _)| {
-            size == image.size && other.is_some_and(|texture| texture.pixels == image.pixels)
-        }) {
-            ids.push(id);
-        } else {
-            unique.push((image.size, Some(image), vec![id]));
-        }
-    }
-    // Power-of-two native images pack on shelves, without gutters or extrusion.
-    unique.sort_by_key(|&(size, _, _)| core::cmp::Reverse(size));
-    if let Some(size) = control_side {
-        // The reserved ID sorted before native IDs when sizes tied.
-        let position = unique.partition_point(|&(other_size, _, _)| other_size > size);
-        unique.insert(position, (size, None, vec![crate::blending::CONTROL_ID]));
-    }
-    let mut side = 128_usize;
-    let placements = loop {
-        let (mut x, mut y, mut row) = (0, 0, 0);
-        let mut placements = vec![];
-        let mut fits = true;
-        for &(size, _, _) in &unique {
-            if x + size > side {
-                x = 0;
-                y += row;
-                row = 0;
-            }
-            if y + size > side || size > side {
-                fits = false;
-                break;
-            }
-            placements.push([x, y, size, size]);
-            x += size;
-            row = row.max(size);
-        }
-        if fits {
-            break placements;
-        }
-        side *= 2;
-        ensure!(
-            side <= 8192,
-            "Native textures exceed one 8192px atlas; no resize is permitted"
-        );
-    };
-    // Crop only unused atlas space. Keep every packed image (including its
-    // transparent pixels), rectangle origin and native dimensions unchanged.
-    let width = placements
-        .iter()
-        .map(|r| r[0] + r[2])
-        .max()
-        .unwrap_or(2)
-        .max(2)
-        .next_power_of_two();
-    let height = placements
-        .iter()
-        .map(|r| r[1] + r[3])
-        .max()
-        .unwrap_or(2)
-        .max(2)
-        .next_power_of_two();
-    let mut pixels = vec![0_u8; width * height * 4];
-    let mut images = vec![];
-    let mut ids = BTreeMap::new();
-    for ((_, source_image, source_ids), rect) in unique.into_iter().zip(placements) {
-        for id in &source_ids {
-            let _previous = ids.insert(*id, rect);
-        }
-        let Some(image) = source_image else { continue };
-        for y in 0..image.size {
-            for x in 0..image.size {
-                let dst = ((rect[1] + y) * width + rect[0] + x) * 4;
-                pixels[dst..dst + 4].copy_from_slice(&image.pixels[y * image.size + x]);
-            }
-        }
-        let bytes = image.pixels.iter().flatten().copied().collect::<Vec<_>>();
-        images.push(AtlasImage {
-            source_ids,
-            rect,
-            crc: crc32fast::hash(&bytes),
-        });
-    }
-    Ok((pixels, [width, height], images, ids))
-}
-/// Convert one region to native triangles and a shared texture atlas.
+/// Convert one region to native triangles and decoded textures.
 #[allow(
     clippy::cognitive_complexity,
     reason = "mirror native shape and opcode dispatch without changing its evaluation"
@@ -382,34 +229,10 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
             }
         }
     }
-    let mut blending = crate::blending::Blending::build(world, &under, &over);
-    for floor in blending.floors.values() {
-        if floor.texture >= 0_i32 {
-            let _consumed = needed.insert(floor.texture);
-        }
-    }
     for &id in &needed {
         textures.load(cache, id)?;
     }
     textures.images.retain(|id, _| needed.contains(id));
-    blending.tints = blending
-        .floors
-        .iter()
-        .map(|(&id, f)| (id, f.tint(textures.images.get(&f.texture))))
-        .collect();
-    let control_side = blending.control_side()?;
-    let (mut pixels, [width, height], atlas_images, rects) = pack(&textures, Some(control_side))?;
-    blending.rect = rects[&crate::blending::CONTROL_ID];
-    let controls = blending.encode(&rects)?;
-    ensure!(
-        controls.len() <= control_side * control_side,
-        "Blend controls exceed their reserved rectangle"
-    );
-    for (y, row) in controls.chunks(control_side).enumerate() {
-        let dst = ((blending.rect[1] + y) * width + blending.rect[0]) * 4;
-        let bytes = row.as_flattened();
-        pixels[dst..dst + bytes.len()].copy_from_slice(bytes);
-    }
     let mut materials: Vec<Surface> = vec![];
     let mut triangles = vec![];
     let mut tiles = 0;
@@ -468,7 +291,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                     let water = texture.is_some_and(|t| t.effect == 4) && !uw;
                     let tint = floor.tint(texture);
                     let surface = Surface {
-                        rect: rects.get(&floor.texture).copied().unwrap_or([0; 4]),
                         tint,
                         texture: floor.texture,
                         water,
@@ -477,8 +299,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                     let material = materials
                         .iter()
                         .position(|m| {
-                            m.rect == surface.rect
-                                && m.texture == surface.texture
+                            m.texture == surface.texture
                                 && m.tint == surface.tint
                                 && m.water == water
                                 && m.scale == surface.scale
@@ -488,10 +309,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                             materials.push(surface);
                             i
                         });
-                    ensure!(
-                        material < 64,
-                        "Atlas shader supports at most 64 native material bindings"
-                    );
                     let vertices = core::array::from_fn(|i| {
                         let index = f[i + 1];
                         let (xy, w) = points[if index < 4 {
@@ -554,28 +371,21 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
         }
     }
     ensure!(!triangles.is_empty(), "No native terrain geometry");
-    eprintln!("Native geometry: {} surface + {} underwater triangles; {} exact unique images, {}x{}px atlas, no padding",plane_triangles.iter().sum::<usize>(),underwater_triangles,atlas_images.len(),width,height);
+    eprintln!(
+        "Native geometry: {} surface + {underwater_triangles} underwater triangles; {} decoded textures",
+        plane_triangles.iter().sum::<usize>(), textures.images.len()
+    );
     Ok(RegionMesh {
         triangles,
-        pixels,
-        width,
-        height,
+        images: textures.images,
         tiles,
-        unique_tiles: atlas_images.len(),
         bounds,
         plane_triangles,
         underwater_triangles,
         materials,
-        atlas_images,
-        blending,
-        mapping: [
-            2. / scale,
-            4096.,
-            world.x as f32 * 8192.,
-            world.y as f32 * 8192.,
-        ],
     })
 }
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -585,76 +395,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
 )]
 mod tests {
     use super::*;
-    #[test]
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::integer_division,
-        clippy::integer_division_remainder_used,
-        reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
-    )]
-    fn atlas_deduplicates_exact_images_without_padding_or_resizing() {
-        let original = (0_i32..128_i32 * 128_i32)
-            .map(|i| [(i % 128_i32) as u8, (i / 128_i32) as u8, 42, 255])
-            .collect::<Vec<_>>();
-        let small = vec![[11, 22, 33, 44]; 64 * 64];
-        let textures = Textures::fixture(BTreeMap::from([
-            (1_i32, (128, original.clone())),
-            (2_i32, (128, original.clone())),
-            (3_i32, (64, small.clone())),
-        ]));
-        let (pixels, [width, height], images, ids) = pack(&textures, None).unwrap();
-        assert_eq!((width, height), (256, 128));
-        assert_eq!(pixels.len(), width * height * 4);
-        assert_eq!(images.len(), 2);
-        assert_eq!(ids[&1_i32], ids[&2_i32]);
-        assert_eq!(ids[&1_i32][2..], [128, 128]);
-        assert_eq!(ids[&3_i32][2..], [64, 64]);
-        for (id, size, expected) in [(1_i32, 128, &original), (3_i32, 64, &small)] {
-            let rect = ids[&id];
-            for y in 0..size {
-                for x in 0..size {
-                    let at = ((rect[1] + y) * width + rect[0] + x) * 4;
-                    assert_eq!(&pixels[at..at + 4], &expected[y * size + x]);
-                }
-            }
-        }
-        assert_eq!(ids[&3_i32][0], ids[&1_i32][0] + 128); // directly adjacent, no gutter
-    }
-    #[test]
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
-    )]
-    fn crop_dimensions_follow_occupied_rectangles_for_small_and_large_atlases() {
-        for (count, size, expected) in [
-            (1_i32, 2, [2, 2]),
-            (2_i32, 2, [4, 2]),
-            (19_i32, 128, [1024, 512]),
-            (65_i32, 128, [2048, 1024]),
-        ] {
-            let textures = Textures::fixture(
-                (0_i32..count)
-                    .map(|id| {
-                        // Transparent images are still retained: crop only free space,
-                        // not pixels inside a source image's repeating UV domain.
-                        (id, (size, vec![[id as u8, 13, 17, 0]; size * size]))
-                    })
-                    .collect(),
-            );
-            let (pixels, dimensions, images, _) = pack(&textures, None).unwrap();
-            assert_eq!(dimensions, expected);
-            assert_eq!(pixels.len(), dimensions[0] * dimensions[1] * 4);
-            for image in images {
-                assert!(image.rect[0] + image.rect[2] <= dimensions[0]);
-                assert!(image.rect[1] + image.rect[3] <= dimensions[1]);
-                assert_eq!(&image.rect[2..], &[size, size]);
-            }
-        }
-    }
     #[test]
     #[allow(
         clippy::min_ident_chars,

@@ -20,7 +20,6 @@
 )]
 /// Bounds-checked native cache primitive reader.
 mod binary;
-mod blending;
 mod cache;
 /// Offline preview and Source asset serializers.
 mod export;
