@@ -272,6 +272,148 @@ fn flat_rectangle(outline: &[Point], mut samples: impl Iterator<Item = Point>) -
     })
 }
 
+/// A flat rectangle expressed as two ordered coordinate intervals.
+#[derive(Clone, Copy)]
+struct Rectangle {
+    /// Each axis's minimum and maximum.
+    axes: [[u32; 2]; 2],
+}
+
+/// Cut a union of rectangles into strips along one axis and join identical spans.
+fn sweep_rectangles(rectangles: &[Rectangle], axis: usize) -> Option<Vec<Rectangle>> {
+    let mut events = BTreeMap::new();
+    for rectangle in rectangles {
+        let [start, end] = *rectangle.axes.get(axis)?;
+        let span = *rectangle.axes.get(1_usize.saturating_sub(axis))?;
+        events
+            .entry(start)
+            .or_insert_with(Vec::new)
+            .push((span, true));
+        events
+            .entry(end)
+            .or_insert_with(Vec::new)
+            .push((span, false));
+    }
+    let mut spans = BTreeSet::new();
+    let mut continuing = BTreeMap::new();
+    let mut result: Vec<Rectangle> = Vec::new();
+    let mut slabs = events.into_iter().peekable();
+    while let Some((start, changes)) = slabs.next() {
+        for &(span, add) in &changes {
+            if !add {
+                let _: bool = spans.remove(&span);
+            }
+        }
+        for (span, add) in changes {
+            if add && !spans.insert(span) {
+                return None;
+            }
+        }
+        let Some(&(end, _)) = slabs.peek() else {
+            break;
+        };
+        let mut combined: Vec<[u32; 2]> = Vec::new();
+        for &[lo, hi] in &spans {
+            if let Some(previous) = combined.last_mut().map(|span| &mut span[1]) {
+                if lo < *previous {
+                    return None;
+                }
+                if lo == *previous {
+                    *previous = hi;
+                    continue;
+                }
+            }
+            combined.push([lo, hi]);
+        }
+        let mut next = BTreeMap::new();
+        for span in combined {
+            let result_index = if let Some(index) = continuing.remove(&span) {
+                let rectangle: &mut Rectangle = result.get_mut(index)?;
+                *rectangle.axes.get_mut(axis)? = [rectangle.axes.get(axis)?[0], end];
+                index
+            } else {
+                let index = result.len();
+                let intervals = if axis == 0 {
+                    [[start, end], span]
+                } else {
+                    [span, [start, end]]
+                };
+                result.push(Rectangle { axes: intervals });
+                index
+            };
+            let _: Option<usize> = next.insert(span, result_index);
+        }
+        continuing = next;
+    }
+    Some(result)
+}
+
+/// Preserve the exact covered area while trying both sweep directions for flat floors.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "patch indices originate from the current polygon list"
+)]
+fn repartition_rectangles(polygons: &mut [Option<Vec<Point>>]) {
+    // Encode floats in numeric order so sorting also works for negative coordinates.
+    let encode = |value: f32| {
+        let bits = if value == 0. { 0 } else { value.to_bits() };
+        if value.is_sign_negative() && bits != 0 {
+            !bits
+        } else {
+            bits ^ (1_u32 << 31_u32)
+        }
+    };
+    let decode = |key: u32| {
+        let sign = 1_u32 << 31_u32;
+        f32::from_bits(if key & sign == 0 { !key } else { key ^ sign })
+    };
+    let mut levels = BTreeMap::new();
+    for (index, polygon) in polygons.iter().enumerate() {
+        let Some(outline) = polygon.as_deref() else {
+            continue;
+        };
+        if !flat_rectangle(outline, outline.iter().copied()) {
+            continue;
+        }
+        let [_, _, height] = outline[0].key();
+        let ([min_x, min_y], [max_x, max_y]) = bounds(outline);
+        let axes = [
+            [encode(min_x), encode(max_x)],
+            [encode(min_y), encode(max_y)],
+        ];
+        levels
+            .entry(height)
+            .or_insert_with(Vec::new)
+            .push((index, Rectangle { axes }));
+    }
+    for (height_key, entries) in levels {
+        let rectangles: Vec<_> = entries.iter().map(|&(_, rectangle)| rectangle).collect();
+        let Some(best) = [0_usize, 1]
+            .into_iter()
+            .filter_map(|axis| sweep_rectangles(&rectangles, axis))
+            .min_by_key(Vec::len)
+        else {
+            continue;
+        };
+        if best.len() >= entries.len() {
+            continue;
+        }
+        let mut replacement = best.into_iter();
+        let height = f32::from_bits(height_key);
+        for (index, _) in entries {
+            polygons[index] = replacement.next().map(|rectangle| {
+                let [[min_x, max_x], [min_y, max_y]] = rectangle.axes.map(|axis| axis.map(decode));
+                vec![
+                    Point([min_x, min_y, height]),
+                    Point([max_x, min_y, height]),
+                    Point([max_x, max_y, height]),
+                    Point([min_x, max_y, height]),
+                ]
+            });
+        }
+    }
+}
+
 /// Coalesce adjacent faces while protecting material boundaries and holes.
 #[allow(
     clippy::indexing_slicing,
@@ -380,6 +522,7 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
         }
     }
     merge_flat(&mut polygons, &samples);
+    repartition_rectangles(&mut polygons);
     polygons
         .iter()
         .flatten()
@@ -390,6 +533,28 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "the non-overlapping sections form one T"
+    )]
+    fn rectangle_sweep_repartitions_a_t_without_filling_its_cutouts() {
+        let strips = [
+            Rectangle {
+                axes: [[0, 2], [2, 4]],
+            },
+            Rectangle {
+                axes: [[2, 4], [0, 4]],
+            },
+            Rectangle {
+                axes: [[4, 6], [2, 4]],
+            },
+        ];
+        let swept = sweep_rectangles(&strips, 1).unwrap();
+        let footprints: Vec<_> = swept.into_iter().map(|rectangle| rectangle.axes).collect();
+        assert_eq!(footprints, [[[2, 4], [0, 2]], [[0, 6], [2, 4]]]);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used, reason = "the two flat pieces should merge")]
