@@ -5,6 +5,8 @@ use crate::region::{RegionMesh, Triangle};
 use anyhow::Result;
 use core::{fmt::Write as _, num::NonZeroUsize};
 use std::{fs, path::Path};
+/// Lowest allowed triangle count per DMX body.
+pub(crate) const MIN_TRIANGLES: usize = 2400;
 /// Highest allowed and default triangle count per DMX body.
 pub(crate) const MAX_TRIANGLES: NonZeroUsize = NonZeroUsize::new(10316).unwrap();
 /// Keyvalues2 model-format DMX text builder.

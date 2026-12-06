@@ -31,7 +31,8 @@ m=b/'game/materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exi
 t=b/'game/materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 (t/'123.vtf').write_text('texture')
 model=f'models/garryscape/{ns}/regions/{key}.mdl'
-(b/'manifest.json').write_text(json.dumps({'model':model, 'sourceTextures':['123'], 'materialCount':1}))
+manifest={'model':model, 'sourceTextures':['123'], 'materialCount':1}
+(b/'manifest.json').write_text(json.dumps(manifest))
 (b/'complete.json').write_text('fingerprint')
 """
 COMPILER = """#!/usr/bin/env python3
@@ -209,9 +210,7 @@ exit $LASTEXITCODE""",
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         addon = game / "garrysmod/addons/garryscape"
         self.assertTrue((addon / "models/garryscape/2009scape/regions/50_50.mdl").is_file())
-        self.assertTrue(
-            (addon / "materials/garryscape/2009scape/123.vtf").is_file()
-        )
+        self.assertTrue((addon / "materials/garryscape/2009scape/123.vtf").is_file())
         self.assertTrue((addon / "lua/autorun/server/garryscape_preview.lua").is_file())
         self.assertFalse((game / "addons/garryscape").exists())
 

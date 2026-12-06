@@ -130,10 +130,16 @@ fn run() -> Result<()> {
             "--scale" => scale = value.parse().context("Invalid scale")?,
             "--name" => name = value,
             "--max-triangles" => {
-                let maximum = export::dmx::MAX_TRIANGLES;
-                let error = || format!("Max triangles must be an integer from 1 to {maximum}");
+                let minimum = export::dmx::MIN_TRIANGLES;
+                let maximum = export::dmx::MAX_TRIANGLES.get();
+                let error =
+                    || format!("Max triangles must be an integer from {minimum} to {maximum}");
                 max_triangles = value.parse().with_context(error)?;
-                ensure!(max_triangles <= maximum, "{}", error());
+                ensure!(
+                    (minimum..=maximum).contains(&max_triangles.get()),
+                    "{}",
+                    error()
+                );
             }
             _ => bail!("Unknown argument {arg}"),
         }
