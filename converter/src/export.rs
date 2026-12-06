@@ -23,7 +23,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 23;
+pub(crate) const OUTPUT_SCHEMA: u64 = 24;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -351,6 +351,8 @@ fn write_native_materials(
 "$alphablend" "1"
 "$depthtest" "1"
 "$cull" "1"
+"$texture1" "_rt_ResolvedFullFrameDepth"
+"$linearread_texture1" "1"
 "$linearread_basetexture" "1"
 "$linearwrite" "1"
 "$c0_x" "{red}"

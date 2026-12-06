@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// RT4 WaterMaterialRenderer's two fixed-function texture combiners.
 sampler3D Noise : register(s0);
+sampler2D SceneDepth : register(s1);
 const float4 Water : register(c0); // cache fog RGB, native UV scale / 1024
 const float4 Animation : register(c1); // volume phase, reciprocal Source scale
 
-float4 main(float4 water : TEXCOORD0) : COLOR {
-    float4 sample = tex3D(Noise, float3(water.xy * Water.w, frac(Animation.x)));
-    float3 nearColor = 2 * (sample.rrr + float3(0.1, 0.1, 0.15));
-    float nearAlpha = sample.a + 0.1;
-    float nativeDistance = water.z * Animation.y;
-    // The two-texel RT4 alpha ramp uses linear filtering and clamped edges.
-    float nearDistance = 2662.4 + 0.5 * (water.w * (1024 / 3.14159265) - 128);
-    const float farDistance = 6656; // Default RT4 view distance minus its scene fade.
-    float fade = saturate(2 * (nativeDistance - nearDistance) / (farDistance - nearDistance) - 0.5);
-    return lerp(float4(nearColor, nearAlpha), float4(Water.rgb, 1), fade);
+float4 main(float2 uv : TEXCOORD0, float4 depthProjection : TEXCOORD1) : COLOR {
+    float4 sample = tex3D(Noise, float3(uv * Water.w, frac(Animation.x)));
+    float3 surfaceColor = 2 * (sample.rrr + float3(0.1, 0.1, 0.15));
+    float surfaceAlpha = sample.a + 0.1;
+
+    float surfaceW = max(depthProjection.z, 0.001);
+    float2 screenUv = depthProjection.xy / surfaceW * float2(0.5, -0.5) + 0.5;
+    // Garry's Mod's DepthWrite stores projected W divided by 4000.
+    float sceneW = 4000 * tex2D(SceneDepth, screenUv).r;
+    float verticalDepth = max(0, (surfaceW - sceneW) * depthProjection.w / surfaceW);
+    float fog = sceneW > surfaceW && sceneW < 4000
+        ? 1 - exp2(-verticalDepth * Animation.y / 64)
+        : 0;
+
+    // Composite the surface over the fog, then return straight alpha for Source.
+    float fogAlpha = fog * (1 - surfaceAlpha);
+    float alpha = surfaceAlpha + fogAlpha;
+    return float4((surfaceColor * surfaceAlpha + Water.rgb * fogAlpha) / alpha, alpha);
 }

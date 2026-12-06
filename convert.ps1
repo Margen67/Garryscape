@@ -390,7 +390,12 @@ try {
             }
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
-        foreach ($lua in 'lua/autorun/server/garryscape_preview.lua', 'lua/autorun/garryscape_terrain_protection.lua') {
+        $luaFiles = @(
+            'lua/autorun/client/garryscape_water_fog.lua'
+            'lua/autorun/server/garryscape_preview.lua'
+            'lua/autorun/garryscape_terrain_protection.lua'
+        )
+        foreach ($lua in $luaFiles) {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')

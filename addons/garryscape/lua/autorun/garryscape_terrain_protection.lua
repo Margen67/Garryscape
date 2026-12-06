@@ -15,6 +15,7 @@ if CLIENT then
         spawnmenu.AddToolMenuOption("Utilities", "Garryscape", "GarryscapeSettings", "Settings", "", "", function(panel)
             panel:CheckBox("Terrain glowing", "garryscape_glow_terrain");
             panel:CheckBox("Object glowing", "garryscape_glow_models");
+            panel:CheckBox("Water fog", "garryscape_water_fog");
         end);
     end);
 end

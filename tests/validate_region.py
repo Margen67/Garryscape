@@ -364,6 +364,7 @@ def validate(root: str | Path) -> None:
             assert f'"$basetexture" "garryscape/{namespace}/_water_noise"' in vmt
             assert '"$alphablend" "1"' in vmt
             assert '"$depthtest" "1"' in vmt
+            assert '"$texture1" "_rt_ResolvedFullFrameDepth"' in vmt
             assert '"$vertexnormal" "1"' in vmt
             volume = (textures / "_water_noise.vtf").read_bytes()
             assert struct.unpack_from("<HH", volume, 16) == (64, 64)
