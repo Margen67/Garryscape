@@ -2,15 +2,18 @@
 -- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
 local origin = Vector(0, 0, -12000);
-local model = "models/garryscape/2009scape/regions/50_50.mdl";
 local position = Vector(0, 0, -10400);
+
+local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or "";
+
+---@class GarryscapeTerrainModel
+---@field model string
 ---@class GarryscapePreviewConfig
----@field model? string
+---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
-local config = util.JSONToTable(file.Read("data/garryscape/terrain_preview.json", "GAME") or "") --[[@as GarryscapePreviewConfig?]];
+---@field waterBounds? number[][]
+local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
 if config then
-    local configuredModel = config.model;
-    if type(configuredModel) == "string" then model = configuredModel; end
     local bounds = config.sourceBounds;
     if type(bounds) == "table" and type(bounds[2]) == "table" then
         local height = tonumber(bounds[2][3]);
@@ -27,28 +30,63 @@ hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
     end);
 end);
 
-local function spawnTerrain()
-    if not util.IsValidModel(model) then
-        ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");
+---@class GarryscapeWaterleveler
+---@field Spawn fun(ply: Player?, mins: Vector, maxs: Vector): number?, string?
+---@field RemoveBox fun(id: number)
+---@type GarryscapeWaterleveler?
+local waterApi;
+---@type number?
+local waterId;
+
+---@param bounds number[][]
+local function spawnWater(bounds)
+    waterApi = rawget(_G, "WLWater") --[[@as GarryscapeWaterleveler?]];
+    if not waterApi then
+        ErrorNoHalt("[Garryscape] Waterleveler is unavailable; terrain water has no volume.\n");
         return;
     end
 
+    local mins, maxs = bounds[1], bounds[2];
+    -- The default Waterleveler box draws no surface. The cache mesh provides the visuals.
+    local lower = Vector(origin.x + mins[1], origin.y + mins[2], origin.z + mins[3]);
+    local upper = Vector(origin.x + maxs[1], origin.y + maxs[2], origin.z + maxs[3]);
+    local id, err = waterApi.Spawn(nil, lower, upper);
+    waterId = id;
+    if not id then ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n"); end
+end
+
+local function spawnTerrain()
+    if waterApi and waterId then
+        waterApi.RemoveBox(waterId);
+        waterId = nil;
+    end
     for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
         ent:Remove();
     end
 
-    local ent = ents.Create("prop_dynamic_override");
-    if not IsValid(ent) then return; end
-    ent:SetName("garryscape_terrain_preview");
-    ent:SetModel(model);
-    ent:SetPos(origin);
-    ent:SetAngles(Angle(0, 0, 0));
-    ent:SetKeyValue("solid", "0");
-    ent:Spawn();
-    ent:SetSolid(SOLID_NONE);
-    ent:SetMoveType(MOVETYPE_NONE);
-    ent:DrawShadow(false);
+    if not config or not config.models then
+        ErrorNoHalt("[Garryscape] Missing terrain preview manifest; convert the region again.\n");
+        return;
+    end
+    for _, entry in ipairs(config.models) do
+        local model = entry.model;
+        if util.IsValidModel(model) then
+            local ent = ents.Create("garryscape_region");
+            if IsValid(ent) then
+                ent:SetName("garryscape_terrain_preview");
+                ent:SetModel(model);
+                ent:SetPos(origin);
+                ent:Spawn();
+            end
+        else
+            ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");
+        end
+    end
+    if config.waterBounds then spawnWater(config.waterBounds); end
 end
 
 hook.Add("InitPostEntity", "Garryscape.TerrainPreview", spawnTerrain);
-hook.Add("PostCleanupMap", "Garryscape.TerrainPreview", spawnTerrain);
+hook.Add("PostCleanupMap", "Garryscape.TerrainPreview", function()
+    -- Waterleveler clears its volumes during PostCleanupMap.
+    timer.Simple(0, spawnTerrain);
+end);

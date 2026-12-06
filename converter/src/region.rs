@@ -478,6 +478,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         .iter()
                         .position(|m| {
                             m.rect == surface.rect
+                                && m.texture == surface.texture
                                 && m.tint == surface.tint
                                 && m.water == water
                                 && m.scale == surface.scale

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod collision;
 pub(crate) mod dmx;
 /// Folder-based glTF preview serialization.
 pub(crate) mod gltf;
@@ -124,29 +125,43 @@ pub(crate) fn write(
     ] {
         remove_generated_file(&obsolete)?;
     }
-    let (preview_textures, material_textures, source_textures) =
-        write_native_materials(baked, &materials, &source_images, &preview, namespace, id)?;
+    let props = collision::surface_props(baked)?;
+    let (preview_textures, material_textures, source_textures) = write_native_materials(
+        baked,
+        &materials,
+        &source_images,
+        &preview,
+        namespace,
+        id,
+        &props,
+    )?;
     gltf::write(baked, &preview, id, &preview_textures, &material_textures)?;
     fs::write(
         preview.join("open_in_blender.py"),
         include_str!("../../tools/open_in_blender.py"),
     )?;
-    dmx::write(baked, &source, namespace, id, max_triangles)?;
+    let (models, water_bounds) = collision::write_models(
+        baked,
+        root,
+        &format!("{namespace}/regions/{id}"),
+        &props,
+        max_triangles,
+    )?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema":6_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
-            "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"previewTextures":preview_textures,"collision":false,"padding":0_i32,"resizedImages":0_i32,
+            "schema":7_i32,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
+            "tiles":baked.tiles,"uniqueImages":baked.unique_tiles,"atlasWidth":baked.width,"atlasHeight":baked.height,"textureCount":source_textures.len(),"sourceTextures":source_textures,"previewTextures":preview_textures,"collision":models.iter().any(collision::TerrainModel::is_solid),"padding":0_i32,"resizedImages":0_i32,
             "maxTriangles":max_triangles.get(),"materialCount":baked.materials.len(),"materials":baked.materials,"atlasImages":baked.atlas_images,
             "groundBlending":baked.blending,"regionMapping":baked.mapping,"underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
-            "sourceBounds":baked.bounds,"model":format!("models/garryscape/{namespace}/regions/{id}.mdl"),
+            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,
     )?;
     println!("glTF: {}", preview.join(format!("{id}.gltf")).display());
-    println!("QC: {}", source.join("model.qc").display());
+    println!("Source inputs: {}", source.display());
     Ok(())
 }
 
@@ -163,12 +178,13 @@ fn write_native_materials(
     preview: &Path,
     namespace: &str,
     id: &str,
+    props: &[String],
 ) -> Result<(Vec<String>, Vec<usize>, BTreeSet<String>)> {
     let mut textures = BTreeMap::new();
     let mut names = Vec::new();
     let mut source_textures = BTreeSet::new();
     let mut material_textures = Vec::new();
-    for (index, surface) in baked.materials.iter().enumerate() {
+    for (index, (surface, prop)) in baked.materials.iter().zip(props).enumerate() {
         let [origin_x, origin_y, width, height] = surface.rect;
         let texture = if width == 0 {
             "_white".to_owned()
@@ -216,7 +232,7 @@ fn write_native_materials(
         };
         fs::write(
             materials.join(format!("{index}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
         )?;
     }
     Ok((names, material_textures, source_textures))

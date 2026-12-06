@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source model-1/keyvalues2 DMX, one mesh per input. Several QC bodies still
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
-use crate::region::{RegionMesh, Triangle};
+use crate::region::Triangle;
 use anyhow::Result;
 use core::{fmt::Write as _, num::NonZeroUsize};
 use std::{fs, path::Path};
@@ -239,20 +239,17 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
 }
 /// Write DMX mesh bodies and the QC that compiles them into one model.
 pub(crate) fn write(
-    baked: &RegionMesh,
+    triangles: &[Triangle],
     source: &Path,
-    namespace: &str,
-    id: &str,
+    region_path: &str,
+    surface_prop: &str,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
-    let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/{id}/\"\n$staticprop\n$surfaceprop dirt\n");
-    let bodies = baked.triangles.chunks(max_triangles.get());
+    let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n$surfaceprop {surface_prop}\n");
+    let bodies = triangles.chunks(max_triangles.get());
     let body_count = bodies.len();
-    for (i, triangles) in bodies.enumerate() {
-        fs::write(
-            source.join(format!("reference_{i}.dmx")),
-            body(triangles, i),
-        )?;
+    for (i, chunk) in bodies.enumerate() {
+        fs::write(source.join(format!("reference_{i}.dmx")), body(chunk, i))?;
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");

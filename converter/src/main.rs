@@ -35,7 +35,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No scenery objects are exported.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -194,7 +194,7 @@ fn run() -> Result<()> {
         )?,
     )?;
     println!(
-        "Exported terrain {x}/{y}: one model, {} triangles; no collision",
+        "Exported terrain {x}/{y}: {} terrain triangles",
         baked.triangles.len()
     );
     Ok(())
@@ -209,7 +209,6 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
         build.join(format!("preview/{id}.gltf")),
         build.join(format!("preview/{id}.bin")),
         build.join("preview/open_in_blender.py"),
-        build.join("source/model.qc"),
         build.join("manifest.json"),
     ] {
         if !path.is_file() {
@@ -218,7 +217,7 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(build.join("manifest.json"))?)?;
-    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(6) {
+    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(7) {
         return Ok(false);
     }
     for (key, directory, extension) in [
@@ -258,12 +257,36 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
             return Ok(false);
         }
     }
-    let source = build.join("source");
-    let qc = fs::read_to_string(source.join("model.qc"))?;
-    for line in qc.lines().filter(|l| l.starts_with("$body ")) {
-        let file = line.split('"').nth(1).context("Invalid cached QC")?;
-        if !source.join(file).is_file() {
+    let Some(models) = manifest.get("models").and_then(serde_json::Value::as_array) else {
+        return Ok(false);
+    };
+    if models.is_empty() {
+        return Ok(false);
+    }
+    for model in models {
+        if let Some(path) = model
+            .get("collisionPath")
+            .and_then(serde_json::Value::as_str)
+        {
+            if !build.join("game").join(path).is_file() {
+                return Ok(false);
+            }
+        }
+        let prop = model
+            .get("surfaceProp")
+            .and_then(serde_json::Value::as_str)
+            .context("Invalid model surface property")?;
+        let source = build.join("source").join(prop);
+        let qc_path = source.join("model.qc");
+        if !qc_path.is_file() {
             return Ok(false);
+        }
+        let qc = fs::read_to_string(qc_path)?;
+        for line in qc.lines().filter(|l| l.starts_with("$body ")) {
+            let file = line.split('"').nth(1).context("Invalid cached QC")?;
+            if !source.join(file).is_file() {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

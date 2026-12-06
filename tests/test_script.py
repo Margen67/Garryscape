@@ -20,8 +20,8 @@ out=pathlib.Path(args[args.index('--output')+1])
 ns=args[args.index('--name')+1]
 key=f'{args[1]}_{args[2]}'
 b=out/ns/'regions'/key
-s=b/'source';s.mkdir(parents=True,exist_ok=True)
-(s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}.mdl"\\n')
+s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
+(s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
 (b/'game').mkdir(exist_ok=True)
 preview=b/'preview';preview.mkdir(exist_ok=True)
 (preview/f'{key}_tex_0.webp').write_bytes(b'texture')
@@ -30,8 +30,12 @@ m=b/'game/materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exi
 (m/'0.vmt').write_text('material')
 t=b/'game/materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 (t/'123.vtf').write_text('texture')
-model=f'models/garryscape/{ns}/regions/{key}.mdl'
-manifest={'model':model, 'sourceTextures':['123'], 'materialCount':1}
+model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
+collision=f'data/garryscape/collision/{ns}/regions/{key}/concrete.json'
+mesh=b/'game'/collision;mesh.parent.mkdir(parents=True,exist_ok=True)
+mesh.write_text('[[0,0,0],[1,0,0],[0,1,0]]')
+entry={'model':model, 'surfaceProp':'concrete', 'collisionPath':collision}
+manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1}
 (b/'manifest.json').write_text(json.dumps(manifest))
 (b/'complete.json').write_text('fingerprint')
 """
@@ -41,7 +45,7 @@ args=sys.argv[1:]
 assert args[0]=='-game'
 game=pathlib.Path(args[1])
 qc=pathlib.Path(args[2])
-assert qc.is_absolute() and qc.is_file() and qc.parent.name=='source'
+assert qc.is_absolute() and qc.is_file() and qc.parent.name=='concrete'
 assert (game/'gameinfo.txt').is_file()
 with open(os.environ['COUNTER'],'a') as f:f.write('compile\\n')
 mode=os.environ.get('FAIL_MODE','')
@@ -84,6 +88,9 @@ class Script(unittest.TestCase):
             REPO / "addons/garryscape/lua/autorun/server/garryscape_preview.lua",
             self.repo / "addons/garryscape/lua/autorun/server",
         )
+        entities = self.repo / "addons/garryscape/lua/entities"
+        entities.mkdir()
+        _ = shutil.copy(REPO / "addons/garryscape/lua/entities/garryscape_region.lua", entities)
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
         self.bin = self.path / "bin"
@@ -162,7 +169,7 @@ exit 0
         """Reuse a successful build and install only game files."""
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        model = self.addon / "models/garryscape/2009scape/regions/50_50.mdl"
+        model = self.addon / "models/garryscape/2009scape/regions/50_50/concrete.mdl"
         stale = self.addon / "old file.txt"
         _ = stale.write_text("stale")
         r = self.run_script()
@@ -209,7 +216,9 @@ exit $LASTEXITCODE""",
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         addon = game / "garrysmod/addons/garryscape"
-        self.assertTrue((addon / "models/garryscape/2009scape/regions/50_50.mdl").is_file())
+        self.assertTrue(
+            (addon / "models/garryscape/2009scape/regions/50_50/concrete.mdl").is_file()
+        )
         self.assertTrue((addon / "materials/garryscape/2009scape/123.vtf").is_file())
         self.assertTrue((addon / "lua/autorun/server/garryscape_preview.lua").is_file())
         self.assertFalse((game / "addons/garryscape").exists())
@@ -235,7 +244,7 @@ exit $LASTEXITCODE""",
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertFalse(self.addon.exists())
                 build = self.path / "relative output/2009scape/regions/50_50"
-                log = build / "source/compile.log"
+                log = build / "source/concrete/compile.log"
                 self.assertTrue(log.exists())
                 self.assertFalse((build / "game/gameinfo.txt").exists())
 
@@ -303,7 +312,7 @@ exit $LASTEXITCODE""",
         """Use the cache revision when the namespace is empty."""
         r = self.run_script("-Name", "")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue((self.addon / "models/garryscape/530/regions/50_50.mdl").is_file())
+        self.assertTrue((self.addon / "models/garryscape/530/regions/50_50/concrete.mdl").is_file())
 
 
 if __name__ == "__main__":

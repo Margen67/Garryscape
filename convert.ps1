@@ -64,7 +64,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -Addon PATH       Compiled model and material destination
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
   -Rebuild          Regenerate converted assets
-Only terrain is implemented. Region coordinates are required. No collision.
+Only terrain is implemented. Region coordinates are required.
 '@
     exit 0
 }
@@ -177,32 +177,40 @@ try {
     "Addon destination: $Addon"
     $source = Join-Path $build 'source'
     $game = Join-Path $build 'game'
-    $model = Join-Path $game "models/garryscape/$region"
+    $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
+    if (!$manifest.models.Count) { throw "No models were generated for region $id." }
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.dx80.vtx', '.sw.vtx'
     $complete = Join-Path $build 'complete.json'
     $compiled = Join-Path $build 'compiled.json'
     $toolMarker = Join-Path $build 'compiled-tool.txt'
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
-    $validOutputs = !($required | Where-Object {
-            $asset = Get-Item -LiteralPath "$model$_" -ErrorAction SilentlyContinue
-            !$asset -or $asset.PSIsContainer -or !$asset.Length
-        })
+    $missingOutputs = foreach ($entry in $manifest.models) {
+        $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
+        foreach ($suffix in $required) {
+            $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
+            if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
+        }
+    }
+    $validOutputs = !$missingOutputs
     $reuse = !$Rebuild -and $validOutputs -and [IO.File]::Exists($toolMarker) -and [IO.File]::Exists($compiled) -and
     $toolHash -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
     (Get-FileHash -LiteralPath $complete).Hash -ceq (Get-FileHash -LiteralPath $compiled).Hash
     if (!$reuse) {
-        $qc = Join-Path $source 'model.qc'
-        $log = Join-Path $source 'compile.log'
-        "Compiling $qc"
         [IO.File]::Delete($compiled)
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($model))
-        foreach ($suffix in $suffixes) { [IO.File]::Delete("$model$suffix") }
-        [IO.File]::WriteAllText($log, '')
-        $gameInfo = Join-Path $game 'gameinfo.txt'
-        Push-Location -LiteralPath $source
-        try {
-            [IO.File]::WriteAllText($gameInfo, @'
+        foreach ($entry in $manifest.models) {
+            $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
+            $modelSource = Join-Path $source $entry.surfaceProp
+            $qc = Join-Path $modelSource 'model.qc'
+            $log = Join-Path $modelSource 'compile.log'
+            "Compiling $qc"
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stem))
+            foreach ($suffix in $suffixes) { [IO.File]::Delete("$stem$suffix") }
+            [IO.File]::WriteAllText($log, '')
+            $gameInfo = Join-Path $game 'gameinfo.txt'
+            Push-Location -LiteralPath $modelSource
+            try {
+                [IO.File]::WriteAllText($gameInfo, @'
 "GameInfo"
 {
 "game" "Garryscape asset build"
@@ -216,21 +224,22 @@ try {
 }
 }
 '@)
-            & $StudioMdl -game $game -fastbuild $qc 2>&1 | Tee-Object -LiteralPath $log
-            if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $source" }
-        }
-        finally {
-            Pop-Location
-            [IO.File]::Delete($gameInfo)
-        }
-        foreach ($suffix in $required) {
-            $asset = Get-Item -LiteralPath "$model$suffix" -ErrorAction SilentlyContinue
-            if (!$asset -or $asset.PSIsContainer -or !$asset.Length) {
-                throw "StudioMDL did not produce $model$suffix. See $log."
+                & $StudioMdl -game $game -fastbuild $qc 2>&1 | Tee-Object -LiteralPath $log
+                if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
             }
-        }
-        if (Select-String -LiteralPath $log -Pattern 'ERROR:' -SimpleMatch -Quiet) {
-            throw "StudioMDL reported errors. See $log."
+            finally {
+                Pop-Location
+                [IO.File]::Delete($gameInfo)
+            }
+            foreach ($suffix in $required) {
+                $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
+                if (!$asset -or $asset.PSIsContainer -or !$asset.Length) {
+                    throw "StudioMDL did not produce $stem$suffix. See $log."
+                }
+            }
+            if (Select-String -LiteralPath $log -Pattern 'ERROR:' -SimpleMatch -Quiet) {
+                throw "StudioMDL reported errors. See $log."
+            }
         }
         [IO.File]::Copy($complete, $compiled, $true)
         [IO.File]::WriteAllText($toolMarker, "$toolHash`n")
@@ -243,14 +252,20 @@ try {
     [void][IO.Directory]::CreateDirectory($parent)
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
-        foreach ($suffix in $suffixes) {
-            if ([IO.File]::Exists("$model$suffix")) {
-                Copy-Asset "$model$suffix" (Join-Path $staged "models/garryscape/$region$suffix")
+        foreach ($entry in $manifest.models) {
+            $stem = Join-Path (Split-Path $entry.model) $entry.surfaceProp
+            foreach ($suffix in $suffixes) {
+                $file = Join-Path $game "$stem$suffix"
+                if ([IO.File]::Exists($file)) {
+                    Copy-Asset $file (Join-Path $staged "$stem$suffix")
+                }
+            }
+            if ($entry.collisionPath) {
+                Copy-Asset (Join-Path $game $entry.collisionPath) (Join-Path $staged $entry.collisionPath)
             }
         }
         $materials = "materials/models/garryscape/$region"
         $textures = "materials/garryscape/$Name"
-        $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
         foreach ($texture in $manifest.sourceTextures) {
             Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
         }
@@ -260,8 +275,9 @@ try {
             Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
-        $lua = 'lua/autorun/server/garryscape_preview.lua'
-        Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
+        foreach ($lua in 'lua/autorun/server/garryscape_preview.lua', 'lua/entities/garryscape_region.lua') {
+            Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
+        }
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')
         if (Test-Path -LiteralPath $Addon) { Remove-Item -LiteralPath $Addon -Recurse -Force }
         [IO.Directory]::Move($staged, $Addon)

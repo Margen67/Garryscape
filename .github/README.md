@@ -3,10 +3,9 @@
 Offline **2009Scape (RuneScape revision 530)** terrain conversion for Garry's Mod.
 The Rust converter reads the native cache and exports a Blender-preview **glTF folder**,
 **DMX**, QC, and Source materials. PowerShell invokes Garry's Mod's StudioMDL to
-produce one region model. **No SMD and no cache decoding inside GMod.**
+produce one region model per surface property. **No SMD and no cache decoding inside GMod.**
 
-The current milestone is **region 50/50, terrain only, all four floors plus the underwater floor, without
-collision**. Objects, NPCs, streaming, and gameplay come later. This is a rebuilt
+The current milestone is **region 50/50, terrain only, all four floors plus the underwater floor and terrain collision**. Objects, NPCs, streaming, and gameplay come later. This is a rebuilt
 converter, not the former lost release; see [RECOVERY.md](../RECOVERY.md).
 
 ## Windows / PowerShell 7.4+
@@ -73,12 +72,13 @@ output/2009scape/regions/50_50/
     50_50.bin
     50_50_tex_*.webp
     open_in_blender.py
-  source/
+  source/<surfaceprop>/
     model.qc
-    reference_0.dmx, reference_1.dmx
+    reference_*.dmx
     compile.log
   game/
-    models/garryscape/2009scape/regions/50_50.{mdl,vvd,dx90.vtx,...}
+    models/garryscape/2009scape/regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx}
+    data/garryscape/collision/2009scape/regions/50_50/<surfaceprop>.json
     materials/garryscape/2009scape/
       <cache-texture-id>.vtf
       _white.vtf
@@ -91,14 +91,20 @@ output/2009scape/regions/50_50/
   compiled-tool.txt
 ```
 
-The addon receives **only** model companions, materials, the small server Lua
-loader, license, and `data/garryscape/terrain_preview.json`. glTF, DMX, QC, logs, cache files,
+The addon receives model companions, materials, collision meshes, Lua, the
+license, and `data/garryscape/terrain_preview.json`. glTF, DMX, QC, logs, cache files,
 and the working `game/` stay outside the addon. Generated assets are ignored by
 Git; commits contain source, scripts, tests, documentation, and notices only.
 
-The several single-mesh DMX inputs are QC bodies in **one final `.mdl`**, not
-separate region entities. They keep each importer input below 7,200 vertices.
+Each surface property compiles into its own model. Its QC splits render geometry
+into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
+
+Edit the region texture-to-surface mapping in [collision/regions.json](../collision/regions.json).
+The converter warns once per unmapped texture ID and uses concrete. Garry's Mod
+loads static collision triangles for each solid model. The water model stays
+non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds one
+invisible box over the exported water bounds.
 
 The converter retains the cache's shaped terrain triangles and the original
 texture-repeat scale. It loads both the four-floor surface map (`m50_50`) and
@@ -159,11 +165,10 @@ It uses the installed manifest to calculate that position, with `0 0 -10400` as
 its fallback. This follows the request to place the camera above the terrain
 instead of the originally specified `0 0 -13200`.
 
-Lua automatically spawns the compiled region model at **`0 0 -12000`** and
-replaces it after map cleanup. The native Source entity handles rendering;
+Lua automatically spawns the compiled region models at **`0 0 -12000`** and
+replaces them after map cleanup. The native Source entity handles rendering;
 Lua does not decode cache files or perform per-frame rendering.
-Other maps are unaffected. Noclip prevents falling through the terrain while
-collision is not implemented.
+Other maps are unaffected. Toggle noclip off when you want to walk on the terrain.
 
 ## Validation
 

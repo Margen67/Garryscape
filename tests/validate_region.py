@@ -112,21 +112,43 @@ def validate(root: str | Path) -> None:
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
-    assert manifest["collision"] is False
     assert all(v > 0 for v in manifest["trianglesPerFloor"])
-    source = root / "source"
-    ids: set[str] = set()
     max_triangles = manifest.get("maxTriangles", 2400)
-    for path in sorted(source.glob("reference_*.dmx")):
-        group = parse_dmx(path, max_triangles)
-        assert not ids.intersection(group), "DMX bodies share UUIDs"
-        ids.update(group)
-    qc = (source / "model.qc").read_text()
-    assert "$collision" not in qc
-    assert "$concave" not in qc
-    assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(
-        list(source.glob("reference_*.dmx"))
+    model_root = f"models/garryscape/{namespace}/regions/{region}"
+    mapping = json.loads(
+        (Path(__file__).resolve().parents[1] / "collision/regions.json").read_text()
     )
+    assert {entry["surfaceProp"] for entry in manifest["models"]} == {
+        mapping.get(str(surface["texture"]), "concrete") for surface in manifest["materials"]
+    }
+    collision_triangles = 0
+    for model in manifest["models"]:
+        prop = model["surfaceProp"]
+        assert model["model"] == f"{model_root}/{prop}.mdl"
+        source = root / "source" / prop
+        paths = sorted(source.glob("reference_*.dmx"))
+        ids: set[str] = set()
+        for path in paths:
+            group = parse_dmx(path, max_triangles)
+            assert not ids.intersection(group), "DMX bodies share UUIDs within a model"
+            ids.update(group)
+        qc = (source / "model.qc").read_text()
+        assert f"$surfaceprop {prop}\n" in qc
+        assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths)
+        if prop == "water":
+            assert model["collisionPath"] is None
+            mins, maxs = manifest["waterBounds"]
+            assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
+        else:
+            geometry = json.loads((root / "game" / model["collisionPath"]).read_text())
+            assert geometry
+            assert len(geometry) % 3 == 0
+            assert all(len(point) == 3 and all(map(math.isfinite, point)) for point in geometry)
+            collision_triangles += len(geometry) // 3
+    assert manifest["collision"] == bool(collision_triangles)
+    assert 0 <= collision_triangles <= manifest["triangles"]
+    if region == "50_50":
+        assert collision_triangles == manifest["triangles"] - manifest["waterTriangles"]
     materials = root / f"game/materials/models/garryscape/{namespace}/regions/{region}"
     textures = root / f"game/materials/garryscape/{namespace}"
     source_textures = {
@@ -140,7 +162,8 @@ def validate(root: str | Path) -> None:
         assert vmt.startswith('"VertexLitGeneric"\n')
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
-        assert "$surfaceprop" not in vmt
+        prop = mapping.get(str(surface["texture"]), "concrete")
+        assert f'"$surfaceprop" "{prop}"' in vmt
         match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
         assert match
         texture_path = Path(match[1])
@@ -253,7 +276,7 @@ def validate(root: str | Path) -> None:
         assert cross_y > 0, "backface or degenerate terrain face"
     print(  # ruff: ignore[print]
         f"PASS: {count} triangles, four floors, native textures,",
-        "valid DMX graph/mips/winding, no collision",
+        "valid DMX graphs, mips, winding, and collision data",
     )
 
 
