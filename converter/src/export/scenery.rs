@@ -220,6 +220,7 @@ fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<O
             water: false,
             material: binding,
             underwater: false,
+            overhead: false,
         });
     }
     (triangles, bindings)

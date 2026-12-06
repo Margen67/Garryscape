@@ -173,6 +173,8 @@ def validate(root: str | Path) -> None:
         root / "complete.json"
     ).read_bytes()
     collision_triangles = 0
+    ground_hulls = 0
+    ceiling_hulls = 0
     for model in manifest["models"]:
         prop = model["surfaceProp"]
         assert model["model"] == f"{model_root}/{prop}.mdl"
@@ -218,22 +220,33 @@ def validate(root: str | Path) -> None:
             top_faces: list[Face] = []
             top_vertices: set[Point] = set()
             for _ in range(count):
-                top = faces[face_index][0]
-                bottom = faces[face_index + 1][0]
+                top, bottom, next_corner = faces[face_index]
                 span = bottom - top
                 assert top == vertex_index
+                assert next_corner == top + 1
                 assert 3 <= span <= 12
-                bridge = face_index + 2 * (span - 2)
-                assert faces[bridge] == (top, bottom, top + 1)
-                top_faces.extend(faces[face_index:bridge:2])
-                for index in range(top, bottom):
-                    x, y, z = vertices[index]
-                    bx, by, bz = vertices[index + span]
-                    assert (bx, by) == (x, y)
-                    assert math.isclose(bz, z - 8, abs_tol=0.001)
-                    top_vertices.add((round(-y, 2), round(x, 2), round(z, 2)))
-                face_index = bridge + 1
-                vertex_index += 2 * span
+                top_end = face_index + span - 1
+                top_faces.extend(faces[face_index + 1 : top_end])
+                corners = vertices[top:bottom]
+                top_vertices.update((round(-y, 2), round(x, 2), round(z, 2)) for x, y, z in corners)
+                if top_end < len(faces) and faces[top_end][0] == bottom:
+                    ceiling_hulls += 1
+                    bottom_corners = vertices[bottom : bottom + span]
+                    underside = min(z for _, _, z in corners) - 8
+                    for (x, y, _), (bx, by, bz) in zip(corners, bottom_corners, strict=True):
+                        assert (bx, by) == (x, y)
+                        assert math.isclose(bz, underside, abs_tol=0.001)
+                    face_index = top_end + span - 2
+                    vertex_index = bottom + span
+                else:
+                    ground_hulls += 1
+                    bx, by, bz = vertices[bottom]
+                    for actual, axis in zip(
+                        (bx, by, bz + 8), zip(*corners, strict=True), strict=True
+                    ):
+                        assert math.isclose(actual, sum(axis) / span, abs_tol=0.001)
+                    face_index = top_end
+                    vertex_index = bottom + 1
             assert face_index == len(faces)
             assert vertex_index == len(vertices)
             assert math.isclose(projected_area(vertices, top_faces), render_area, rel_tol=1e-6)
@@ -251,6 +264,8 @@ def validate(root: str | Path) -> None:
     assert 0 <= collision_triangles <= manifest["triangles"]
     if region == "50_50":
         assert collision_triangles == manifest["triangles"] - manifest["waterTriangles"]
+        assert ground_hulls > 0
+        assert ceiling_hulls > 0
     materials = root / f"game/materials/models/garryscape/{namespace}/regions/{region}"
     textures = root / f"game/materials/garryscape/{namespace}"
     source_textures = {

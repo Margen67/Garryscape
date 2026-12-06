@@ -209,6 +209,7 @@ mod tests {
                 water: false,
                 material: 0,
                 underwater: false,
+                overhead: false,
             }],
             images: std::collections::BTreeMap::new(),
             materials: vec![crate::region::Surface {

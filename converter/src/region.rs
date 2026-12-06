@@ -113,6 +113,8 @@ pub(crate) struct Triangle {
     pub material: usize,
     /// Whether this triangle belongs to the underwater map group.
     pub underwater: bool,
+    /// Whether players can hit a flat underside from a lower terrain floor.
+    pub overhead: bool,
 }
 /// Shader parameters for one native terrain material.
 #[derive(Clone, serde::Serialize)]
@@ -363,6 +365,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         water,
                         material,
                         underwater: uw,
+                        overhead: !uw && p > 0,
                     });
                     if uw {
                         underwater_triangles += 1;

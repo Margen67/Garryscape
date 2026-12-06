@@ -249,24 +249,49 @@ fn mesh_body(
     }
     d.text
 }
-/// Extrude each convex terrain patch into one independently indexed hull input.
-#[allow(clippy::float_arithmetic, reason = "extrude terrain in Source units")]
-fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
+/// Bake ground patches with one support vertex and overhead patches with a flat underside.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::arithmetic_side_effects,
+    reason = "construct convex hull support points in Source units"
+)]
+fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> String {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
-    for polygon in patches {
+    let vertex = |pos| Vertex {
+        pos,
+        normal: [0., 0., 1.],
+        uv: [0., 0.],
+    };
+    for (polygon, ceiling) in ground
+        .iter()
+        .map(|polygon| (polygon, false))
+        .chain(overhead.iter().map(|polygon| (polygon, true)))
+    {
         let start = vertices.len();
-        vertices.extend(polygon.iter().map(|&pos| Vertex {
-            pos,
-            normal: [0., 0., 1.],
-            uv: [0., 0.],
-        }));
+        vertices.extend(polygon.iter().copied().map(vertex));
         let bottom = vertices.len();
-        vertices.extend(polygon.iter().map(|&[x, y, z]| Vertex {
-            pos: [x, y, z - 8.],
-            normal: [0., 0., 1.],
-            uv: [0., 0.],
-        }));
+        if ceiling {
+            let underside = polygon
+                .iter()
+                .map(|&[_, _, z]| z)
+                .fold(f32::INFINITY, f32::min)
+                - 8.;
+            vertices.extend(polygon.iter().map(|&[x, y, _]| vertex([x, y, underside])));
+        } else {
+            let mut center = [0.; 3];
+            let mut count = 0_f32;
+            for &pos in polygon {
+                for (sum, coord) in center.iter_mut().zip(pos) {
+                    *sum += coord;
+                }
+                count += 1.;
+            }
+            let [x, y, z] = center.map(|sum| sum / count);
+            vertices.push(vertex([x, y, z - 8.]));
+        }
+        // The connecting triangle lets StudioMDL group every vertex into this hull.
+        faces.push([start, bottom, start.saturating_add(1)]);
         for corner in 1..polygon.len().saturating_sub(1) {
             let next = corner.saturating_add(1);
             faces.push([
@@ -274,14 +299,17 @@ fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
                 start.saturating_add(corner),
                 start.saturating_add(next),
             ]);
-            faces.push([
-                bottom,
-                bottom.saturating_add(next),
-                bottom.saturating_add(corner),
-            ]);
         }
-        // Only connectivity and the vertex cloud matter to the convex hull builder.
-        faces.push([start, bottom, start.saturating_add(1)]);
+        if ceiling {
+            for corner in 1..polygon.len().saturating_sub(1) {
+                let next = corner.saturating_add(1);
+                faces.push([
+                    bottom,
+                    bottom.saturating_add(next),
+                    bottom.saturating_add(corner),
+                ]);
+            }
+        }
     }
     mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[])
 }
@@ -386,10 +414,18 @@ pub(crate) fn write(
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     if surface_prop != "water" {
-        let patches = super::physics::patches(triangles);
-        fs::write(source.join("collision.dmx"), collision_body(&patches))?;
+        let (overhead, ground): (Vec<_>, Vec<_>) = triangles
+            .iter()
+            .cloned()
+            .partition(|triangle| triangle.overhead);
+        let ground_patches = super::physics::patches(&ground);
+        let overhead_patches = super::physics::patches(&overhead);
+        fs::write(
+            source.join("collision.dmx"),
+            collision_body(&ground_patches, &overhead_patches),
+        )?;
         writeln!(qc, "$collisionmodel \"collision.dmx\"\n{{\n    $concave\n    $weldposition -1\n    $maxconvexpieces {}\n}}",
-            patches.len())?;
+            ground_patches.len().saturating_add(overhead_patches.len()))?;
     }
     fs::write(source.join("model.qc"), qc)?;
     for result in fs::read_dir(source)? {
@@ -433,6 +469,7 @@ mod tests {
             water: false,
             material: 0,
             underwater: false,
+            overhead: false,
         };
         let a = body(core::slice::from_ref(&t), 0);
         let b = body(&[t], 1);
