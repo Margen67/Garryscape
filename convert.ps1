@@ -396,7 +396,9 @@ try {
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {
-            $backup = Join-Path ([IO.Path]::GetTempPath()) "garryscape-previous-$([guid]::NewGuid())"
+            $backupRoot = if ($IsWindows -and $env:TEMP) { Get-FullPath $env:TEMP }
+            else { [IO.Path]::GetTempPath() }
+            $backup = Join-Path $backupRoot "garryscape-previous-$([guid]::NewGuid())"
             if ((Resolve-LinkedPath $backup).StartsWith($addonPrefix, $comparison)) {
                 throw 'The addon destination contains the temporary backup directory.'
             }

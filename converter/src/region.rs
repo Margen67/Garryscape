@@ -130,6 +130,7 @@ pub(crate) struct Surface {
     /// Whether this surface uses the water shader.
     pub water: bool,
     /// Native water distance tint, when applicable.
+    #[serde(rename = "waterColor", skip_serializing_if = "Option::is_none")]
     pub water_color: Option<[f32; 3]>,
     /// Native texture repeat scale.
     pub scale: f32,
