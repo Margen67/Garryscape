@@ -1,41 +1,72 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Exercise teleport hooks without pretending to run the Source engine.
+-- The test injects dynamic engine mocks under their original API names.
+---@diagnostic disable: no-unknown
 local script = "addons/garryscape/lua/autorun/server/garryscape_preview.lua";
 local hooks, timers, map, config, entities, errors, validModel;
+---@param x number
+---@param y number
+---@param z number
+---@return Vector
+---@diagnostic disable-next-line: name-style-check
 function Vector(x, y, z)
     return {
+        x, y, z,
         x = x,
         y = y,
         z = z
-    };
+    } --[[@as Vector]];
 end
 
+---@param p number
+---@param y number
+---@param r number
+---@return Angle
+---@diagnostic disable-next-line: name-style-check
 function Angle(p, y, r)
     return {
+        p, y, r,
         p = p,
         y = y,
-        r = r
-    };
+        r = r,
+        pitch = p,
+        yaw = y,
+        roll = r,
+        x = p,
+        z = r
+    } --[[@as Angle]];
 end
 
+---@param value any
+---@return boolean
 function isstring(value)
     return type(value) == "string";
 end
 
+---@param value string
+---@diagnostic disable-next-line: name-style-check
 function ErrorNoHalt(value)
     errors[#errors + 1] = value;
 end
 
+---@param value any
+---@return boolean
 function istable(value)
     return type(value) == "table";
 end
 
+---@param value any
+---@return boolean
+---@diagnostic disable-next-line: name-style-check
 function IsValid(value)
     return type(value) == "table" and not value.removed;
 end
 
 hook = {
-    Add = function(event, _, fn) hooks[event] = fn; end
+    Add = function(event, identifier, fn)
+        assert(identifier == "Garryscape.TerrainPreview");
+        hooks[event] = fn;
+    end
 };
 
 timer = {
@@ -57,8 +88,14 @@ file = {
 };
 
 util = {
-    JSONToTable = function(_) return config; end,
-    IsValidModel = function(_) return validModel; end
+    JSONToTable = function(value)
+        assert(value == "manifest");
+        return config;
+    end,
+    IsValidModel = function(model)
+        assert(type(model) == "string");
+        return validModel;
+    end
 };
 
 MOVETYPE_NOCLIP = 8;

@@ -4,11 +4,18 @@ if game.GetMap():lower() ~= "garryscape" then return; end
 local origin = Vector(0, 0, -12000);
 local model = "models/garryscape/2009scape/regions/50_50.mdl";
 local position = Vector(0, 0, -10400);
-local config = util.JSONToTable(file.Read("data/garryscape/terrain_preview.json", "GAME") or "");
-if istable(config) and isstring(config.model) then model = config.model; end
-if istable(config) and istable(config.sourceBounds) and istable(config.sourceBounds[2]) then
-    local height = tonumber(config.sourceBounds[2][3]);
-    if height then position = Vector(0, 0, -12000 + height + 1200); end
+---@class GarryscapePreviewConfig
+---@field model? string
+---@field sourceBounds? number[][]
+local config = util.JSONToTable(file.Read("data/garryscape/terrain_preview.json", "GAME") or "") --[[@as GarryscapePreviewConfig?]];
+if config then
+    local configuredModel = config.model;
+    if type(configuredModel) == "string" then model = configuredModel; end
+    local bounds = config.sourceBounds;
+    if type(bounds) == "table" and type(bounds[2]) == "table" then
+        local height = tonumber(bounds[2][3]);
+        if height then position = Vector(0, 0, -12000 + height + 1200); end
+    end
 end
 
 hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
