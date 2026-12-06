@@ -263,7 +263,7 @@ fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
         let bottom = vertices.len();
         let [x, y, z] = center.map(|sum| sum / corners);
         vertices.push(Vertex {
-            pos: [x, y, z - 4.],
+            pos: [x, y, z - 8.],
             normal: [0., 0., 1.],
             uv: [0., 0.],
         });

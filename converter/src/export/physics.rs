@@ -66,8 +66,19 @@ fn turn(Point([ax, ay, _]): Point, Point([bx, by, _]): Point, Point([cx, cy, _])
         - (f64::from(by) - f64::from(ay)) * (f64::from(cx) - f64::from(ax))
 }
 
+/// Measure collinearity in Source units so long edges tolerate float rounding.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "scale the turn tolerance by the edge length"
+)]
+fn collinear(first: Point, second: Point, point: Point) -> bool {
+    let [start_x, start_y, _] = first.0.map(f64::from);
+    let [end_x, end_y, _] = second.0.map(f64::from);
+    let length = (end_x - start_x).abs().max((end_y - start_y).abs());
+    turn(first, second, point).abs() <= length * 0.000_25_f64
+}
+
 /// Remove vertices lying on a straight edge in the horizontal projection.
-#[allow(clippy::float_arithmetic, reason = "projected collinearity")]
 fn corners(points: &[Point]) -> Vec<Point> {
     let following = points.iter().copied().cycle().skip(1);
     let previous = points
@@ -78,9 +89,7 @@ fn corners(points: &[Point]) -> Vec<Point> {
     previous
         .zip(points.iter().copied())
         .zip(following)
-        .filter_map(|((prev, point), next)| {
-            (turn(prev, point, next).abs() > 0.000_01_f64).then_some(point)
-        })
+        .filter_map(|((prev, point), next)| (!collinear(prev, next, point)).then_some(point))
         .collect()
 }
 
@@ -127,6 +136,123 @@ fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>) -> bool {
         .zip(outline.iter().copied().cycle().skip(2))
         .all(|((prev, point), next)| turn(prev, point, next).is_sign_positive() == direction);
     convex
+}
+
+/// Split straight edges at the neighboring outline's vertices to align shared segments.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "test whether projected vertices lie on the open edge segment"
+)]
+fn split_edges(outline: &[Point], neighbor: &[Point]) -> Vec<Point> {
+    let mut split = Vec::new();
+    for (first, second) in edges(outline) {
+        split.push(first);
+        let [start_x, start_y, _] = first.0;
+        let [end_x, end_y, _] = second.0;
+        let axis = usize::from((end_y - start_y).abs() > (end_x - start_x).abs());
+        let start = first.0.get(axis).copied().unwrap_or_default();
+        let end = second.0.get(axis).copied().unwrap_or_default();
+        let mut between: Vec<_> = neighbor
+            .iter()
+            .copied()
+            .filter(|&point| {
+                let coord = point.0.get(axis).copied().unwrap_or_default();
+                coord > start.min(end) && coord < start.max(end) && collinear(first, second, point)
+            })
+            .collect();
+        between.sort_by(|left, right| {
+            let left_coord = left.0.get(axis).copied().unwrap_or_default();
+            let right_coord = right.0.get(axis).copied().unwrap_or_default();
+            if start < end {
+                left_coord.total_cmp(&right_coord)
+            } else {
+                right_coord.total_cmp(&left_coord)
+            }
+        });
+        split.extend(between);
+    }
+    split
+}
+
+/// Fast projected bounding box for discarding separated patches.
+fn bounds(outline: &[Point]) -> ([f32; 2], [f32; 2]) {
+    let mut mins = [f32::INFINITY; 2];
+    let mut maxs = [f32::NEG_INFINITY; 2];
+    for &Point([x, y, _]) in outline {
+        for ((min, max), coord) in mins.iter_mut().zip(&mut maxs).zip([x, y]) {
+            *min = min.min(coord);
+            *max = max.max(coord);
+        }
+    }
+    (mins, maxs)
+}
+
+/// Join flat patches after the first pass, including long edges meeting shorter edges.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "patch indices originate from the current polygon list"
+)]
+fn merge_flat(polygons: &mut [Option<Vec<Point>>], samples: &[Vec<Point>]) {
+    for outline in polygons.iter_mut().flatten() {
+        *outline = corners(outline);
+    }
+    let mut boxes: Vec<_> = polygons
+        .iter()
+        .map(|polygon| polygon.as_deref().map(bounds))
+        .collect();
+    let mut levels: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, polygon) in polygons.iter().enumerate() {
+        if polygon.is_none() {
+            continue;
+        }
+        let Some(&first) = samples[index].first() else {
+            continue;
+        };
+        let height = first.key()[2];
+        if samples[index].iter().all(|point| point.key()[2] == height) {
+            levels.entry(height).or_default().push(index);
+        }
+    }
+    for level in levels.values() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (offset, &index) in level.iter().enumerate() {
+                for &other in level.iter().skip(offset.saturating_add(1)) {
+                    let (Some(left), Some(right)) =
+                        (polygons[index].as_ref(), polygons[other].as_ref())
+                    else {
+                        continue;
+                    };
+                    let (Some((left_min, left_max)), Some((right_min, right_max))) =
+                        (boxes[index], boxes[other])
+                    else {
+                        continue;
+                    };
+                    if left_min
+                        .into_iter()
+                        .zip(left_max)
+                        .zip(right_min.into_iter().zip(right_max))
+                        .any(|((lo, hi), (other_lo, other_hi))| lo > other_hi || other_lo > hi)
+                    {
+                        continue;
+                    }
+                    let Some(joined) =
+                        boundary(&split_edges(left, right), &split_edges(right, left))
+                    else {
+                        continue;
+                    };
+                    if mergeable(&joined, joined.iter().copied()) {
+                        let merged = corners(&joined);
+                        boxes[index] = Some(bounds(&merged));
+                        polygons[index] = Some(merged);
+                        polygons[other] = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Coalesce adjacent faces while protecting material boundaries and holes.
@@ -227,9 +353,63 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
             }
         }
     }
+    merge_flat(&mut polygons, &samples);
     polygons
         .iter()
         .flatten()
-        .map(|polygon| corners(polygon).into_iter().map(|point| point.0).collect())
+        .map(|polygon| polygon.iter().map(|point| point.0).collect())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "the two flat pieces should merge")]
+    fn scaled_flat_strips_merge_despite_float_rounding() {
+        let left = vec![
+            Point([-87.04, 1044.48, 138.72]),
+            Point([-435.2, 1044.48, 138.72]),
+            Point([-391.68, 1000.96, 138.72]),
+            Point([-87.04, 1000.96, 138.72]),
+        ];
+        let right = vec![
+            Point([-87.04, 1000.96, 138.72]),
+            Point([-391.68, 1000.96, 138.72]),
+            Point([-348.16, 957.44, 138.72]),
+            Point([-87.04, 957.44, 138.72]),
+        ];
+        let samples = [left.clone(), right.clone()];
+        let mut polygons = [Some(left), Some(right)];
+        merge_flat(&mut polygons, &samples);
+        let [merged, removed] = polygons;
+        assert_eq!(merged.unwrap().len(), 4);
+        assert!(removed.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "the two flat pieces should merge")]
+    fn flat_patches_merge_across_differently_segmented_edges() {
+        let left = vec![
+            Point([0., 0., 8.]),
+            Point([1., 0., 8.]),
+            Point([1., 2., 8.]),
+            Point([0., 2., 8.]),
+        ];
+        let right = vec![
+            Point([1., 0., 8.]),
+            Point([2., 0., 8.]),
+            Point([2., 2., 8.]),
+            Point([1., 2., 8.]),
+            Point([1., 1., 8.]),
+        ];
+        assert!(boundary(&left, &right).is_none());
+        let samples = [left.clone(), right.clone()];
+        let mut polygons = [Some(left), Some(right)];
+        merge_flat(&mut polygons, &samples);
+        let [merged, removed] = polygons;
+        assert_eq!(merged.unwrap().len(), 4);
+        assert!(removed.is_none());
+    }
 }

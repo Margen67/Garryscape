@@ -226,7 +226,7 @@ def validate(root: str | Path) -> None:
                 top_faces.extend(faces[face_index + 1 : end])
                 corners = vertices[top:bottom]
                 bx, by, bz = vertices[bottom]
-                for actual, axis in zip((bx, by, bz + 4), zip(*corners, strict=True), strict=True):
+                for actual, axis in zip((bx, by, bz + 8), zip(*corners, strict=True), strict=True):
                     assert math.isclose(actual, sum(axis) / span, abs_tol=0.001)
                 top_vertices.update((round(-y, 2), round(x, 2), round(z, 2)) for x, y, z in corners)
                 face_index = end
