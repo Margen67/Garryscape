@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
+local spawnScenery = CreateConVar("garryscape_spawn_scenery", "0", 0, "Spawn scenery when loading Garryscape.");
 local origin = Vector(0, 0, -12000);
 local position = Vector(0, 0, -10400);
 
@@ -95,7 +96,7 @@ local function spawnTerrain()
         end
     end
     if config.waterBounds then spawnWater(config.waterBounds); end
-    if config.scenery then
+    if spawnScenery:GetBool() and config.scenery then
         for _, entry in ipairs(config.scenery.placements) do
             if util.IsValidModel(entry.model) then
                 local ent = ents.Create("prop_dynamic_override");

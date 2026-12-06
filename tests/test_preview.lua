@@ -76,6 +76,15 @@ timer = {
     end
 };
 
+---@param name string
+---@param default string
+---@return ConVar
+---@diagnostic disable-next-line: name-style-check
+function CreateConVar(name, default)
+    assert(name == "garryscape_spawn_scenery" and default == "0");
+    return {GetBool = function() return false; end} --[[@as ConVar]];
+end
+
 game = {
     GetMap = function() return map; end
 };
@@ -155,10 +164,17 @@ reset("gm_construct", nil);
 assert(next(hooks) == nil, "preview must not affect other maps");
 reset("garryscape", {
     models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},
-    sourceBounds = {{-100, -100, 0}, {100, 100, 370}}
+    sourceBounds = {{-100, -100, 0}, {100, 100, 370}},
+    scenery = {placements = {{
+        model = "models/garryscape/530/models/4645/solidmetal.mdl",
+        position = {0, 0, 0},
+        yaw = 0,
+        solid = true
+    }}}
 });
 
 hooks.InitPostEntity();
+assert(#entities == 1, "scenery must be disabled by default");
 local terrain = entities[1];
 assert(terrain.spawned and terrain.model == config.models[1].model);
 assert(terrain.solid == "6" and terrain.GarryscapeTerrain);
