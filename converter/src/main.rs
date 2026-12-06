@@ -35,7 +35,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 2400] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No objects or collision are exported.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"

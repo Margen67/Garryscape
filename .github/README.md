@@ -27,7 +27,7 @@ Defaults:
 | Setting | Path/value |
 | --- | --- |
 | Cache | `$env:USERPROFILE/2009scape/cache/runescape` |
-| Max triangles per DMX body | 2400 (override with -MaxTriangles or --max-triangles) |
+| Max triangles per DMX body | 10316 (override with -MaxTriangles or --max-triangles) |
 | Scale | `0.68` |
 | Namespace | `2009scape` |
 | StudioMDL | `C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe` |
@@ -75,7 +75,7 @@ output/2009scape/regions/50_50/
     open_in_blender.py
   source/
     model.qc
-    reference_0.dmx ... reference_4.dmx
+    reference_0.dmx, reference_1.dmx
     compile.log
   game/
     models/garryscape/2009scape/regions/50_50.{mdl,vvd,dx90.vtx,...}

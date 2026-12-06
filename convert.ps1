@@ -8,7 +8,7 @@ param(
     [Parameter(Position = 2)][string]$Y,
     [string]$Cache,
     [double]$Scale = 0.68,
-    [ValidateRange(1, [int]::MaxValue)][int]$MaxTriangles = 2400,
+    [ValidateRange(1, [int]::MaxValue)][int]$MaxTriangles = 10316,
     [string]$Name = '2009scape',
     [string]$Output = (Join-Path $PSScriptRoot 'output'),
     [string]$StudioMdl = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe',
@@ -57,7 +57,7 @@ if ($Help -or !$PSBoundParameters.Count) {
 Usage: ./convert.ps1 regions X Y [options]
   -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
   -Scale NUMBER     Model scale (default: 0.68)
-  -MaxTriangles N   Maximum triangles per DMX body (default: 2400)
+  -MaxTriangles N   Maximum triangles per DMX body (default: 10316)
   -Name NAME        Namespace (default: 2009scape; empty string uses 530)
   -Output PATH      Build and preview directory (default: output beside this script)
   -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
