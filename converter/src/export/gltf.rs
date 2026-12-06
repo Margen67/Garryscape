@@ -204,6 +204,7 @@ mod tests {
             uv: [0., 0.],
         });
         let baked = RegionMesh {
+            scale: 1.,
             triangles: vec![Triangle {
                 vertices,
                 water: false,
@@ -216,6 +217,7 @@ mod tests {
                 tint: [1.; 4],
                 texture: 0,
                 water: false,
+                water_color: None,
                 scale: 128.,
             }],
             underwater_triangles: 0,

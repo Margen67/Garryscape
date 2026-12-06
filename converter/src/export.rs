@@ -6,6 +6,7 @@ pub(crate) mod gltf;
 mod physics;
 pub(crate) mod scenery;
 pub(crate) mod vtf;
+mod water;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
 use core::{
@@ -22,7 +23,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 22;
+pub(crate) const OUTPUT_SCHEMA: u64 = 23;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -182,6 +183,9 @@ pub(crate) fn write(
     ] {
         remove_generated_file(&obsolete)?;
     }
+    if baked.materials.iter().any(|surface| surface.water) {
+        fs::write(source_images.join("_water_noise.vtf"), water::texture()?)?;
+    }
     let props = collision::surface_props(baked)?;
     let textures = write_native_materials(
         baked,
@@ -290,6 +294,10 @@ fn export_texture(
 }
 
 /// Export repeating native-size textures and engine-lit materials.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "convert water UV and view distance to native units"
+)]
 fn write_native_materials(
     baked: &RegionMesh,
     materials: &Path,
@@ -325,20 +333,55 @@ fn write_native_materials(
             }
         };
         material_textures.push(binding);
-        let [red, green, blue, opacity] = surface.tint;
+        if let Some([red, green, blue]) = surface.water_color {
+            let uv_scale = surface.scale / 1024.;
+            let distance_scale = 2. / baked.scale;
+            fs::write(
+                materials.join(format!("{index}.vmt")),
+                format!(
+                    r#""screenspace_general_8tex"
+{{
+"$basetexture" "garryscape/{namespace}/_water_noise"
+"$surfaceprop" "{prop}"
+"$vertexshader" "garryscape_water_vs30"
+"$pixshader" "garryscape_water_ps30"
+"$vertextransform" "1"
+"$vertexnormal" "1"
+"$translucent" "1"
+"$alphablend" "1"
+"$depthtest" "1"
+"$cull" "1"
+"$linearread_basetexture" "1"
+"$linearwrite" "1"
+"$c0_x" "{red}"
+"$c0_y" "{green}"
+"$c0_z" "{blue}"
+"$c0_w" "{uv_scale}"
+"$c1_y" "{distance_scale}"
+"Proxies"
+{{
+    "LinearRamp"
+    {{
+        "rate" "0.25"
+        "initialValue" "0"
+        "resultVar" "$c1_x"
+    }}
+}}
+}}
+"#
+                ),
+            )?;
+            continue;
+        }
+        let [red, green, blue, _] = surface.tint;
         let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
             String::new()
         } else {
             format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
         };
-        let alpha = if surface.water {
-            format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
-        } else {
-            String::new()
-        };
         fs::write(
             materials.join(format!("{index}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}{alpha}}}\n"),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}}}\n"),
         )?;
     }
     Ok(ExportedTextures {

@@ -359,17 +359,26 @@ def validate(root: str | Path) -> None:
     assert len(source_textures) == manifest["textureCount"]
     for index, surface in enumerate(manifest["materials"]):
         vmt = (materials / f"{index}.vmt").read_text()
-        assert vmt.startswith('"VertexLitGeneric"\n')
+        if surface["water"]:
+            assert vmt.startswith('"screenspace_general_8tex"\n')
+            assert f'"$basetexture" "garryscape/{namespace}/_water_noise"' in vmt
+            assert '"$alphablend" "1"' in vmt
+            assert '"$depthtest" "1"' in vmt
+            assert '"$vertexnormal" "1"' in vmt
+            volume = (textures / "_water_noise.vtf").read_bytes()
+            assert struct.unpack_from("<HH", volume, 16) == (64, 64)
+            assert struct.unpack_from("<H", volume, 63) == (64,)
+            assert len(volume) == 88 + 64**3 * 4
+        else:
+            assert vmt.startswith('"VertexLitGeneric"\n')
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
         assert f'"$surfaceprop" "{prop}"' in vmt
-        assert ('"$color2"' in vmt) == (surface["tint"][:3] != [1, 1, 1])
         if surface["water"]:
             assert 0 < surface["tint"][3] < 1
-            alpha = re.search(r'"\$alpha" "([^"]+)"', vmt)
-            assert alpha
-            assert math.isclose(float(alpha[1]), surface["tint"][3], rel_tol=1e-6)
+            continue
+        assert ('"$color2"' in vmt) == (surface["tint"][:3] != [1, 1, 1])
         match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
         assert match
         texture_path = Path(match[1])

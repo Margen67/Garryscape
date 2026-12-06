@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
-local spawnScenery = CreateConVar("garryscape_spawn_scenery", "0", 0, "Spawn scenery when loading Garryscape.");
+local spawnScenery = CreateConVar("garryscape_spawn_scenery", "1", 0, "Spawn scenery when loading Garryscape.");
 local origin = Vector(0, 0, -12000);
 local position = Vector(0, 0, -10400);
 
@@ -104,7 +104,7 @@ local function spawnTerrain()
                     local pos = entry.position;
                     ent:SetName("garryscape_terrain_preview");
                     ent:SetModel(entry.model);
-                    ent:SetPos(origin + Vector(pos[1], pos[2], pos[3]));
+                    ent:SetPos(Vector(origin.x + pos[1], origin.y + pos[2], origin.z + pos[3]));
                     ent:SetAngles(Angle(0, entry.yaw, 0));
                     ent:SetNW2Bool("GarryscapeScenery", true);
                     ent:SetKeyValue("solid", entry.solid and "6" or "0");

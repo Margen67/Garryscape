@@ -81,8 +81,8 @@ timer = {
 ---@return ConVar
 ---@diagnostic disable-next-line: name-style-check
 function CreateConVar(name, default)
-    assert(name == "garryscape_spawn_scenery" and default == "0");
-    return {GetBool = function() return false; end} --[[@as ConVar]];
+    assert(name == "garryscape_spawn_scenery" and default == "1");
+    return {GetBool = function() return default == "1"; end} --[[@as ConVar]];
 end
 
 game = {
@@ -174,14 +174,17 @@ reset("garryscape", {
 });
 
 hooks.InitPostEntity();
-assert(#entities == 1, "scenery must be disabled by default");
+assert(#entities == 2, "scenery must spawn by default");
+local scenery = entities[2];
+assert(scenery.spawned and scenery.GarryscapeScenery);
+assert(scenery.model == config.scenery.placements[1].model);
 local terrain = entities[1];
 assert(terrain.spawned and terrain.model == config.models[1].model);
 assert(terrain.solid == "6" and terrain.GarryscapeTerrain);
 assert(terrain.pos.x == 0 and terrain.pos.y == 0 and terrain.pos.z == -12000);
 hooks.PostCleanupMap();
 flush();
-assert(terrain.removed and #entities == 2 and entities[2].spawned);
+assert(terrain.removed and scenery.removed and #entities == 4 and entities[4].spawned);
 assert(hooks.Think == nil and hooks.PostDrawOpaqueRenderables == nil);
 local ply = player();
 hooks.PlayerSpawn(ply);

@@ -184,7 +184,9 @@ pub(crate) fn named(cache: &mut Cache, name: &str) -> Result<Option<Vec<u8>>> {
     let index = cache.index(5)?;
     if let Some((&id, group)) = index.iter().find(|&(_, g)| g.name_hash == Some(hash)) {
         let file = *group.files.first().context("Empty terrain group")?;
-        Ok(Some(cache.file(5, id, file)?))
+        Ok(Some(cache.file(5, id, file).with_context(|| {
+            format!("Decoding cache group {name} (5/{id})")
+        })?))
     } else {
         Ok(None)
     }

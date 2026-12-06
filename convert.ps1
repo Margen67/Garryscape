@@ -22,7 +22,9 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $PSNativeCommandArgumentPassing = 'Standard'
 
-function Lock-ModelLibrary([string]$Path) {
+function Lock-ModelLibrary {
+    param([string]$Path)
+
     $deadline = [DateTime]::UtcNow.AddMinutes(5)
     while ($true) {
         try {
@@ -193,6 +195,37 @@ try {
     $game = Join-Path $build 'game'
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
+    $shaderFiles = @()
+    if ($manifest.waterBounds) {
+        if (!$IsWindows) { throw 'Compiling the HD water shader requires Windows D3DCompile.' }
+        $shaderDirectory = Join-Path $game 'shaders/fxc'
+        [void][IO.Directory]::CreateDirectory($shaderDirectory)
+        $shaderSource = Join-Path $PSScriptRoot 'shaders'
+        $helperSource = Join-Path $PSScriptRoot 'archive/terrain-shaders/hlsl_compile.rs'
+        $helper = Join-Path $build 'hlsl_compile.exe'
+        $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
+        foreach ($stage in 'vs', 'ps') {
+            $hlsl = Join-Path $shaderSource "water_$stage.hlsl"
+            $vcs = Join-Path $shaderDirectory "garryscape_water_${stage}30.vcs"
+            $shader = Get-Item -LiteralPath $vcs -ErrorAction SilentlyContinue
+            if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item -LiteralPath $hlsl).LastWriteTimeUtc -or
+                $shader.LastWriteTimeUtc -lt $helperModified) {
+                if (![IO.File]::Exists($helper) -or
+                    (Get-Item -LiteralPath $helper).LastWriteTimeUtc -lt $helperModified) {
+                    $rustc = Get-Command rustc -CommandType Application -TotalCount 1
+                    Push-Location -LiteralPath $PSScriptRoot
+                    try {
+                        & $rustc.Source --edition 2024 -D warnings $helperSource -o $helper
+                        if ($LASTEXITCODE -ne 0) { throw "Shader compiler helper build failed (exit $LASTEXITCODE)." }
+                    }
+                    finally { Pop-Location }
+                }
+                & $helper $hlsl "${stage}_3_0" $shaderSource --vcs $vcs
+                if ($LASTEXITCODE -ne 0) { throw "HD water shader compilation failed for $hlsl." }
+            }
+            $shaderFiles += $vcs
+        }
+    }
     $models = @($manifest.models)
     $modelLibrary = Join-Path $Output "$Name/models"
     $sceneryGame = $game
@@ -229,7 +262,8 @@ try {
         if (!$isShared -and $reuse) { continue }
         $modelGame = if ($isShared) { $sceneryGame } else { $game }
         $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
-        $modelSource = if ($isShared) { Join-Path $modelLibrary $entry.source } else { Join-Path $source $entry.surfaceProp }
+        $modelSource = if ($isShared) { Join-Path $modelLibrary $entry.source }
+        else { Join-Path $source $entry.surfaceProp }
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
         $assetMarker = Join-Path $modelSource 'compiled-tool.txt'
         if ($isShared -and [IO.File]::Exists($assetMarker) -and
@@ -295,12 +329,14 @@ try {
         $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
         $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
         if ($physicsBytes -gt $maxPhysicsBytes) {
-            throw "Model $($entry.model) exceeds the collision PHY budget: $physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game."
+            throw ("Model $($entry.model) exceeds the collision PHY budget: " +
+                "$physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game.")
         }
         if ($entry.model -cin $terrainModelPaths) { $terrainPhysicsBytes += $physicsBytes }
     }
     if ($terrainPhysicsBytes -gt $maxPhysicsBytes) {
-        throw "Combined terrain collision exceeds the PHY budget: $terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game."
+        throw ('Combined terrain collision exceeds the PHY budget: ' +
+            "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game.")
     }
 
     if (!$reuse) {
@@ -331,6 +367,13 @@ try {
         foreach ($texture in $manifest.sourceTextures) {
             Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
         }
+        if ($manifest.waterBounds) {
+            $noise = "$textures/_water_noise.vtf"
+            Copy-Asset (Join-Path $game $noise) (Join-Path $staged $noise)
+            foreach ($shaderFile in $shaderFiles) {
+                Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
+            }
+        }
         if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
         for ($index = 0; $index -lt $manifest.materialCount; $index++) {
             $vmt = "$materials/$index.vmt"
@@ -339,7 +382,8 @@ try {
         if ($manifest.scenery) {
             foreach ($texture in $manifest.scenery.textures) {
                 if ($texture -cin $manifest.sourceTextures) { continue }
-                Copy-Asset (Join-Path $sceneryGame "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
+                $textureFile = "$textures/$texture.vtf"
+                Copy-Asset (Join-Path $sceneryGame $textureFile) (Join-Path $staged $textureFile)
             }
             foreach ($vmt in $manifest.scenery.materials) {
                 Copy-Asset (Join-Path $sceneryGame $vmt) (Join-Path $staged $vmt)
@@ -350,8 +394,25 @@ try {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')
-        if (Test-Path -LiteralPath $Addon) { Remove-Item -LiteralPath $Addon -Recurse -Force }
-        [IO.Directory]::Move($staged, $Addon)
+        $previous = $null
+        if ([IO.Directory]::Exists($Addon)) {
+            $backup = Join-Path ([IO.Path]::GetTempPath()) "garryscape-previous-$([guid]::NewGuid())"
+            if ((Resolve-LinkedPath $backup).StartsWith($addonPrefix, $comparison)) {
+                throw 'The addon destination contains the temporary backup directory.'
+            }
+            Copy-Item -LiteralPath $Addon -Destination $backup -Recurse -Force
+            $previous = "$staged.previous"
+            [IO.Directory]::Move($Addon, $previous)
+            "Saved previous addon at $backup"
+        }
+        try {
+            [IO.Directory]::Move($staged, $Addon)
+        }
+        catch {
+            if ($previous) { [IO.Directory]::Move($previous, $Addon) }
+            throw
+        }
+        if ($previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
     }
     finally {
         if ([IO.Directory]::Exists($staged)) { Remove-Item -LiteralPath $staged -Recurse -Force }

@@ -263,6 +263,15 @@ fn outputs_present(
     {
         return Ok(false);
     }
+    if !manifest
+        .get("waterBounds")
+        .is_none_or(serde_json::Value::is_null)
+        && !build
+            .join(format!("game/materials/garryscape/{name}/_water_noise.vtf"))
+            .is_file()
+    {
+        return Ok(false);
+    }
     let Some(textures) = manifest
         .get("sourceTextures")
         .and_then(serde_json::Value::as_array)

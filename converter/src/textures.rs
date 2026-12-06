@@ -832,7 +832,7 @@ const fn wrap(x: i32, n: usize) -> usize {
     (x as usize) & (n - 1)
 }
 /// Java-compatible 48-bit random number generator.
-struct Random(u64);
+pub(crate) struct Random(u64);
 impl Random {
     /// Seed the Java-compatible random generator.
     #[allow(
@@ -840,7 +840,7 @@ impl Random {
         clippy::cast_sign_loss,
         reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
     )]
-    const fn new(seed: i32) -> Self {
+    pub(crate) const fn new(seed: i32) -> Self {
         Self((seed as u64 ^ 0x0005_deec_e66d) & ((1 << 48) - 1))
     }
     /// Advance the Java random state and return its high 32 bits.
@@ -871,7 +871,7 @@ impl Random {
         clippy::integer_division_remainder_used,
         reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
     )]
-    fn next(&mut self, bound: i32) -> Result<i32> {
+    pub(crate) fn next(&mut self, bound: i32) -> Result<i32> {
         ensure!(bound > 0_i32, "Invalid random bound");
         if (bound as u32).is_power_of_two() {
             return Ok(((bound as u64 * u64::from(self.bits())) >> 32) as i32);

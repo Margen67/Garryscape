@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 pub(crate) struct Floor {
     /// Packed 24-bit native floor color.
     pub rgb: u32,
+    /// Native water distance tint.
+    pub water_color: u32,
     /// Procedural texture ID, or -1 for an untextured floor.
     pub texture: i32,
     /// Native texture repeat scale.
@@ -60,6 +62,7 @@ impl Floor {
         let mut r = Reader::new(data);
         let mut f = Self {
             rgb: 0,
+            water_color: 0x12_2b_3d,
             texture: -1,
             scale: 128.,
         };
@@ -75,7 +78,8 @@ impl Floor {
                 (false, 3) | (true, 9) => f.scale = f32::from(r.u16()?),
                 (true, 2) => f.texture = i32::from(r.u8()?),
                 (false, 4) | (true, 5 | 8 | 10 | 12) => {}
-                (true, 7 | 13) => {
+                (true, 13) => f.water_color = r.u24()?,
+                (true, 7) => {
                     let _consumed = r.u24()?;
                 }
                 (true, 11 | 14) => {
@@ -125,6 +129,8 @@ pub(crate) struct Surface {
     pub texture: i32,
     /// Whether this surface uses the water shader.
     pub water: bool,
+    /// Native water distance tint, when applicable.
+    pub water_color: Option<[f32; 3]>,
     /// Native texture repeat scale.
     pub scale: f32,
 }
@@ -136,6 +142,8 @@ pub(crate) struct Surface {
 pub(crate) struct RegionMesh {
     /// Native terrain triangles, including underwater terrain.
     pub triangles: Vec<Triangle>,
+    /// Source units per native height-map unit, multiplied by two.
+    pub scale: f32,
     /// Decoded textures keyed by cache ID.
     pub images: BTreeMap<i32, crate::textures::Texture>,
     /// Number of source texture images requested by the region.
@@ -299,6 +307,10 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         tint,
                         texture: floor.texture,
                         water,
+                        water_color: water.then(|| {
+                            [16_i32, 8_i32, 0_i32]
+                                .map(|shift| ((floor.water_color >> shift) & 255) as f32 / 255.)
+                        }),
                         scale: floor.scale,
                     };
                     let material = materials
@@ -306,7 +318,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         .position(|m| {
                             m.texture == surface.texture
                                 && m.tint == surface.tint
-                                && m.water == water
+                                && m.water_color == surface.water_color
                                 && m.scale == surface.scale
                         })
                         .unwrap_or_else(|| {
@@ -382,6 +394,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
         plane_triangles.iter().sum::<usize>(), textures.images.len()
     );
     Ok(RegionMesh {
+        scale,
         triangles,
         images: textures.images,
         tiles,

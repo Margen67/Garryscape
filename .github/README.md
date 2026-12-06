@@ -125,10 +125,14 @@ uses a region-local origin, and applies `-Scale`.
 The game export uses Source's built-in `VertexLitGeneric` materials, so
 Source handles lighting, flashlights, depth and texture filtering. VTFs retain the
 native cache image sizes and repeat directly using the model's UVs. Materials
-reuse byte-identical textures and retain per-floor tint. Water uses a translucent
-material with the cache image and tint. Both exports use hard terrain
-transitions. Previous shader experiments are kept in
-[archive/terrain-shaders](../archive/terrain-shaders).
+reuse byte-identical textures and retain per-floor tint. In Garry’s Mod, water
+uses `screenspace_general_8tex` with the RT4 animated ridged-noise volume,
+translucent blending, and cache-defined distance tint. The PowerShell installer
+builds both HLSL stages using Windows D3DCompile. The glTF preview retains the
+static cache texture. Both exports use hard terrain transitions.
+
+When replacing an existing addon, the installer saves the previous version in
+`%TEMP%` as `garryscape-previous-<guid>`.
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
 Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/textures/`.
@@ -144,7 +148,10 @@ Scenery DMX, compiled models, and material files are shared by regions under
 key separates incompatible exports. Moving to a new region or rebuilding a
 region reuses valid scenery assets already exported from the same cache with
 the same options. Scenery placement lists stay in the region manifest.
-The addon places compiled models using the cache's movement clipping flags.
+The addon spawns scenery by default using the cache's movement clipping flags.
+Set `garryscape_spawn_scenery 0` before loading the map to disable it.
+Regions with XTEA-encrypted scenery archives require cache-reader support for
+decryption. The converter reports the affected JS5 group when decoding fails.
 Non-blocking instances are spawned without collision. Blocking models use
 simple baked convex proxies. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
 The primary material takes the surface-property name. Additional material

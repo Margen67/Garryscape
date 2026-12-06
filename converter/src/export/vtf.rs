@@ -25,30 +25,50 @@ pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Result<Vec<u8>> {
         height = (height / 2).max(1);
         previous = levels.last().context("Missing generated mip level")?;
     }
-    let mut header = [0_u8; 88];
-    header[..4].copy_from_slice(b"VTF\0");
-    header[4..8].copy_from_slice(&7_u32.to_le_bytes());
-    header[8..12].copy_from_slice(&4_u32.to_le_bytes());
-    header[12..16].copy_from_slice(&88_u32.to_le_bytes());
-    header[16..18].copy_from_slice(&(dimensions[0] as u16).to_le_bytes());
-    header[18..20].copy_from_slice(&(dimensions[1] as u16).to_le_bytes());
-    header[20..24].copy_from_slice(&(0x2000_u32 | 2).to_le_bytes());
-    header[24..26].copy_from_slice(&1_u16.to_le_bytes());
-    header[48..52].copy_from_slice(&1_f32.to_le_bytes());
-    header[52..56].copy_from_slice(&0_u32.to_le_bytes());
-    header[56] = (levels.len() + 1) as u8;
-    header[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
-    header[63..65].copy_from_slice(&1_u16.to_le_bytes());
-    // One resource: the high-resolution image, including all mip levels.
-    header[68..72].copy_from_slice(&1_u32.to_le_bytes());
-    header[80..84].copy_from_slice(&[0x30, 0, 0, 0]);
-    header[84..88].copy_from_slice(&88_u32.to_le_bytes());
+    let header = header(
+        [dimensions[0] as u16, dimensions[1] as u16, 1],
+        (levels.len() + 1) as u8,
+        0x2000 | 2,
+    );
     let mut output = header.to_vec();
     for level in levels.iter().rev() {
         output.extend_from_slice(level);
     }
     output.extend_from_slice(pixels);
     Ok(output)
+}
+
+/// Encode the header for a linear-filtered 64³ volume without mipmaps.
+pub(super) fn volume_header() -> Vec<u8> {
+    header([64, 64, 64], 1, 0x2000 | 0x300).to_vec()
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    clippy::little_endian_bytes,
+    reason = "fixed VTF header layout"
+)]
+/// Write a VTF resource header for an RGBA8888 image.
+fn header([width, height, depth]: [u16; 3], mips: u8, flags: u32) -> [u8; 88] {
+    let mut header = [0_u8; 88];
+    header[..4].copy_from_slice(b"VTF\0");
+    header[4..8].copy_from_slice(&7_u32.to_le_bytes());
+    header[8..12].copy_from_slice(&4_u32.to_le_bytes());
+    header[12..16].copy_from_slice(&88_u32.to_le_bytes());
+    header[16..18].copy_from_slice(&width.to_le_bytes());
+    header[18..20].copy_from_slice(&height.to_le_bytes());
+    header[20..24].copy_from_slice(&flags.to_le_bytes());
+    header[24..26].copy_from_slice(&1_u16.to_le_bytes());
+    header[48..52].copy_from_slice(&1_f32.to_le_bytes());
+    header[52..56].copy_from_slice(&0_u32.to_le_bytes());
+    header[56] = mips;
+    header[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
+    header[63..65].copy_from_slice(&depth.to_le_bytes());
+    // One resource: the high-resolution image, including all mip levels.
+    header[68..72].copy_from_slice(&1_u32.to_le_bytes());
+    header[80..84].copy_from_slice(&[0x30, 0, 0, 0]);
+    header[84..88].copy_from_slice(&88_u32.to_le_bytes());
+    header
 }
 /// Generate the next VTF mip without resizing the base image.
 #[allow(
