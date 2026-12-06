@@ -23,7 +23,9 @@ mod binary;
 mod cache;
 /// Offline preview and Source asset serializers.
 mod export;
+mod model;
 mod region;
+mod scenery;
 mod terrain;
 mod textures;
 
@@ -35,7 +37,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nOnly terrain is implemented. No scenery objects are exported.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -188,7 +190,25 @@ fn run() -> Result<()> {
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
     let baked = region::build(&mut cache, &world, scale)?;
-    export::write(&baked, &build, &name, &id, max_triangles, &shared_images)?;
+    let placements = scenery::load(&mut cache, &world, scale)?;
+    let scenery = export::scenery::write(
+        &mut cache,
+        &build,
+        &name,
+        &shared_images,
+        scale,
+        max_triangles,
+        placements,
+    )?;
+    export::write(
+        &baked,
+        &build,
+        &name,
+        &id,
+        max_triangles,
+        &shared_images,
+        &scenery,
+    )?;
     fs::write(
         build.join("cache-crcs.json"),
         serde_json::to_vec_pretty(&cache.verified)?,
@@ -209,6 +229,10 @@ fn run() -> Result<()> {
 #[allow(
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "validate all reusable output paths together"
 )]
 fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> Result<bool> {
     for path in [
@@ -262,15 +286,43 @@ fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> 
     let Some(models) = manifest.get("models").and_then(serde_json::Value::as_array) else {
         return Ok(false);
     };
+    let Some(scenery) = manifest.get("scenery") else {
+        return Ok(false);
+    };
+    let Some(scenery_models) = scenery.get("models").and_then(serde_json::Value::as_array) else {
+        return Ok(false);
+    };
+    for (field, base, suffix) in [
+        ("materials", build.join("game"), ""),
+        (
+            "textures",
+            build.join(format!("game/materials/garryscape/{name}")),
+            ".vtf",
+        ),
+    ] {
+        let Some(assets) = scenery.get(field).and_then(serde_json::Value::as_array) else {
+            return Ok(false);
+        };
+        for asset in assets {
+            let path = asset.as_str().context("Invalid scenery asset path")?;
+            if !base.join(format!("{path}{suffix}")).is_file() {
+                return Ok(false);
+            }
+        }
+    }
     if models.is_empty() {
         return Ok(false);
     }
-    for model in models {
+    for model in models.iter().chain(scenery_models) {
         let prop = model
             .get("surfaceProp")
             .and_then(serde_json::Value::as_str)
             .context("Invalid model surface property")?;
-        let source = build.join("source").join(prop);
+        let location = model
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(prop);
+        let source = build.join("source").join(location);
         if model.get("solid").and_then(serde_json::Value::as_bool) == Some(true)
             && !source.join("collision.dmx").is_file()
         {

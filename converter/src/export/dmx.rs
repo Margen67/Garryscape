@@ -93,6 +93,11 @@ impl Dmx {
 }
 /// Serialize native triangles as a root-bound DMX mesh body.
 pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
+    named_body(triangles, number, &[])
+}
+
+/// Write a DMX body with explicit material names.
+fn named_body(triangles: &[Triangle], number: usize, names: &[String]) -> String {
     let mut faces = BTreeMap::<usize, Vec<_>>::new();
     let mut vertices = Vec::new();
     for triangle in triangles {
@@ -104,7 +109,7 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
         ]);
         vertices.extend(triangle.vertices);
     }
-    mesh_body(&vertices, &faces, number)
+    mesh_body(&vertices, &faces, number, names)
 }
 
 /// Write an indexed DMX mesh with all vertices bound to the root.
@@ -120,7 +125,12 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     clippy::absolute_paths,
     reason = "qualified names identify the format or IO operation directly"
 )]
-fn mesh_body(verts: &[Vertex], faces: &BTreeMap<usize, Vec<[usize; 3]>>, number: usize) -> String {
+fn mesh_body(
+    verts: &[Vertex],
+    faces: &BTreeMap<usize, Vec<[usize; 3]>>,
+    number: usize,
+    names: &[String],
+) -> String {
     let mut d = Dmx {
         text: "<!-- dmx encoding keyvalues2 1 format model 1 -->\n".into(),
         body: number,
@@ -219,7 +229,10 @@ fn mesh_body(verts: &[Vertex], faces: &BTreeMap<usize, Vec<[usize; 3]>>, number:
     d.end();
     for (material, indices) in faces {
         let base = 20_usize.saturating_add(material.saturating_mul(2));
-        let name = material.to_string();
+        let name = names
+            .get(*material)
+            .cloned()
+            .unwrap_or_else(|| material.to_string());
         d.begin("DmeFaceSet", base, &name);
         d.reference("material", base.saturating_add(1));
         d.array(
@@ -236,48 +249,124 @@ fn mesh_body(verts: &[Vertex], faces: &BTreeMap<usize, Vec<[usize; 3]>>, number:
     }
     d.text
 }
-/// Give each patch a single underside vertex so the baked hull needs fewer faces.
-#[allow(
-    clippy::float_arithmetic,
-    clippy::arithmetic_side_effects,
-    reason = "calculate the support point of a bounded polygon in Source units"
-)]
+/// Extrude each convex terrain patch into one independently indexed hull input.
+#[allow(clippy::float_arithmetic, reason = "extrude terrain in Source units")]
 fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     for polygon in patches {
         let start = vertices.len();
-        let mut center = [0.; 3];
-        let mut corners = 0_f32;
-        for &pos in polygon {
-            vertices.push(Vertex {
-                pos,
-                normal: [0., 0., 1.],
-                uv: [0., 0.],
-            });
-            for (sum, coord) in center.iter_mut().zip(pos) {
-                *sum += coord;
-            }
-            corners += 1.;
-        }
+        vertices.extend(polygon.iter().map(|&pos| Vertex {
+            pos,
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+        }));
         let bottom = vertices.len();
-        let [x, y, z] = center.map(|sum| sum / corners);
-        vertices.push(Vertex {
+        vertices.extend(polygon.iter().map(|&[x, y, z]| Vertex {
             pos: [x, y, z - 8.],
             normal: [0., 0., 1.],
             uv: [0., 0.],
-        });
-        // One connecting side is enough for StudioMDL to group the point cloud.
-        faces.push([start, bottom, start.saturating_add(1)]);
+        }));
         for corner in 1..polygon.len().saturating_sub(1) {
+            let next = corner.saturating_add(1);
             faces.push([
                 start,
                 start.saturating_add(corner),
-                start.saturating_add(corner).saturating_add(1),
+                start.saturating_add(next),
+            ]);
+            faces.push([
+                bottom,
+                bottom.saturating_add(next),
+                bottom.saturating_add(corner),
             ]);
         }
+        // Only connectivity and the vertex cloud matter to the convex hull builder.
+        faces.push([start, bottom, start.saturating_add(1)]);
     }
-    mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0)
+    mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[])
+}
+
+/// Write static scenery assets and a single convex blocking proxy when applicable.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::float_arithmetic,
+    reason = "export parameters and bounds apply to one static model"
+)]
+pub(super) fn write_scenery(
+    triangles: &[Triangle],
+    names: &[String],
+    source: &Path,
+    path: &str,
+    stem: &str,
+    surface: &str,
+    solid: bool,
+    max_triangles: NonZeroUsize,
+) -> Result<()> {
+    let mut qc = format!(
+        "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$staticprop\n$surfaceprop {surface}\n"
+    );
+    for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
+        fs::write(
+            source.join(format!("reference_{index}.dmx")),
+            named_body(chunk, index, names),
+        )?;
+        writeln!(qc, "$body scenery_{index} \"reference_{index}.dmx\"")?;
+    }
+    qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+    if solid {
+        let mut mins = [f32::INFINITY; 3];
+        let mut maxs = [f32::NEG_INFINITY; 3];
+        for point in triangles.iter().flat_map(|triangle| triangle.vertices) {
+            for ((min, max), value) in mins.iter_mut().zip(&mut maxs).zip(point.pos) {
+                *min = min.min(value);
+                *max = max.max(value);
+            }
+        }
+        for (lo, hi) in mins.iter_mut().zip(&mut maxs) {
+            if *hi - *lo < 2. {
+                *lo -= 1.;
+                *hi += 1.;
+            }
+        }
+        let [min_x, min_y, min_z] = mins;
+        let [max_x, max_y, max_z] = maxs;
+        let vertices = [
+            [min_x, min_y, min_z],
+            [max_x, min_y, min_z],
+            [max_x, max_y, min_z],
+            [min_x, max_y, min_z],
+            [min_x, min_y, max_z],
+            [max_x, min_y, max_z],
+            [max_x, max_y, max_z],
+            [min_x, max_y, max_z],
+        ]
+        .map(|pos| Vertex {
+            pos,
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+        });
+        let faces = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        fs::write(
+            source.join("collision.dmx"),
+            mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+        )?;
+        qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
+    }
+    fs::write(source.join("model.qc"), qc)?;
+    Ok(())
 }
 
 /// Write DMX mesh bodies and the QC that compiles them into one model.

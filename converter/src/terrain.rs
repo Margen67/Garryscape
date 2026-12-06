@@ -177,7 +177,7 @@ impl Region {
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
 )]
-fn named(cache: &mut Cache, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn named(cache: &mut Cache, name: &str) -> Result<Option<Vec<u8>>> {
     let hash = name
         .bytes()
         .fold(0_u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));

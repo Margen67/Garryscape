@@ -289,7 +289,10 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                     }
                     let texture = textures.images.get(&floor.texture);
                     let water = texture.is_some_and(|t| t.effect == 4) && !uw;
-                    let tint = floor.tint(texture);
+                    let mut tint = floor.tint(texture);
+                    if water {
+                        tint[3] = 0.55;
+                    }
                     let surface = Surface {
                         tint,
                         texture: floor.texture,

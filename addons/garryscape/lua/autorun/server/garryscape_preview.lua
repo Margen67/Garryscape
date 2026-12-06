@@ -9,10 +9,18 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@class GarryscapeTerrainModel
 ---@field model string
 ---@field solid boolean
+---@class GarryscapeSceneryPlacement
+---@field model string
+---@field position number[]
+---@field yaw number
+---@field solid boolean
+---@class GarryscapeSceneryConfig
+---@field placements GarryscapeSceneryPlacement[]
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
 ---@field waterBounds? number[][]
+---@field scenery? GarryscapeSceneryConfig
 local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
 if config then
     local bounds = config.sourceBounds;
@@ -87,6 +95,25 @@ local function spawnTerrain()
         end
     end
     if config.waterBounds then spawnWater(config.waterBounds); end
+    if config.scenery then
+        for _, entry in ipairs(config.scenery.placements) do
+            if util.IsValidModel(entry.model) then
+                local ent = ents.Create("prop_dynamic_override");
+                if IsValid(ent) then
+                    local pos = entry.position;
+                    ent:SetName("garryscape_terrain_preview");
+                    ent:SetModel(entry.model);
+                    ent:SetPos(origin + Vector(pos[1], pos[2], pos[3]));
+                    ent:SetAngles(Angle(0, entry.yaw, 0));
+                    ent:SetNW2Bool("GarryscapeScenery", true);
+                    ent:SetKeyValue("solid", entry.solid and "6" or "0");
+                    ent:Spawn();
+                end
+            else
+                ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");
+            end
+        end
+    end
 end
 
 hook.Add("InitPostEntity", "Garryscape.TerrainPreview", spawnTerrain);

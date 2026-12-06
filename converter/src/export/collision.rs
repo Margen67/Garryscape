@@ -33,7 +33,7 @@ impl TerrainModel {
 #[allow(clippy::print_stderr, reason = "report missing cache texture mappings")]
 pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
     let mapping: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../../collision/regions.json"))?;
+        serde_json::from_str(include_str!("../../../collision/textures.json"))?;
     let mut missing = BTreeSet::new();
     let mut props = Vec::with_capacity(baked.materials.len());
     for surface in &baked.materials {
@@ -129,6 +129,6 @@ fn water_bounds(triangles: &[Triangle], baked: &RegionMesh) -> WaterBounds {
         .flat_map(|triangle| triangle.vertices)
         .map(|vertex| vertex.pos[2])
         .fold(mins[2], f32::min);
-    mins[2] = bottom.min(maxs[2] - 1.);
+    mins[2] = (bottom.min(maxs[2] - 1.) - 1.).floor();
     WaterBounds([mins, maxs])
 }

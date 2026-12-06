@@ -240,13 +240,19 @@ impl Textures {
                         v
                     }
                     (1, 0) => vec![r.u24()? as i32],
-                    (5 | 9, 0..=2)
+                    (12, 2) => Vec::new(),
+                    (17, 0) => vec![i32::from(r.u16()?.cast_signed())],
+                    (17, 1..=2) => vec![i32::from(r.u8()?.cast_signed())],
+                    (12, 0..=1 | 3)
+                    | (27, 0 | 2)
+                    | (5 | 9, 0..=2)
                     | (0 | 21 | 22 | 23 | 38, 0)
                     | (4 | 7 | 20 | 34 | 15, 0..=1)
                     | (6 | 30 | 38, 2)
                     | (19, 1)
                     | (34 | 15, 3..=6) => vec![i32::from(r.u8()?)],
-                    (4, 2..=7)
+                    (27, 1)
+                    | (4, 2..=7)
                     | (6 | 30, 0..=1)
                     | (15, 2)
                     | (19 | 36 | 39 | 18, 0)
@@ -257,17 +263,17 @@ impl Textures {
                 let _previous = fields.insert(f, values);
             }
             let input_count = match kind {
-                0..=4 | 13 | 15 | 18 | 34 | 36 | 38 | 39 => 0_usize,
+                0..=4 | 12 | 13 | 15 | 18 | 27 | 34 | 36 | 38 | 39 => 0_usize,
                 7 => 2_usize,
                 19 | 21 => 3_usize,
-                5 | 6 | 8..=10 | 20 | 22..=24 | 30 | 32 => 1_usize,
+                5 | 6 | 8..=10 | 17 | 20 | 22..=24 | 30 | 32 => 1_usize,
                 _ => bail!("Unsupported texture operation {kind}"),
             };
             let inputs = core::iter::repeat_with(|| r.u8().map(|v| v as usize))
                 .take(input_count)
                 .collect::<Result<Vec<_>>>()?;
             let mono = match kind {
-                0 | 2 | 3 | 4 | 8 | 13 | 15 | 32 | 34 | 38 => true,
+                0 | 2 | 3 | 4 | 8 | 12 | 13 | 15 | 27 | 32 | 34 | 38 => true,
                 6 => fields.get(&2).is_some_and(|v| v[0] == 1_i32),
                 7 => fields.get(&1).is_some_and(|v| v[0] == 1_i32),
                 19 => fields.get(&1).is_some_and(|v| v[0] == 1_i32),
@@ -609,10 +615,13 @@ impl Textures {
                 }
             }
             38 => lines(op, &mut out, n)?,
-            18 | 39 => bail!(
-                "Sprite textures require the sprite decoder (operation {})",
-                op.kind
-            ),
+            12 | 27 => out = wave(op, n)?,
+            17 => {
+                for (dst, &rgb) in out.iter_mut().zip(input[0].iter()) {
+                    *dst = adjust_hsl(rgb, op);
+                }
+            }
+            18 | 39 => out = sprite(cache, op, n)?,
             n => bail!("Unsupported texture operation {n}"),
         }
         if op.mono {
@@ -626,6 +635,192 @@ impl Textures {
         Ok(out)
     }
 }
+/// Generate wave and stripe nodes in native fixed-point coordinates.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::default_numeric_fallback,
+    clippy::float_arithmetic,
+    clippy::integer_division,
+    clippy::integer_division_remainder_used,
+    clippy::modulo_arithmetic,
+    clippy::min_ident_chars,
+    clippy::absolute_paths,
+    reason = "preserve the cache texture graph's fixed-point sampling"
+)]
+fn wave(op: &Op, size: usize) -> Result<Image> {
+    let dimension = i32::try_from(size)?;
+    let count = op.v(0, 10);
+    let stripe = op.kind == 27;
+    ensure!(!stripe || count > 0, "Invalid stripe count");
+    let band_width = if stripe { 4096 / count } else { 1 };
+    let on_width = (op.v(1, 2048) * band_width) >> 12;
+    let mut pixels = Vec::new();
+    for y in 0..dimension {
+        for x in 0..dimension {
+            let [xx, yy] = [x * 4096 / dimension, y * 4096 / dimension];
+            let value = if stripe {
+                let coord = match op.v(2, 0) {
+                    0 => yy,
+                    1 => xx,
+                    2 => (xx + yy) >> 1,
+                    3 => ((xx - yy) >> 1) + 2048,
+                    _ => 0,
+                };
+                let band = (coord / band_width).min(count - 1);
+                if coord - band * band_width < on_width {
+                    4096
+                } else {
+                    0
+                }
+            } else {
+                let frequency = op.v(3, 1);
+                let raw = if op.v(0, 0) == 0 {
+                    (xx - yy) * frequency
+                } else {
+                    let [dx, dy] = [(xx - 2048) >> 1, (yy - 2048) >> 1];
+                    let radius = (f64::from((dx * dx + dy * dy) >> 12) / 4096.).sqrt() * 4096.;
+                    (f64::from((radius as i32) * frequency) * core::f64::consts::PI) as i32
+                };
+                let phase = raw & 4095;
+                match op.v(1, 0) {
+                    0 => {
+                        (((f64::from(phase >> 4) / 255. * core::f64::consts::TAU).sin() * 4096.)
+                            as i32
+                            + 4096)
+                            >> 1
+                    }
+                    2 => (2048 - (phase - 2048).abs()) << 1,
+                    _ => phase,
+                }
+            };
+            pixels.push([value; 3]);
+        }
+    }
+    Ok(pixels)
+}
+
+/// Apply a hue, saturation and lightness shift to a color texture node.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::float_arithmetic,
+    clippy::default_numeric_fallback,
+    clippy::suboptimal_flops,
+    reason = "convert between normalized HSL and RGB for the cache texture graph"
+)]
+fn adjust_hsl(rgb: [i32; 3], op: &Op) -> [i32; 3] {
+    let [red, green, blue] = rgb.map(|value| f64::from(value) / 4096.);
+    let maximum = red.max(green).max(blue);
+    let minimum = red.min(green).min(blue);
+    let delta = maximum - minimum;
+    let lightness = f64::midpoint(maximum, minimum);
+    let (hue, saturation) = if delta <= 0. {
+        (0., 0.)
+    } else {
+        let sector = if (maximum - red).abs() < f64::EPSILON {
+            (green - blue) / delta
+        } else if (maximum - green).abs() < f64::EPSILON {
+            (blue - red) / delta + 2.
+        } else {
+            (red - green) / delta + 4.
+        };
+        (sector / 6., delta / (1. - (2. * lightness - 1.).abs()))
+    };
+    let shifted_hue = (hue + f64::from(op.v(0, 0)) / 4096.).rem_euclid(1.);
+    let shifted_sat = (saturation + f64::from(op.v(1, 0)) / 100.).clamp(0., 1.);
+    let shifted_light = (lightness + f64::from(op.v(2, 0)) / 100.).clamp(0., 1.);
+    let amplitude = shifted_sat * shifted_light.min(1. - shifted_light);
+    [0., 8., 4.].map(|phase| {
+        let angle = (shifted_hue * 12. + phase).rem_euclid(12.);
+        ((shifted_light - amplitude * (angle - 3.).min(9. - angle).clamp(-1., 1.)) * 4096.) as i32
+    })
+}
+
+/// Decode the first indexed sprite in a JS5 sprite group and sample its RGB channels.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::integer_division_remainder_used,
+    clippy::default_numeric_fallback,
+    clippy::min_ident_chars,
+    reason = "validated sprite section offsets and native pixel sampling"
+)]
+fn sprite(cache: &mut Cache, op: &Op, size: usize) -> Result<Image> {
+    let id = u32::try_from(op.v(0, -1))?;
+    let index = cache.index(8)?;
+    let file = *index
+        .get(&id)
+        .and_then(|group| group.files.first())
+        .context("Missing scenery sprite")?;
+    let data = cache.file(8, id, file)?;
+    let mut footer = Reader::new(
+        data.get(data.len().checked_sub(2).context("Truncated sprite")?..)
+            .context("Missing sprite count")?,
+    );
+    let count = usize::from(footer.u16()?);
+    ensure!(count != 0, "No images in sprite group {id}");
+    let tail = data
+        .len()
+        .checked_sub(7 + 8 * count)
+        .context("Invalid sprite metadata")?;
+    let mut header = Reader::new(&data[tail..]);
+    let width = usize::from(header.u16()?);
+    let height = usize::from(header.u16()?);
+    let colors = usize::from(header.u8()?);
+    let mut first = [0_usize; 4];
+    for field in &mut first {
+        *field = usize::from(header.u16()?);
+        let _: &[u8] = header.take((count - 1) * 2)?;
+    }
+    let [offset_x, offset_y, sprite_width, sprite_height] = first;
+    ensure!(
+        width != 0
+            && height != 0
+            && width <= 2048
+            && height <= 2048
+            && offset_x + sprite_width <= width
+            && offset_y + sprite_height <= height,
+        "Invalid sprite dimensions"
+    );
+    let palette_start = tail
+        .checked_sub(colors * 3)
+        .context("Truncated sprite palette")?;
+    let mut palette_data = Reader::new(&data[palette_start..tail]);
+    let mut palette = vec![[0; 3]];
+    for _ in 0..colors {
+        let [red, green, blue]: [u8; 3] = palette_data.take(3)?.try_into()?;
+        palette.push([red, green, blue].map(|channel| i32::from(channel) << 4));
+    }
+    let mut encoded = Reader::new(&data[..palette_start]);
+    let flags = encoded.u8()?;
+    let indices = encoded.take(sprite_width * sprite_height)?;
+    let mut sprite = vec![[0; 3]; width * height];
+    for y in 0..sprite_height {
+        for x in 0..sprite_width {
+            let pixel_index = if flags & 1 == 0 {
+                y * sprite_width + x
+            } else {
+                x * sprite_height + y
+            };
+            let color = usize::from(indices[pixel_index]);
+            sprite[(offset_y + y) * width + offset_x + x] =
+                *palette.get(color).context("Invalid sprite palette index")?;
+        }
+    }
+    let mut output = Vec::new();
+    for y in 0..size {
+        for x in 0..size {
+            output.push(sprite[y * height / size * width + x * width / size]);
+        }
+    }
+    Ok(output)
+}
+
 /// Wrap a signed pixel coordinate into the native image dimension.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -924,7 +1119,7 @@ fn perlin(op: &Op, out: &mut Image, n: usize) -> Result<()> {
     }
     let sx = op.v(5, op.v(3, 4));
     let sy = op.v(6, op.v(3, 4));
-    ensure!(sx > 0_i32 && sy > 0_i32, "Invalid noise scale");
+    ensure!(sx >= 0_i32 && sy >= 0_i32, "Invalid noise scale");
     let p = permutations(op.v(4, 0))?;
     for y in 0..n {
         for x in 0..n {

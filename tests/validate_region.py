@@ -164,7 +164,7 @@ def validate(root: str | Path) -> None:
     max_triangles = manifest.get("maxTriangles", 2400)
     model_root = f"models/garryscape/{namespace}/regions/{region}"
     mapping = json.loads(
-        (Path(__file__).resolve().parents[1] / "collision/regions.json").read_text()
+        (Path(__file__).resolve().parents[1] / "collision/textures.json").read_text()
     )
     assert {entry["surfaceProp"] for entry in manifest["models"]} == {
         mapping.get(str(surface["texture"]), "concrete") for surface in manifest["materials"]
@@ -200,6 +200,7 @@ def validate(root: str | Path) -> None:
                 assert not physics.exists()
             mins, maxs = manifest["waterBounds"]
             assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
+            assert mins[2] == math.floor(mins[2])
             if compiled:
                 positions = compiled_positions((root / "game" / model["model"]).with_suffix(".vvd"))
                 axes = list(zip(*positions, strict=True))
@@ -217,20 +218,22 @@ def validate(root: str | Path) -> None:
             top_faces: list[Face] = []
             top_vertices: set[Point] = set()
             for _ in range(count):
-                top, bottom, next_corner = faces[face_index]
+                top = faces[face_index][0]
+                bottom = faces[face_index + 1][0]
                 span = bottom - top
                 assert top == vertex_index
-                assert next_corner == top + 1
                 assert 3 <= span <= 12
-                end = face_index + span - 1
-                top_faces.extend(faces[face_index + 1 : end])
-                corners = vertices[top:bottom]
-                bx, by, bz = vertices[bottom]
-                for actual, axis in zip((bx, by, bz + 8), zip(*corners, strict=True), strict=True):
-                    assert math.isclose(actual, sum(axis) / span, abs_tol=0.001)
-                top_vertices.update((round(-y, 2), round(x, 2), round(z, 2)) for x, y, z in corners)
-                face_index = end
-                vertex_index = bottom + 1
+                bridge = face_index + 2 * (span - 2)
+                assert faces[bridge] == (top, bottom, top + 1)
+                top_faces.extend(faces[face_index:bridge:2])
+                for index in range(top, bottom):
+                    x, y, z = vertices[index]
+                    bx, by, bz = vertices[index + span]
+                    assert (bx, by) == (x, y)
+                    assert math.isclose(bz, z - 8, abs_tol=0.001)
+                    top_vertices.add((round(-y, 2), round(x, 2), round(z, 2)))
+                face_index = bridge + 1
+                vertex_index += 2 * span
             assert face_index == len(faces)
             assert vertex_index == len(vertices)
             assert math.isclose(projected_area(vertices, top_faces), render_area, rel_tol=1e-6)
@@ -261,6 +264,12 @@ def validate(root: str | Path) -> None:
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
         assert f'"$surfaceprop" "{prop}"' in vmt
+        assert ('"$color2"' in vmt) == (surface["tint"][:3] != [1, 1, 1])
+        if surface["water"]:
+            assert 0 < surface["tint"][3] < 1
+            alpha = re.search(r'"\$alpha" "([^"]+)"', vmt)
+            assert alpha
+            assert math.isclose(float(alpha[1]), surface["tint"][3], rel_tol=1e-6)
         match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
         assert match
         texture_path = Path(match[1])
@@ -270,6 +279,33 @@ def validate(root: str | Path) -> None:
         )
         if texture_path.name == "_white":
             assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
+    scenery = manifest["scenery"]
+    scenery_models = {model["model"]: model for model in scenery["models"]}
+    assert len(scenery_models) == len(scenery["models"])
+    for placement in scenery["placements"]:
+        assert placement["model"] in scenery_models
+        if placement["solid"]:
+            assert scenery_models[placement["model"]]["solid"]
+    for model in scenery_models.values():
+        path = Path(model["model"])
+        assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
+        source = root / "source" / model["source"]
+        assert (source / "model.qc").is_file()
+        assert (source / "collision.dmx").is_file() == model["solid"]
+        if compiled:
+            assert (root / "game" / path).is_file()
+            assert (root / "game" / path.with_suffix(".phy")).is_file() == model["solid"]
+    for name in scenery["textures"]:
+        assert (textures / f"{name}.vtf").is_file()
+    for path in scenery["materials"]:
+        assert (root / "game" / path).is_file()
+    if region == "50_50":
+        collision_models = json.loads(
+            (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()
+        )
+        assert list(map(int, collision_models)) == sorted(map(int, collision_models))
+        assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
+        assert any(not placement["solid"] for placement in scenery["placements"])
     assert "atlasImages" not in manifest
     assert "groundBlending" not in manifest
     folder = root / "preview"

@@ -71,6 +71,39 @@ impl<'data> Reader<'data> {
             Ok(u32::from(self.u16()?))
         }
     }
+    /// Read a one- or two-byte cache smart integer.
+    pub(crate) fn smart(&mut self) -> Result<u16> {
+        if self
+            .data
+            .get(self.position)
+            .context("Missing smart integer")?
+            < &128
+        {
+            Ok(u16::from(self.u8()?))
+        } else {
+            Ok(self.u16()? & 0x7fff)
+        }
+    }
+
+    /// Read the signed difference stored in a model smart stream.
+    pub(crate) fn signed_smart(&mut self) -> Result<i32> {
+        let short = self
+            .data
+            .get(self.position)
+            .context("Missing signed smart")?
+            < &128;
+        let bias = if short { 64_i32 } else { 16_384_i32 };
+        i32::from(self.smart()?)
+            .checked_sub(bias)
+            .context("Invalid signed smart")
+    }
+
+    /// Read a zero-terminated cache string without decoding its legacy codepage.
+    pub(crate) fn skip_string(&mut self) -> Result<()> {
+        while self.u8()? != 0 {}
+        Ok(())
+    }
+
     /// Reject any bytes left over after decoding a complete payload.
     pub(crate) fn finish(&self) -> Result<()> {
         ensure!(

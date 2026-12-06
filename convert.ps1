@@ -179,6 +179,8 @@ try {
     $game = Join-Path $build 'game'
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
+    $models = @($manifest.models)
+    if ($manifest.scenery -and $manifest.scenery.models) { $models += @($manifest.scenery.models) }
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.dx80.vtx', '.sw.vtx', '.phy'
     $complete = Join-Path $build 'complete.json'
@@ -187,8 +189,8 @@ try {
     $compilerFlags = '-fastbuild', '-verbose'
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
     $toolSignature = "$toolHash $($compilerFlags -join ' ')"
-    $missingOutputs = foreach ($entry in $manifest.models) {
-        $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
+    $missingOutputs = foreach ($entry in $models) {
+        $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
         foreach ($suffix in $expected) {
             $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
@@ -202,9 +204,9 @@ try {
     if (!$reuse) {
         $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
         [IO.File]::Delete($compiled)
-        foreach ($entry in $manifest.models) {
-            $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
-            $modelSource = Join-Path $source $entry.surfaceProp
+        foreach ($entry in $models) {
+            $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
+            $modelSource = Join-Path $source ($entry.source ?? $entry.surfaceProp)
             $qc = Join-Path $modelSource 'model.qc'
             $log = Join-Path $modelSource 'compile.log'
             "Compiling $qc"
@@ -257,8 +259,8 @@ try {
     [void][IO.Directory]::CreateDirectory($parent)
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
-        foreach ($entry in $manifest.models) {
-            $stem = Join-Path (Split-Path $entry.model) $entry.surfaceProp
+        foreach ($entry in $models) {
+            $stem = $entry.model.Substring(0, $entry.model.Length - 4)
             $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
             foreach ($suffix in $shipped) {
                 $file = Join-Path $game "$stem$suffix"
@@ -269,13 +271,20 @@ try {
         }
         $materials = "materials/models/garryscape/$region"
         $textures = "materials/garryscape/$Name"
-        foreach ($texture in $manifest.sourceTextures) {
+        $sourceTextures = @($manifest.sourceTextures)
+        if ($manifest.scenery -and $manifest.scenery.textures) { $sourceTextures += @($manifest.scenery.textures) }
+        foreach ($texture in ($sourceTextures | Sort-Object -Unique)) {
             Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
         }
         if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
         for ($index = 0; $index -lt $manifest.materialCount; $index++) {
             $vmt = "$materials/$index.vmt"
             Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
+        }
+        if ($manifest.scenery) {
+            foreach ($vmt in $manifest.scenery.materials) {
+                Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
+            }
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         foreach ($lua in 'lua/autorun/server/garryscape_preview.lua', 'lua/autorun/garryscape_terrain_protection.lua') {

@@ -4,6 +4,7 @@ pub(crate) mod dmx;
 /// Folder-based glTF preview serialization.
 pub(crate) mod gltf;
 mod physics;
+pub(crate) mod scenery;
 pub(crate) mod vtf;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
@@ -21,7 +22,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 16;
+pub(crate) const OUTPUT_SCHEMA: u64 = 17;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -147,6 +148,7 @@ pub(crate) fn write(
     id: &str,
     max_triangles: NonZeroUsize,
     shared_images: &Path,
+    scenery: &scenery::Export,
 ) -> Result<()> {
     let source = root.join("source");
     let materials = root
@@ -217,6 +219,7 @@ pub(crate) fn write(
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
             "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,
+            "scenery":scenery,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,
     )?;
@@ -323,6 +326,11 @@ fn write_native_materials(
         };
         material_textures.push(binding);
         let [red, green, blue, opacity] = surface.tint;
+        let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
+            String::new()
+        } else {
+            format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
+        };
         let alpha = if surface.water {
             format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
         } else {
@@ -330,7 +338,7 @@ fn write_native_materials(
         };
         fs::write(
             materials.join(format!("{index}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n\"$color2\" \"[{red} {green} {blue}]\"\n{alpha}}}\n"),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}{alpha}}}\n"),
         )?;
     }
     Ok(ExportedTextures {

@@ -5,7 +5,7 @@ The Rust converter reads the native cache and exports a Blender-preview **glTF f
 **DMX**, QC, and Source materials. PowerShell invokes Garry's Mod's StudioMDL to
 produce one region model per surface property. **No SMD and no cache decoding inside GMod.**
 
-The current milestone is **region 50/50, terrain only, all four floors plus the underwater floor and terrain collision**. Objects, NPCs, streaming, and gameplay come later. This is a rebuilt
+The current milestone is **region 50/50, terrain and static scenery across all four floors plus the underwater floor**. Objects, NPCs, streaming, and gameplay come later. This is a rebuilt
 converter, not the former lost release; see [RECOVERY.md](../RECOVERY.md).
 
 ## Windows / PowerShell 7.4+
@@ -101,7 +101,7 @@ Each surface property compiles into its own model. Its QC splits render geometry
 into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
 
-Edit the region texture-to-surface mapping in [collision/regions.json](../collision/regions.json).
+Edit the region texture-to-surface mapping in [collision/textures.json](../collision/textures.json).
 The converter warns once per unmapped texture ID and uses concrete. StudioMDL
 bakes each solid model's terrain hulls into its Source physics companion. The water model stays
 non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds one
@@ -129,6 +129,25 @@ Previews for the same cache share lossless WebPs by texture ID in `output/<names
 WebP and VTF encodings are reused across regions in that namespace. The exporter validates cached files against the native pixels and encoder schema.
 The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
 The manifest records WebP checksums for verification.
+
+### Static scenery
+
+The region export reads scenery placements and model definitions from the cache.
+The addon places compiled models using the cache's movement clipping flags.
+Non-blocking instances are spawned without collision. Blocking models use
+simple baked convex proxies. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
+The primary material takes the surface-property name. Additional material
+bindings and models with multiple cache variants have filename suffixes.
+Models share cache-ID VTFs with the terrain wherever they use the same texture.
+
+Edit [collision/models.json](../collision/models.json) to override a model's
+surface property. A null entry permits a single native texture's property
+from [collision/textures.json](../collision/textures.json), followed by the
+concrete fallback. These tables affect the offline build.
+
+The Garryscape Settings panel under Utilities controls terrain and object
+hover glow separately. Right-clicking either prints its model path to the
+client console.
 
 ### Blender preview
 
