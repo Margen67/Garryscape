@@ -245,7 +245,7 @@ pub(crate) fn write(
     id: &str,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
-    let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/{id}/\"\n$upaxis Z\n$staticprop\n$surfaceprop dirt\n");
+    let mut qc=format!("$modelname \"garryscape/{namespace}/regions/{id}.mdl\"\n$cdmaterials \"models/garryscape/{namespace}/regions/{id}/\"\n$staticprop\n$surfaceprop dirt\n");
     let bodies = baked.triangles.chunks(max_triangles.get());
     let body_count = bodies.len();
     for (i, triangles) in bodies.enumerate() {
