@@ -203,7 +203,7 @@ try {
 }
 }
 '@)
-            & $StudioMdl -game $game $qc 2>&1 | Tee-Object -LiteralPath $log
+            & $StudioMdl -game $game -fastbuild $qc 2>&1 | Tee-Object -LiteralPath $log
             if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $source" }
         }
         finally {
