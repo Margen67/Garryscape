@@ -8,13 +8,7 @@ param(
     [Parameter(Position = 2)][string]$Y,
     [string]$Cache,
     [double]$Scale = 0.68,
-    [ValidateScript({
-        $count = 0
-        if (![int]::TryParse($_, [ref]$count) -or $count -lt 2400 -or $count -gt 10316) {
-            throw 'Max triangles must be an integer from 2400 to 10316.'
-        }
-        $true
-    })][string]$MaxTriangles = '10316',
+    [string]$MaxTriangles = '10316',
     [string]$Name = '2009scape',
     [string]$Output = (Join-Path $PSScriptRoot 'output'),
     [string]$StudioMdl = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe',
@@ -83,6 +77,10 @@ try {
     if ([int]$X -gt 255 -or [int]$Y -gt 255) { throw 'Region coordinates must be 0..255.' }
     $X = [int]$X
     $Y = [int]$Y
+    $triangleLimit = 0
+    if (![int]::TryParse($MaxTriangles, [ref]$triangleLimit) -or $triangleLimit -lt 2400 -or $triangleLimit -gt 10316) {
+        throw 'Max triangles must be an integer from 2400 to 10316.'
+    }
     if (!$Name) { $Name = '530' }
     if ($Name -cnotmatch '^[a-z0-9_-]+$') {
         throw 'Namespace must use lowercase letters, digits, hyphens or underscores.'
@@ -134,7 +132,14 @@ try {
     $cli = Join-Path $PSScriptRoot 'converter/target/release/garryscape-convert'
     if ($IsWindows) { $cli += '.exe' }
     $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $converterArgs = @('regions', $X, $Y, '--cache', $Cache, '--scale', $scaleArg, '--max-triangles', ([int]$MaxTriangles), '--name', $Name, '--output', $Output)
+    $converterArgs = @(
+        'regions', $X, $Y
+        '--cache', $Cache
+        '--scale', $scaleArg
+        '--max-triangles', $triangleLimit
+        '--name', $Name
+        '--output', $Output
+    )
     if ($Rebuild) { $converterArgs += '--rebuild' }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
