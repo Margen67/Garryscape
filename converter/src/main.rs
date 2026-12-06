@@ -113,7 +113,7 @@ fn run() -> Result<()> {
     let mut cache_path = profile.map(|p| PathBuf::from(p).join("2009scape/cache/runescape"));
     let mut output = PathBuf::from("output");
     let mut scale = 0.68_f32;
-    let mut max_triangles = export::dmx::DEFAULT_MAX_TRIANGLES;
+    let mut max_triangles = export::dmx::MAX_TRIANGLES;
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
     while let Some(arg) = args.next() {
@@ -130,9 +130,10 @@ fn run() -> Result<()> {
             "--scale" => scale = value.parse().context("Invalid scale")?,
             "--name" => name = value,
             "--max-triangles" => {
-                max_triangles = value
-                    .parse()
-                    .context("Max triangles must be a positive integer")?;
+                let maximum = export::dmx::MAX_TRIANGLES;
+                let error = || format!("Max triangles must be an integer from 1 to {maximum}");
+                max_triangles = value.parse().with_context(error)?;
+                ensure!(max_triangles <= maximum, "{}", error());
             }
             _ => bail!("Unknown argument {arg}"),
         }

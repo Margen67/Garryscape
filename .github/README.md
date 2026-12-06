@@ -27,7 +27,7 @@ Defaults:
 | Setting | Path/value |
 | --- | --- |
 | Cache | `$env:USERPROFILE/2009scape/cache/runescape` |
-| Max triangles per DMX body | 10316 (override with -MaxTriangles or --max-triangles) |
+| Max triangles per DMX body | 10316 (allowed range: 1–10316, override with `-MaxTriangles` or `--max-triangles`) |
 | Scale | `0.68` |
 | Namespace | `2009scape` |
 | StudioMDL | `C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe` |
