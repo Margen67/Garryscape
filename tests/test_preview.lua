@@ -102,11 +102,12 @@ MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
 ents = {
     Create = function(class)
-        assert(class == "garryscape_region");
+        assert(class == "prop_dynamic_override");
         local ent = {
             SetName = function(self, v) self.name = v; end,
             SetModel = function(self, v) self.model = v; end,
             SetPos = function(self, v) self.pos = v; end,
+            SetNW2Bool = function(self, k, v) self[k] = v; end,
             SetAngles = function(self, v) self.angles = v; end,
             SetKeyValue = function(self, k, v) self[k] = v; end,
             Spawn = function(self) self.spawned = true; end,
@@ -153,13 +154,14 @@ end
 reset("gm_construct", nil);
 assert(next(hooks) == nil, "preview must not affect other maps");
 reset("garryscape", {
-    models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl"}},
+    models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},
     sourceBounds = {{-100, -100, 0}, {100, 100, 370}}
 });
 
 hooks.InitPostEntity();
 local terrain = entities[1];
 assert(terrain.spawned and terrain.model == config.models[1].model);
+assert(terrain.solid == "6" and terrain.GarryscapeTerrain);
 assert(terrain.pos.x == 0 and terrain.pos.y == 0 and terrain.pos.z == -12000);
 hooks.PostCleanupMap();
 flush();
@@ -172,7 +174,7 @@ flush();
 assert(ply.pos.x == 0 and ply.pos.y == 0 and ply.pos.z == -10430);
 assert(ply.moveType == MOVETYPE_NOCLIP);
 assert(ply.eyeAngles.p == 89 and ply.eyeAngles.y == 0 and ply.eyeAngles.r == 0);
-reset("garryscape", {models = {{model = "models/garryscape/2009scape/regions/50_50/concrete.mdl"}}});
+reset("garryscape", {models = {{model = "models/garryscape/2009scape/regions/50_50/concrete.mdl", solid = true}}});
 ply = player();
 hooks.PlayerSpawn(ply);
 flush();
@@ -205,11 +207,11 @@ rawset(_G, "WLWater", {
     end
 });
 reset("garryscape", {
-    models = {{model = "models/garryscape/2009scape/regions/50_50/water.mdl"}},
+    models = {{model = "models/garryscape/2009scape/regions/50_50/water.mdl", solid = false}},
     waterBounds = {{5, 10, -40}, {15, 20, 0}}
 });
 hooks.InitPostEntity();
-assert(waterVolume == 1 and entities[1].spawned);
+assert(waterVolume == 1 and entities[1].spawned and entities[1].solid == "0");
 hooks.PostCleanupMap();
 assert(waterVolume == 1);
 flush();

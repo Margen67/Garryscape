@@ -266,19 +266,16 @@ fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> 
         return Ok(false);
     }
     for model in models {
-        if let Some(path) = model
-            .get("collisionPath")
-            .and_then(serde_json::Value::as_str)
-        {
-            if !build.join("game").join(path).is_file() {
-                return Ok(false);
-            }
-        }
         let prop = model
             .get("surfaceProp")
             .and_then(serde_json::Value::as_str)
             .context("Invalid model surface property")?;
         let source = build.join("source").join(prop);
+        if model.get("solid").and_then(serde_json::Value::as_bool) == Some(true)
+            && !source.join("collision.dmx").is_file()
+        {
+            return Ok(false);
+        }
         let qc_path = source.join("model.qc");
         if !qc_path.is_file() {
             return Ok(false);

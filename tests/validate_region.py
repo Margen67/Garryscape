@@ -8,15 +8,17 @@ import re
 import struct
 import sys
 import zlib
-from collections import Counter
 from pathlib import Path
 
+Point = tuple[float, float, float]
+Face = tuple[int, int, int]
 
-def parse_dmx(path: Path, max_triangles: int) -> set[str]:
+
+def parse_dmx(path: Path, max_triangles: int) -> tuple[set[str], list[Point], list[Face]]:
     """Validate DMX element references and return their IDs.
 
     Returns:
-        All element IDs in the source DMX document.
+        The element IDs, source mesh positions, and triangle indices.
 
     """
     text = path.read_text(encoding="utf-8")
@@ -43,6 +45,8 @@ def parse_dmx(path: Path, max_triangles: int) -> set[str]:
         assert isinstance(uid, str)
         assert uid not in elements, "duplicate element id"
         elements[uid] = (kind.strip('"'), fields)
+    positions: list[Point] = []
+    faces: list[Face] = []
     for kind, fields in elements.values():
         for field_type, value in fields.values():
             if field_type == "element":
@@ -55,9 +59,13 @@ def parse_dmx(path: Path, max_triangles: int) -> set[str]:
                     for i in range(0, len(value), 2)
                 )
         if kind == "DmeVertexData":
-            count = len(fields["positions"][1])
+            coords = fields["positions"][1]
+            assert isinstance(coords, list)
+            for point in coords:
+                x, y, z = map(float, point.split())
+                positions.append((x, y, z))
+            count = len(coords)
             assert 0 < count <= 3 * max_triangles
-            assert count % 3 == 0
             for name in ("normals", "textureCoordinates", "jointWeights", "jointIndices"):
                 assert len(fields[name][1]) == count
             for name in ("positionsIndices", "normalsIndices", "textureCoordinatesIndices"):
@@ -68,8 +76,28 @@ def parse_dmx(path: Path, max_triangles: int) -> set[str]:
             indices = list(map(int, fields["faces"][1]))
             assert len(indices) % 4 == 0
             assert all(indices[i] == -1 for i in range(3, len(indices), 4))
+            faces.extend(
+                (indices[i], indices[i + 1], indices[i + 2]) for i in range(0, len(indices), 4)
+            )
+    assert all(0 <= index < len(positions) for face in faces for index in face)
     assert sum(kind == "DmeMesh" for kind, _ in elements.values()) == 1
-    return set(elements)
+    return set(elements), positions, faces
+
+
+def projected_area(vertices: list[Point], faces: list[Face]) -> float:
+    """Measure triangle area in the horizontal plane.
+
+    Returns:
+        Twice the sum of the projected triangle areas.
+
+    """
+    area = 0.0
+    for a, b, c in faces:
+        ax, ay, _ = vertices[a]
+        bx, by, _ = vertices[b]
+        cx, cy, _ = vertices[c]
+        area += abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+    return area
 
 
 def validate_vtf(path: Path) -> tuple[int, int, int]:
@@ -151,15 +179,25 @@ def validate(root: str | Path) -> None:
         source = root / "source" / prop
         paths = sorted(source.glob("reference_*.dmx"))
         ids: set[str] = set()
+        render_area = 0.0
         for path in paths:
-            group = parse_dmx(path, max_triangles)
+            group, points, faces = parse_dmx(path, max_triangles)
+            assert len(faces) <= max_triangles
+            render_area += projected_area(points, faces)
+            if model["solid"]:
+                collision_triangles += len(faces)
             assert not ids.intersection(group), "DMX bodies share UUIDs within a model"
             ids.update(group)
         qc = (source / "model.qc").read_text()
         assert f"$surfaceprop {prop}\n" in qc
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths)
+        mdl = root / "game" / model["model"]
+        physics = mdl.with_suffix(".phy")
         if prop == "water":
-            assert model["collisionPath"] is None
+            assert model["solid"] is False
+            assert not (source / "collision.dmx").exists()
+            if compiled:
+                assert not physics.exists()
             mins, maxs = manifest["waterBounds"]
             assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
             if compiled:
@@ -168,16 +206,46 @@ def validate(root: str | Path) -> None:
                 assert all(round(mins[axis], 2) == min(axes[axis]) for axis in range(2))
                 assert all(round(maxs[axis], 2) == max(axes[axis]) for axis in range(3))
         else:
-            geometry = json.loads((root / "game" / model["collisionPath"]).read_text())
-            assert geometry
-            assert len(geometry) % 3 == 0
-            assert all(len(point) == 3 and all(map(math.isfinite, point)) for point in geometry)
-            collision_triangles += len(geometry) // 3
+            assert model["solid"] is True
+            assert '$collisionmodel "collision.dmx"' in qc
+            pieces = re.search(r"(?m)^\s*\$maxconvexpieces (\d+)$", qc)
+            assert pieces
+            count = int(pieces[1])
+            _, vertices, faces = parse_dmx(source / "collision.dmx", count * 8)
+            face_index = 0
+            vertex_index = 0
+            top_faces: list[Face] = []
+            top_vertices: set[Point] = set()
+            for _ in range(count):
+                top = faces[face_index][0]
+                bottom = faces[face_index + 1][0]
+                span = bottom - top
+                assert top == vertex_index
+                assert 3 <= span <= 12
+                bridge = face_index + 2 * (span - 2)
+                assert faces[bridge] == (top, bottom, top + 1)
+                top_faces.extend(faces[face_index:bridge:2])
+                for index in range(top, bottom):
+                    x, y, z = vertices[index]
+                    bx, by, bz = vertices[index + span]
+                    assert (bx, by) == (x, y)
+                    assert math.isclose(bz, z - 2, abs_tol=0.001)
+                    top_vertices.add((round(-y, 2), round(x, 2), round(z, 2)))
+                face_index = bridge + 1
+                vertex_index += 2 * span
+            assert face_index == len(faces)
+            assert vertex_index == len(vertices)
+            assert math.isclose(projected_area(vertices, top_faces), render_area, rel_tol=1e-6)
             if compiled:
-                positions = compiled_positions((root / "game" / model["model"]).with_suffix(".vvd"))
-                assert Counter(positions) == Counter(
-                    (round(x, 2), round(y, 2), round(z, 2)) for x, y, z in geometry
-                ), f"{prop} collision and compiled vertices are misaligned"
+                positions = compiled_positions(mdl.with_suffix(".vvd"))
+                assert top_vertices.issubset(positions), f"{prop} collision is misaligned"
+                phy_data = physics.read_bytes()
+                mdl_data = mdl.read_bytes()
+                size, _, solids, checksum = struct.unpack_from("<4I", phy_data)
+                assert size == 16
+                assert solids == 1
+                assert checksum == struct.unpack_from("<I", mdl_data, 8)[0]
+                assert f"Model has {count} convex sub-parts" in (source / "compile.log").read_text()
     assert manifest["collision"] == bool(collision_triangles)
     assert 0 <= collision_triangles <= manifest["triangles"]
     if region == "50_50":

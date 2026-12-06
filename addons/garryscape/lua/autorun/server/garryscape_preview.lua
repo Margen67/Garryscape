@@ -8,6 +8,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 
 ---@class GarryscapeTerrainModel
 ---@field model string
+---@field solid boolean
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
@@ -71,12 +72,15 @@ local function spawnTerrain()
     for _, entry in ipairs(config.models) do
         local model = entry.model;
         if util.IsValidModel(model) then
-            local ent = ents.Create("garryscape_region");
+            local ent = ents.Create("prop_dynamic_override");
             if IsValid(ent) then
                 ent:SetName("garryscape_terrain_preview");
                 ent:SetModel(model);
                 ent:SetPos(origin);
+                ent:SetNW2Bool("GarryscapeTerrain", true);
+                ent:SetKeyValue("solid", entry.solid and "6" or "0");
                 ent:Spawn();
+                ent:DrawShadow(false);
             end
         else
             ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");

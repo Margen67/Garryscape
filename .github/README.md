@@ -76,10 +76,10 @@ output/2009scape/regions/50_50/
   source/<surfaceprop>/
     model.qc
     reference_*.dmx
+    collision.dmx
     compile.log
   game/
-    models/garryscape/2009scape/regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx}
-    data/garryscape/collision/2009scape/regions/50_50/<surfaceprop>.json
+    models/garryscape/2009scape/regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx,phy}
     materials/garryscape/2009scape/
       <cache-texture-id>.vtf
       _white.vtf
@@ -92,7 +92,7 @@ output/2009scape/regions/50_50/
   compiled-tool.txt
 ```
 
-The addon receives model companions, materials, collision meshes, Lua, the
+The addon receives model companions, materials, Lua, the
 license, and `data/garryscape/terrain_preview.json`. glTF, DMX, QC, logs, cache files,
 and the working `game/` stay outside the addon. Generated assets are ignored by
 Git; commits contain source, scripts, tests, documentation, and notices only.
@@ -102,8 +102,8 @@ into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
 
 Edit the region texture-to-surface mapping in [collision/regions.json](../collision/regions.json).
-The converter warns once per unmapped texture ID and uses concrete. Garry's Mod
-loads static collision triangles for each solid model. The water model stays
+The converter warns once per unmapped texture ID and uses concrete. StudioMDL
+bakes each solid model's terrain hulls into its Source physics companion. The water model stays
 non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds one
 invisible box over the exported water bounds.
 

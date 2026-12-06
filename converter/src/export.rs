@@ -3,6 +3,7 @@ mod collision;
 pub(crate) mod dmx;
 /// Folder-based glTF preview serialization.
 pub(crate) mod gltf;
+mod physics;
 pub(crate) mod vtf;
 use crate::region::RegionMesh;
 use anyhow::{anyhow, Context as _, Result};
@@ -20,7 +21,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 8;
+pub(crate) const OUTPUT_SCHEMA: u64 = 9;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {

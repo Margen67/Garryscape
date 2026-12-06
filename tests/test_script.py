@@ -32,10 +32,7 @@ m=b/'game/materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exi
 t=b/'game/materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 (t/'123.vtf').write_text('texture')
 model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
-collision=f'data/garryscape/collision/{ns}/regions/{key}/concrete.json'
-mesh=b/'game'/collision;mesh.parent.mkdir(parents=True,exist_ok=True)
-mesh.write_text('[[0,0,0],[1,0,0],[0,1,0]]')
-entry={'model':model, 'surfaceProp':'concrete', 'collisionPath':collision}
+entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
 manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1}
 (b/'manifest.json').write_text(json.dumps(manifest))
 (b/'complete.json').write_text('fingerprint')
@@ -55,7 +52,7 @@ if mode=='nothing':sys.exit(0)
 if mode=='message':print('ERROR: bad input');sys.exit(0)
 model=re.search(r'"([^" ]+\\.mdl)"',qc.read_text()).group(1)
 p=game/'models'/model;p.parent.mkdir(parents=True,exist_ok=True)
-for suffix in ['mdl','vvd','dx90.vtx']:p.with_suffix('.'+suffix).write_text('compiled')
+for suffix in ['mdl','vvd','dx90.vtx','phy']:p.with_suffix('.'+suffix).write_text('compiled')
 """
 
 
@@ -89,9 +86,10 @@ class Script(unittest.TestCase):
             REPO / "addons/garryscape/lua/autorun/server/garryscape_preview.lua",
             self.repo / "addons/garryscape/lua/autorun/server",
         )
-        entities = self.repo / "addons/garryscape/lua/entities"
-        entities.mkdir()
-        _ = shutil.copy(REPO / "addons/garryscape/lua/entities/garryscape_region.lua", entities)
+        autorun = self.repo / "addons/garryscape/lua/autorun"
+        _ = shutil.copy(
+            REPO / "addons/garryscape/lua/autorun/garryscape_terrain_protection.lua", autorun
+        )
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
         self.bin = self.path / "bin"

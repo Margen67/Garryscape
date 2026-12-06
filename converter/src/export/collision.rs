@@ -18,14 +18,14 @@ pub(super) struct TerrainModel {
     model: String,
     /// Source physics material and model stem.
     surface_prop: String,
-    /// Collision data path, absent for water.
-    collision_path: Option<String>,
+    /// Whether the compiler should produce a physics companion.
+    solid: bool,
 }
 
 impl TerrainModel {
     /// Whether this model has a collision mesh.
     pub(super) const fn is_solid(&self) -> bool {
-        self.collision_path.is_some()
+        self.solid
     }
 }
 
@@ -84,28 +84,14 @@ pub(super) fn write_models(
         let source = root.join("source").join(prop);
         fs::create_dir_all(&source)?;
         super::dmx::write(&triangles, &source, region_path, prop, max_triangles)?;
-        let collision_path = if prop == "water" {
+        let solid = prop != "water";
+        if !solid {
             water = Some(water_bounds(&triangles, baked));
-            None
-        } else {
-            let relative = format!("data/garryscape/collision/{region_path}/{prop}.json");
-            let path = root.join("game").join(&relative);
-            fs::create_dir_all(path.parent().context("Missing collision directory")?)?;
-            let vertices: Vec<_> = triangles
-                .iter()
-                .flat_map(|triangle| {
-                    triangle
-                        .vertices
-                        .map(|vertex| compiled_position(vertex.pos))
-                })
-                .collect();
-            fs::write(path, serde_json::to_vec(&vertices)?)?;
-            Some(relative)
-        };
+        }
         models.push(TerrainModel {
             model: format!("models/{model}.mdl"),
             surface_prop: prop.to_owned(),
-            collision_path,
+            solid,
         });
     }
     ensure!(!models.is_empty(), "Region has no terrain models");

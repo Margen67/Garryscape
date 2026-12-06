@@ -180,14 +180,15 @@ try {
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
     $required = '.mdl', '.vvd', '.dx90.vtx'
-    $suffixes = $required + '.dx80.vtx', '.sw.vtx'
+    $suffixes = $required + '.dx80.vtx', '.sw.vtx', '.phy'
     $complete = Join-Path $build 'complete.json'
     $compiled = Join-Path $build 'compiled.json'
     $toolMarker = Join-Path $build 'compiled-tool.txt'
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
     $missingOutputs = foreach ($entry in $manifest.models) {
         $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
-        foreach ($suffix in $required) {
+        $expected = if ($entry.solid) { $required + '.phy' } else { $required }
+        foreach ($suffix in $expected) {
             $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
             if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
         }
@@ -197,6 +198,7 @@ try {
     $toolHash -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
     (Get-FileHash -LiteralPath $complete).Hash -ceq (Get-FileHash -LiteralPath $compiled).Hash
     if (!$reuse) {
+        $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
         [IO.File]::Delete($compiled)
         foreach ($entry in $manifest.models) {
             $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
@@ -231,13 +233,14 @@ try {
                 Pop-Location
                 [IO.File]::Delete($gameInfo)
             }
-            foreach ($suffix in $required) {
+            $expected = if ($entry.solid) { $required + '.phy' } else { $required }
+            foreach ($suffix in $expected) {
                 $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
                 if (!$asset -or $asset.PSIsContainer -or !$asset.Length) {
                     throw "StudioMDL did not produce $stem$suffix. See $log."
                 }
             }
-            if (Select-String -LiteralPath $log -Pattern 'ERROR:' -SimpleMatch -Quiet) {
+            if (Select-String -LiteralPath $log -Pattern $failurePattern -Quiet) {
                 throw "StudioMDL reported errors. See $log."
             }
         }
@@ -254,14 +257,12 @@ try {
     try {
         foreach ($entry in $manifest.models) {
             $stem = Join-Path (Split-Path $entry.model) $entry.surfaceProp
-            foreach ($suffix in $suffixes) {
+            $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
+            foreach ($suffix in $shipped) {
                 $file = Join-Path $game "$stem$suffix"
                 if ([IO.File]::Exists($file)) {
                     Copy-Asset $file (Join-Path $staged "$stem$suffix")
                 }
-            }
-            if ($entry.collisionPath) {
-                Copy-Asset (Join-Path $game $entry.collisionPath) (Join-Path $staged $entry.collisionPath)
             }
         }
         $materials = "materials/models/garryscape/$region"
@@ -275,7 +276,7 @@ try {
             Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
-        foreach ($lua in 'lua/autorun/server/garryscape_preview.lua', 'lua/entities/garryscape_region.lua') {
+        foreach ($lua in 'lua/autorun/server/garryscape_preview.lua', 'lua/autorun/garryscape_terrain_protection.lua') {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
         Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source model-1/keyvalues2 DMX, one mesh per input. Several QC bodies still
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
-use crate::region::Triangle;
+use crate::region::{Triangle, Vertex};
 use anyhow::Result;
 use core::{fmt::Write as _, num::NonZeroUsize};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 /// Lowest allowed triangle count per DMX body.
 pub(crate) const MIN_TRIANGLES: usize = 2400;
 /// Highest allowed and default triangle count per DMX body.
@@ -92,6 +92,22 @@ impl Dmx {
     }
 }
 /// Serialize native triangles as a root-bound DMX mesh body.
+pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
+    let mut faces = BTreeMap::<usize, Vec<_>>::new();
+    let mut vertices = Vec::new();
+    for triangle in triangles {
+        let first = vertices.len();
+        faces.entry(triangle.material).or_default().push([
+            first,
+            first.saturating_add(1),
+            first.saturating_add(2),
+        ]);
+        vertices.extend(triangle.vertices);
+    }
+    mesh_body(&vertices, &faces, number)
+}
+
+/// Write an indexed DMX mesh with all vertices bound to the root.
 #[allow(
     clippy::too_many_lines,
     reason = "keep native opcode dispatch and ordered conversion stages together"
@@ -104,7 +120,7 @@ impl Dmx {
     clippy::absolute_paths,
     reason = "qualified names identify the format or IO operation directly"
 )]
-pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
+fn mesh_body(verts: &[Vertex], faces: &BTreeMap<usize, Vec<[usize; 3]>>, number: usize) -> String {
     let mut d = Dmx {
         text: "<!-- dmx encoding keyvalues2 1 format model 1 -->\n".into(),
         body: number,
@@ -135,10 +151,6 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     d.end();
     d.transform(6, "mesh_transform");
     d.transform(8, "mesh_transform");
-    let materials = triangles
-        .iter()
-        .map(|t| t.material)
-        .collect::<std::collections::BTreeSet<_>>();
     d.begin("DmeMesh", 7, "terrain");
     d.field("visible", "bool", "1");
     d.reference("bindState", 9);
@@ -146,16 +158,12 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     d.refs("baseStates", &[9]);
     d.refs(
         "faceSets",
-        &materials
-            .iter()
+        &faces
+            .keys()
             .map(|index| 20_usize.saturating_add(index.saturating_mul(2)))
             .collect::<Vec<_>>(),
     );
     d.end();
-    let verts = triangles
-        .iter()
-        .flat_map(|t| t.vertices)
-        .collect::<Vec<_>>();
     let count = verts.len();
     d.begin("DmeVertexData", 9, "bind");
     d.array(
@@ -209,7 +217,7 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
         core::iter::repeat_with(|| "0".into()).take(count),
     );
     d.end();
-    for material in materials {
+    for (material, indices) in faces {
         let base = 20_usize.saturating_add(material.saturating_mul(2));
         let name = material.to_string();
         d.begin("DmeFaceSet", base, &name);
@@ -217,18 +225,9 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
         d.array(
             "faces",
             "int",
-            triangles
-                .iter()
-                .enumerate()
-                .filter(|&(_, t)| t.material == material)
-                .flat_map(|(i, _)| {
-                    [
-                        i.saturating_mul(3).to_string(),
-                        i.saturating_mul(3).saturating_add(1).to_string(),
-                        i.saturating_mul(3).saturating_add(2).to_string(),
-                        "-1".to_owned(),
-                    ]
-                }),
+            indices.iter().flat_map(|&[a, b, c]| {
+                [a.to_string(), b.to_string(), c.to_string(), "-1".to_owned()]
+            }),
         );
         d.end();
         d.begin("DmeMaterial", base.saturating_add(1), &name);
@@ -237,6 +236,43 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
     }
     d.text
 }
+/// Extrude each convex terrain patch into one independently indexed hull input.
+#[allow(clippy::float_arithmetic, reason = "extrude terrain in Source units")]
+fn collision_body(patches: &[Vec<[f32; 3]>]) -> String {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for polygon in patches {
+        let start = vertices.len();
+        vertices.extend(polygon.iter().map(|&pos| Vertex {
+            pos,
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+        }));
+        let bottom = vertices.len();
+        vertices.extend(polygon.iter().map(|&[x, y, z]| Vertex {
+            pos: [x, y, z - 2.],
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+        }));
+        for corner in 1..polygon.len().saturating_sub(1) {
+            let next = corner.saturating_add(1);
+            faces.push([
+                start,
+                start.saturating_add(corner),
+                start.saturating_add(next),
+            ]);
+            faces.push([
+                bottom,
+                bottom.saturating_add(next),
+                bottom.saturating_add(corner),
+            ]);
+        }
+        // Only connectivity and the vertex cloud matter to the convex hull builder.
+        faces.push([start, bottom, start.saturating_add(1)]);
+    }
+    mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0)
+}
+
 /// Write DMX mesh bodies and the QC that compiles them into one model.
 pub(crate) fn write(
     triangles: &[Triangle],
@@ -253,6 +289,12 @@ pub(crate) fn write(
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+    if surface_prop != "water" {
+        let patches = super::physics::patches(triangles);
+        fs::write(source.join("collision.dmx"), collision_body(&patches))?;
+        writeln!(qc, "$collisionmodel \"collision.dmx\"\n{{\n    $concave\n    $weldposition -1\n    $maxconvexpieces {}\n}}",
+            patches.len())?;
+    }
     fs::write(source.join("model.qc"), qc)?;
     for result in fs::read_dir(source)? {
         let entry = result?;
@@ -275,7 +317,6 @@ pub(crate) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::region::Vertex;
     #[test]
     #[allow(
         clippy::min_ident_chars,
