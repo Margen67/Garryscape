@@ -162,7 +162,7 @@ pub(crate) fn write(
     let buffer_name = format!("{id}.bin");
     let images = texture_names
         .iter()
-        .map(|name| json!({"uri":format!("{name}.webp")}))
+        .map(|name| json!({"uri":format!("../../../../textures/{name}.webp")}))
         .collect::<Vec<_>>();
     let textures = (0..images.len())
         .map(|source| json!({"sampler":0_i32,"extensions":{"EXT_texture_webp":{"source":source}}}))
@@ -225,24 +225,30 @@ mod tests {
             bounds: [[0., 0., 0.], [1., 1., 0.]],
             plane_triangles: [1, 0, 0, 0],
         };
-        let directory = std::env::temp_dir()
-            .join(format!(
-                "garryscape-gltf-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
-            .join("fixture");
-        write(&baked, &directory, "fixture", &["fixture".into()], &[0]).unwrap();
-        crate::export::write_webp(&baked.pixels, 2, 2, &directory.join("fixture.webp")).unwrap();
-        let encoded = fs::read(directory.join("fixture.webp")).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "garryscape-gltf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = root.join("namespace/regions/fixture/preview");
+        write(&baked, &directory, "fixture", &["123".into()], &[0]).unwrap();
+        let shared = directory.join("../../../../textures");
+        fs::create_dir_all(&shared).unwrap();
+        let texture = shared.join("123.webp");
+        let checksum = crate::export::write_webp(&baked.pixels, 2, 2, &texture).unwrap();
+        let encoded = fs::read(texture).unwrap();
+        assert_eq!(checksum, crc32fast::hash(&encoded));
         let decoded = webp::Decoder::new(&encoded).decode().unwrap();
         assert_eq!(&*decoded, baked.pixels.as_slice());
         let document: Value =
             serde_json::from_slice(&fs::read(directory.join("fixture.gltf")).unwrap()).unwrap();
-        assert_eq!(document["images"][0]["uri"], "fixture.webp");
+        assert_eq!(
+            document["images"][0]["uri"],
+            "../../../../textures/123.webp"
+        );
         assert_eq!(document["extensionsRequired"][0], "EXT_texture_webp");
         assert_eq!(
             document["textures"][0]["extensions"]["EXT_texture_webp"]["source"],
@@ -255,6 +261,6 @@ mod tests {
             fs::metadata(directory.join("fixture.bin")).unwrap().len(),
             document["buffers"][0]["byteLength"].as_u64().unwrap()
         );
-        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }

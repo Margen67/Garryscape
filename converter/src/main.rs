@@ -29,6 +29,7 @@ mod terrain;
 mod textures;
 
 use anyhow::{bail, ensure, Context as _, Result};
+use std::io::ErrorKind;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -160,15 +161,20 @@ fn run() -> Result<()> {
     let mut cache=cache::Cache::new(&cache_path).context("2009Scape cache not found; supply your revision-530 cache with --cache. No cache is downloaded.")?;
     let id = format!("{x}_{y}");
     let build = output.join(&name).join("regions").join(&id);
+    let shared_images = output.join("textures");
     fs::create_dir_all(&build)?;
     let fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, x, y)?;
     let marker = build.join("complete.json");
     if !rebuild {
         if let Ok(bytes) = fs::read(&marker) {
             if let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if saved.get("fingerprint").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(fingerprint))
-                    && outputs_present(&build, &name, &id)?
+                if saved.get("schema").and_then(serde_json::Value::as_u64)
+                    == Some(export::OUTPUT_SCHEMA)
+                    && saved.get("version").and_then(serde_json::Value::as_str)
+                        == Some(env!("CARGO_PKG_VERSION"))
+                    && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(fingerprint))
+                    && outputs_present(&build, &name, &id, &shared_images)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -182,7 +188,7 @@ fn run() -> Result<()> {
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
     let baked = region::build(&mut cache, &world, scale)?;
-    export::write(&baked, &build, &name, &id, max_triangles)?;
+    export::write(&baked, &build, &name, &id, max_triangles, &shared_images)?;
     fs::write(
         build.join("cache-crcs.json"),
         serde_json::to_vec_pretty(&cache.verified)?,
@@ -190,7 +196,7 @@ fn run() -> Result<()> {
     fs::write(
         &marker,
         serde_json::to_vec_pretty(
-            &serde_json::json!({"fingerprint":fingerprint,"version":env!("CARGO_PKG_VERSION"),"scale":scale,"revision":530_i32,"cacheGroupsVerified":cache.verified.len()}),
+            &serde_json::json!({"schema":export::OUTPUT_SCHEMA,"fingerprint":fingerprint,"version":env!("CARGO_PKG_VERSION"),"scale":scale,"revision":530_i32,"cacheGroupsVerified":cache.verified.len()}),
         )?,
     )?;
     println!(
@@ -204,7 +210,7 @@ fn run() -> Result<()> {
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
 )]
-fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
+fn outputs_present(build: &Path, name: &str, id: &str, shared_images: &Path) -> Result<bool> {
     for path in [
         build.join(format!("preview/{id}.gltf")),
         build.join(format!("preview/{id}.bin")),
@@ -217,30 +223,26 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(build.join("manifest.json"))?)?;
-    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(7) {
+    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(export::OUTPUT_SCHEMA)
+        || !preview_images_current(&manifest, shared_images)?
+    {
         return Ok(false);
     }
-    for (key, directory, extension) in [
-        (
-            "sourceTextures",
-            format!("game/materials/garryscape/{name}"),
-            "vtf",
-        ),
-        ("previewTextures", "preview".to_owned(), "webp"),
-    ] {
-        let Some(textures) = manifest.get(key).and_then(serde_json::Value::as_array) else {
+    let Some(textures) = manifest
+        .get("sourceTextures")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    for texture_value in textures {
+        let texture = texture_value
+            .as_str()
+            .context("Invalid texture name in manifest")?;
+        if !build
+            .join(format!("game/materials/garryscape/{name}/{texture}.vtf"))
+            .is_file()
+        {
             return Ok(false);
-        };
-        for texture_value in textures {
-            let texture = texture_value
-                .as_str()
-                .context("Invalid texture name in manifest")?;
-            if !build
-                .join(format!("{directory}/{texture}.{extension}"))
-                .is_file()
-            {
-                return Ok(false);
-            }
         }
     }
     for i in 0..manifest
@@ -287,6 +289,27 @@ fn outputs_present(build: &Path, name: &str, id: &str) -> Result<bool> {
             if !source.join(file).is_file() {
                 return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+/// Check that shared texture files still contain the bytes this preview references.
+fn preview_images_current(manifest: &serde_json::Value, shared_images: &Path) -> Result<bool> {
+    let Some(images) = manifest
+        .get("previewTextures")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(false);
+    };
+    for (texture, expected) in images {
+        let file = shared_images.join(format!("{texture}.webp"));
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if expected.as_u64() != Some(u64::from(crc32fast::hash(&bytes))) {
+            return Ok(false);
         }
     }
     Ok(true)

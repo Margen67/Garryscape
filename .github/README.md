@@ -66,11 +66,12 @@ rather than silently substituting a texture.
 For `regions 50 50`, namespace `2009scape`:
 
 ```text
+output/
+  textures/<cache-texture-id>.webp
 output/2009scape/regions/50_50/
   preview/
     50_50.gltf
     50_50.bin
-    50_50_tex_*.webp
     open_in_blender.py
   source/<surfaceprop>/
     model.qc
@@ -124,6 +125,8 @@ transitions. Previous shader experiments are kept in
 [archive/terrain-shaders](../archive/terrain-shaders).
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
+All previews in an output folder share lossless WebPs by cache texture ID in `textures/`.
+Use separate output folders for caches whose IDs represent different images.
 The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
 The manifest records native image rectangles and CRCs for verification.
 
@@ -144,7 +147,9 @@ location. You can also open the script in Blender's Text Editor and choose
 
 Direct glTF import in Blender also works.
 
-Unchanged input/configuration reuses converted files and the compiled model.
+Unchanged input and configuration reuse converted files and the compiled model.
+Older converter versions and layouts trigger a rebuild. Missing or changed
+shared textures also invalidate the region preview.
 Changing the StudioMDL executable triggers compilation again; `-Rebuild` forces
 both conversion and compilation.
 The fingerprint includes converter executable contents, cache-file timestamps

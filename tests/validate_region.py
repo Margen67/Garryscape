@@ -234,9 +234,11 @@ def validate(root: str | Path) -> None:
         texture = doc["textures"][pbr["baseColorTexture"]["index"]]
         assert "source" not in texture
         image = doc["images"][texture["extensions"][webp_extension]["source"]]
-        assert Path(image["uri"]).stem in manifest["previewTextures"]
+        texture_id = str(surface["texture"]) if surface["rect"][2] else "_white"
+        assert image["uri"] == f"../../../../textures/{texture_id}.webp"
         expected_dimensions = tuple(surface["rect"][2:]) if surface["rect"][2] else (1, 1)
         webp = (folder / image["uri"]).read_bytes()
+        assert zlib.crc32(webp) == manifest["previewTextures"][texture_id]
         assert webp[:4] == b"RIFF"
         # WebP can store pixels directly in VP8L or place an extended header first.
         assert webp[8:12] == b"WEBP"
