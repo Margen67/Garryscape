@@ -184,7 +184,9 @@ try {
     $complete = Join-Path $build 'complete.json'
     $compiled = Join-Path $build 'compiled.json'
     $toolMarker = Join-Path $build 'compiled-tool.txt'
+    $compilerFlags = '-fastbuild', '-verbose'
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
+    $toolSignature = "$toolHash $($compilerFlags -join ' ')"
     $missingOutputs = foreach ($entry in $manifest.models) {
         $stem = Join-Path $game (Join-Path (Split-Path $entry.model) $entry.surfaceProp)
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
@@ -195,7 +197,7 @@ try {
     }
     $validOutputs = !$missingOutputs
     $reuse = !$Rebuild -and $validOutputs -and [IO.File]::Exists($toolMarker) -and [IO.File]::Exists($compiled) -and
-    $toolHash -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
+    $toolSignature -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
     (Get-FileHash -LiteralPath $complete).Hash -ceq (Get-FileHash -LiteralPath $compiled).Hash
     if (!$reuse) {
         $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
@@ -226,7 +228,7 @@ try {
 }
 }
 '@)
-                & $StudioMdl -game $game -fastbuild $qc 2>&1 | Tee-Object -LiteralPath $log
+                & $StudioMdl -game $game @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
                 if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
             }
             finally {
@@ -245,7 +247,7 @@ try {
             }
         }
         [IO.File]::Copy($complete, $compiled, $true)
-        [IO.File]::WriteAllText($toolMarker, "$toolHash`n")
+        [IO.File]::WriteAllText($toolMarker, "$toolSignature`n")
     }
     else {
         'Using compiled Source model.'

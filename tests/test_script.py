@@ -42,7 +42,8 @@ import os,pathlib,re,sys
 args=sys.argv[1:]
 assert args[0]=='-game'
 game=pathlib.Path(args[1])
-qc=pathlib.Path(args[2])
+assert args[2:-1]==['-fastbuild','-verbose']
+qc=pathlib.Path(args[-1])
 assert qc.is_absolute() and qc.is_file() and qc.parent.name=='concrete'
 assert (game/'gameinfo.txt').is_file()
 with open(os.environ['COUNTER'],'a') as f:f.write('compile\\n')
