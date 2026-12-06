@@ -35,7 +35,7 @@ if CLIENT then
     ---@diagnostic disable-next-line: name-style-check, duplicate-set-field
     properties.OpenEntityMenu = function(ent, trace)
         if isTerrain(ent) then
-            Derma_Message(ent:GetModel() or "Unknown model", "Terrain model", "#dialog.ok");
+            print("[Garryscape] Terrain model: " .. (ent:GetModel() or "Unknown model"));
             return;
         end
         openEntityMenu(ent, trace);
