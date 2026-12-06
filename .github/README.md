@@ -154,8 +154,13 @@ region reuses valid scenery assets already exported from the same cache with
 the same options. Scenery placement lists stay in the region manifest.
 The addon spawns scenery by default using the cache's movement clipping flags.
 Set `garryscape_spawn_scenery 0` before loading the map to disable it.
-Regions with XTEA-encrypted scenery archives require cache-reader support for
-decryption. The converter reports the affected JS5 group when decoding fails.
+For XTEA-encrypted landscapes, the converter looks for the 2009Scape server’s
+`xteas.json` beside the cache, under `data/configs`, or under
+`singleplayer/game/data/configs` in the containing installation. Use
+`-XteaKeys PATH` (Rust CLI: `--xtea-keys PATH`) for a file in a different
+location or for an [OpenRS2 per-cache JSON export](https://archive.openrs2.org/api).
+Plaintext landscapes need no key file. Missing or mismatched keys
+are reported with the region and JS5 group ID.
 Non-blocking instances are spawned without collision. Blocking models use
 simple baked convex proxies. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
 The primary material takes the surface-property name. Additional material

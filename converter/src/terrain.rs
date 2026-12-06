@@ -172,18 +172,29 @@ impl Region {
         })
     }
 }
-/// Find and read a named map archive group.
+/// Find a group ID by its native map archive name hash.
 #[allow(
     clippy::min_ident_chars,
     reason = "retain coordinate and channel notation shared with the native reference algorithm"
 )]
-pub(crate) fn named(cache: &mut Cache, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn named_group(cache: &mut Cache, name: &str) -> Result<Option<u32>> {
     let hash = name
         .bytes()
         .fold(0_u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
-    let index = cache.index(5)?;
-    if let Some((&id, group)) = index.iter().find(|&(_, g)| g.name_hash == Some(hash)) {
-        let file = *group.files.first().context("Empty terrain group")?;
+    Ok(cache
+        .index(5)?
+        .iter()
+        .find_map(|(&id, group)| (group.name_hash == Some(hash)).then_some(id)))
+}
+
+/// Find and read a plaintext terrain group.
+fn named(cache: &mut Cache, name: &str) -> Result<Option<Vec<u8>>> {
+    if let Some(id) = named_group(cache, name)? {
+        let meta = cache
+            .index(5)?
+            .get(&id)
+            .context("Missing terrain group metadata")?;
+        let file = *meta.files.first().context("Empty terrain group")?;
         Ok(Some(cache.file(5, id, file).with_context(|| {
             format!("Decoding cache group {name} (5/{id})")
         })?))

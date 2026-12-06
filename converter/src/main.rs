@@ -28,6 +28,7 @@ mod region;
 mod scenery;
 mod terrain;
 mod textures;
+mod xtea;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use std::io::ErrorKind;
@@ -37,7 +38,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -114,6 +115,7 @@ fn run() -> Result<()> {
     let profile = std::env::var_os("UserProfile").or_else(|| std::env::var_os("USERPROFILE"));
     let mut cache_path = profile.map(|p| PathBuf::from(p).join("2009scape/cache/runescape"));
     let mut output = PathBuf::from("output");
+    let mut xtea_keys: Option<PathBuf> = None;
     let mut scale = 0.68_f32;
     let mut max_triangles = export::dmx::MAX_TRIANGLES;
     let mut name = "2009scape".to_owned();
@@ -129,6 +131,7 @@ fn run() -> Result<()> {
         match arg.as_str() {
             "--cache" => cache_path = Some(value.into()),
             "--output" => output = value.into(),
+            "--xtea-keys" => xtea_keys = Some(value.into()),
             "--scale" => scale = value.parse().context("Invalid scale")?,
             "--name" => name = value,
             "--max-triangles" => {
@@ -160,6 +163,7 @@ fn run() -> Result<()> {
     );
     let cache_path = cache_path.context("Set --cache or the UserProfile environment variable")?;
     let mut cache=cache::Cache::new(&cache_path).context("2009Scape cache not found; supply your revision-530 cache with --cache. No cache is downloaded.")?;
+    let landscape = scenery::read_landscape(&mut cache, &cache_path, xtea_keys.as_deref(), x, y)?;
     let id = format!("{x}_{y}");
     let namespace_root = output.join(&name);
     let build = namespace_root.join("regions").join(&id);
@@ -194,7 +198,7 @@ fn run() -> Result<()> {
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
     let baked = region::build(&mut cache, &world, scale)?;
-    let placements = scenery::load(&mut cache, &world, scale)?;
+    let placements = scenery::load(&mut cache, &world, scale, landscape)?;
     let scenery = export::scenery::write(
         &mut cache,
         &models,

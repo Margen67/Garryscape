@@ -6,11 +6,12 @@
 )]
 use crate::{
     binary::Reader,
-    cache::Cache,
+    cache::{self, Cache},
     terrain::{self, World},
+    xtea,
 };
 use anyhow::{bail, ensure, Context as _, Result};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 // Reference: RT4 LocType and 2009Scape LandscapeParser.
 #[derive(Clone)]
@@ -197,24 +198,21 @@ fn load_definition(cache: &mut Cache, mut id: u32) -> Result<Definition> {
     bail!("Scenery morph recursion exceeded for {id}")
 }
 
-/// Read the native landscape stream and expand each location into its model instances.
+/// One object ID and its native placement records.
+pub(crate) struct Locations {
+    /// Object definition in cache index 16.
+    id: u32,
+    /// Packed tile position and shape/rotation byte per placement.
+    tiles: Vec<(usize, u8)>,
+}
+
+/// Parse and validate the native landscape stream before trusting decompressed data.
 #[allow(
     clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    clippy::float_arithmetic,
-    clippy::indexing_slicing,
-    clippy::min_ident_chars,
-    clippy::similar_names,
-    clippy::integer_division,
-    clippy::integer_division_remainder_used,
-    reason = "native tile positions and rotation conventions from the cache"
+    reason = "native positive tile deltas include a one-based offset"
 )]
-pub(crate) fn load(cache: &mut Cache, world: &World, scale: f32) -> Result<Vec<Placement>> {
-    let Some(data) = terrain::named(cache, &format!("l{}_{}", world.x, world.y))? else {
-        return Ok(Vec::new());
-    };
-    let mut reader = Reader::new(&data);
+fn locations(data: &[u8]) -> Result<Vec<Locations>> {
+    let mut reader = Reader::new(data);
     let mut id = -1_i32;
     let mut result = Vec::new();
     loop {
@@ -232,8 +230,8 @@ pub(crate) fn load(cache: &mut Cache, world: &World, scale: f32) -> Result<Vec<P
             break;
         }
         id = id.checked_add(delta).context("Scenery ID overflow")?;
-        let def = load_definition(cache, u32::try_from(id)?)?;
         let mut tile = 0_usize;
+        let mut tiles = Vec::new();
         loop {
             let step = usize::from(reader.smart()?);
             if step == 0 {
@@ -243,8 +241,84 @@ pub(crate) fn load(cache: &mut Cache, world: &World, scale: f32) -> Result<Vec<P
                 .checked_add(step - 1)
                 .context("Landscape tile overflow")?;
             let code = reader.u8()?;
+            ensure!(tile >> 12 < 4, "Invalid landscape plane");
+            tiles.push((tile, code));
+        }
+        result.push(Locations {
+            id: u32::try_from(id)?,
+            tiles,
+        });
+    }
+    reader.finish()?;
+    Ok(result)
+}
+
+/// Read a landscape group, loading its XTEA key only if plaintext decoding fails.
+#[allow(
+    clippy::min_ident_chars,
+    reason = "region coordinates use their cache name convention"
+)]
+pub(crate) fn read_landscape(
+    cache: &mut Cache,
+    root: &Path,
+    keys: Option<&Path>,
+    x: u8,
+    y: u8,
+) -> Result<Vec<Locations>> {
+    let name = format!("l{x}_{y}");
+    let Some(group) = terrain::named_group(cache, &name)? else {
+        return Ok(Vec::new());
+    };
+    let context = || format!("Region {x}_{y} landscape {name} (5/{group})");
+    let (mut raw, definition) = cache.checked_group(5, group).with_context(context)?;
+    ensure!(
+        definition.files.len() == 1,
+        "{}: expected one landscape file",
+        context()
+    );
+    if let Ok((data, _)) = cache::decode(&raw) {
+        let plain = locations(&data);
+        if raw.first() != Some(&0) || plain.is_ok() {
+            return plain.with_context(context);
+        }
+    }
+    let region = (u16::from(x) << 8) | u16::from(y);
+    let (key, path) = xtea::find(root, keys, region).with_context(context)?;
+    xtea::decrypt(raw.get_mut(5..).context("Truncated landscape header")?, key);
+    let decode = || locations(&cache::decode(&raw)?.0);
+    decode().with_context(|| {
+        format!(
+            "{}: XTEA key in {} could not decode the archive. Check that the keys match this cache",
+            context(),
+            path.display()
+        )
+    })
+}
+
+/// Expand each landscape location into its model instances.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::min_ident_chars,
+    clippy::similar_names,
+    clippy::integer_division,
+    clippy::integer_division_remainder_used,
+    reason = "native tile positions and rotation conventions from the cache"
+)]
+pub(crate) fn load(
+    cache: &mut Cache,
+    world: &World,
+    scale: f32,
+    map: Vec<Locations>,
+) -> Result<Vec<Placement>> {
+    let mut result = Vec::new();
+    for location in map {
+        let def = load_definition(cache, location.id)?;
+        for (tile, code) in location.tiles {
             let plane = tile >> 12;
-            ensure!(plane < 4, "Invalid scenery plane {plane}");
             let x = i32::try_from((tile >> 6) & 63)?;
             let y = i32::try_from(tile & 63)?;
             let shape = code >> 2;
@@ -305,6 +379,5 @@ pub(crate) fn load(cache: &mut Cache, world: &World, scale: f32) -> Result<Vec<P
             }
         }
     }
-    reader.finish()?;
     Ok(result)
 }

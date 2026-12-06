@@ -136,17 +136,34 @@ impl Cache {
     }
     /// Verify a group CRC and split its decoded payload into files.
     pub(crate) fn group(&mut self, archive: u8, group: u32) -> Result<BTreeMap<u32, Vec<u8>>> {
+        let (raw, definition) = self.checked_group(archive, group)?;
+        split(&decode(&raw)?.0, &definition.files)
+    }
+
+    /// Verify the on-disk CRC before decompressing or decrypting the group.
+    pub(crate) fn checked_group(&mut self, archive: u8, group: u32) -> Result<(Vec<u8>, Group)> {
         let definition = self
             .index(archive)?
             .get(&group)
             .cloned()
             .with_context(|| format!("Missing group {archive}/{group}"))?;
-        let raw = self.raw(archive, group)?;
-        let (data, end) = decode(&raw)?;
-        let crc = crc32fast::hash(raw.get(..end).context("Invalid container range")?);
+        let mut raw = self.raw(archive, group)?;
+        let mut header = Reader::new(&raw);
+        let compression = header.u8()?;
+        ensure!(
+            compression <= 2,
+            "Unsupported cache compression {compression}"
+        );
+        let length = usize::try_from(header.u32()?)?;
+        let header_size = if compression == 0 { 5_usize } else { 9_usize };
+        let end = header_size
+            .checked_add(length)
+            .context("Invalid container length")?;
+        let crc = crc32fast::hash(raw.get(..end).context("Truncated JS5 container")?);
         ensure!(crc == definition.crc, "CRC mismatch in {archive}/{group}");
         let _previous = self.verified.insert(format!("{archive}/{group}"), crc);
-        split(&data, &definition.files)
+        raw.truncate(end);
+        Ok((raw, definition))
     }
 }
 /// Decompress a bounded JS5 container and return its encoded end offset.

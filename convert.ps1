@@ -7,6 +7,7 @@ param(
     [Parameter(Position = 1)][string]$X,
     [Parameter(Position = 2)][string]$Y,
     [string]$Cache,
+    [string]$XteaKeys,
     [double]$Scale = 0.68,
     [string]$MaxTriangles = '10316',
     [string]$Name = '2009scape',
@@ -71,6 +72,7 @@ if ($Help -or !$PSBoundParameters.Count) {
     @'
 Usage: ./convert.ps1 regions X Y [options]
   -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
+  -XteaKeys PATH    2009Scape or OpenRS2 JSON key file (default: search near the cache)
   -Scale NUMBER     Model scale (default: 0.68)
   -MaxTriangles N   Maximum triangles per DMX body (2400-10316, default: 10316)
   -Name NAME        Namespace (default: 2009scape; empty string uses 530)
@@ -156,6 +158,7 @@ try {
         '--name', $Name
         '--output', $Output
     )
+    if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
     if ($Rebuild) { $converterArgs += '--rebuild' }
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
