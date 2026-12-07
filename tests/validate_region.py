@@ -265,7 +265,8 @@ def validate(root: str | Path) -> None:
         undersides = sorted(source.glob("underside_*.dmx"))
         for underside in undersides:
             group, _, faces = parse_dmx(underside, max_triangles)
-            assert faces and not ids.intersection(group)
+            assert faces
+            assert not ids.intersection(group)
             ids.update(group)
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(undersides)
         mdl = root / "game" / model["model"]
