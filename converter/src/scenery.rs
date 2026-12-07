@@ -43,6 +43,10 @@ pub(crate) enum ProfileAxis {
     /// Eastward along local X.
     #[default]
     East,
+    /// Northward along local Y.
+    North,
+    /// Upward along local Z, for objects that taper with height.
+    Vertical,
     /// Along the positive X/Y diagonal.
     Diagonal,
     /// Along the positive X / negative Y diagonal.
@@ -61,6 +65,14 @@ pub(crate) struct CollisionProfile {
     /// Separate the near facade from supports behind it.
     #[serde(default)]
     pub split_facade: bool,
+    /// Optional explicit cut for a two-section profile.
+    pub first_cut: Option<f32>,
+    /// Fit a level upper plane to each separate section.
+    #[serde(default)]
+    pub flat_top: bool,
+    /// Fit one smooth slope through the visible treads.
+    #[serde(default)]
+    pub ramp: bool,
 }
 
 /// Optional collision and surface overrides for one cache model.
@@ -81,6 +93,10 @@ pub(crate) struct ModelCollision {
     /// Apply cache terrain contours to scenery that needs baked vertex heights.
     #[serde(default)]
     pub ground_contour: bool,
+    /// Restrict collision to faces using one of these native textures.
+    pub collision_textures: Option<Vec<u16>>,
+    /// Optional Source entity alpha for the model’s separate glass pane.
+    pub glass_alpha: Option<u8>,
 }
 
 /// Read the shared model collision configuration.

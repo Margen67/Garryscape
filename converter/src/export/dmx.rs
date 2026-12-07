@@ -5,11 +5,12 @@ use crate::{
     region::{Triangle, Vertex},
     scenery::{CollisionComplexity, CollisionProfile, ProfileAxis},
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use core::{
     array,
     f32::consts::{FRAC_1_SQRT_2, TAU},
     fmt::Write as _,
+    iter,
     num::NonZeroUsize,
 };
 use std::{collections::BTreeMap, fs, path::Path};
@@ -241,12 +242,12 @@ fn mesh_body(
     d.array(
         "jointWeights",
         "float",
-        core::iter::repeat_with(|| "1".into()).take(count),
+        iter::repeat_with(|| "1".into()).take(count),
     );
     d.array(
         "jointIndices",
         "int",
-        core::iter::repeat_with(|| "0".into()).take(count),
+        iter::repeat_with(|| "0".into()).take(count),
     );
     d.end();
     for (material, indices) in faces {
@@ -574,13 +575,19 @@ fn profile_collision(
     budget: usize,
 ) -> Result<(String, super::collision::CollisionCounts, usize)> {
     let sections = profile.sections.get();
+    if let Some(cut) = profile.first_cut {
+        anyhow::ensure!(sections == 2 && (0. .. 1.).contains(&cut),
+            "An explicit collision profile cut requires two sections and a fraction between zero and one");
+    }
     anyhow::ensure!(
         sections <= budget,
         "Collision profile exceeds its hull budget"
     );
     let diagonal = FRAC_1_SQRT_2;
     let [cos, sin] = match (profile.axis, mirrored) {
-        (ProfileAxis::East, _) => [1., 0.],
+        (ProfileAxis::East | ProfileAxis::Vertical, _) => [1., 0.],
+        (ProfileAxis::North, false) => [0., 1.],
+        (ProfileAxis::North, true) => [0., -1.],
         (ProfileAxis::Diagonal, false) | (ProfileAxis::ReverseDiagonal, true) => {
             [diagonal, diagonal]
         }
@@ -588,16 +595,52 @@ fn profile_collision(
             [diagonal, -diagonal]
         }
     };
+    let vertical = matches!(profile.axis, ProfileAxis::Vertical);
     let projected: Vec<_> = triangles
         .iter()
         .map(|face| {
             face.vertices.map(|vertex| {
                 let [x, y, z] = vertex.pos;
-                [x.mul_add(cos, y * sin), y.mul_add(cos, -x * sin), z]
+                if vertical {
+                    [z, x, y]
+                } else {
+                    [x.mul_add(cos, y * sin), y.mul_add(cos, -x * sin), z]
+                }
             })
         })
         .collect();
-    let [[_, _], [near, far], _] = profile_bounds(projected.iter().flatten().copied());
+    let [[_, _], [near, far], [_, top]] = profile_bounds(projected.iter().flatten().copied());
+    let incline = if profile.ramp {
+        let mut tread_centers: Vec<_> = triangles
+            .iter()
+            .zip(&projected)
+            .filter(|entry| entry.0.vertices[0].normal[2] > 0.99)
+            .flat_map(|(_, points)| points)
+            .collect();
+        tread_centers.sort_by(|left, right| left[2].total_cmp(&right[2]));
+        let first = tread_centers
+            .first()
+            .context("Ramp has no walkable treads")?;
+        let last = tread_centers
+            .last()
+            .context("Ramp has no walkable treads")?;
+        let mean_at = |height: f32| {
+            let (sum, count) = tread_centers
+                .iter()
+                .filter(|p| (p[2] - height).abs() < 0.01)
+                .fold((0., 0.), |(sum, count), point| (sum + point[0], count + 1.));
+            sum / count
+        };
+        let start = mean_at(first[2]);
+        let run = mean_at(last[2]) - start;
+        anyhow::ensure!(
+            run.abs() > 1.,
+            "Ramp treads have no longitudinal separation"
+        );
+        Some((start, first[2], (last[2] - first[2]) / run))
+    } else {
+        None
+    };
     // Split off the thin outward facade before fitting the wider ribs behind it.
     let bands = if profile.split_facade && far - near > 5. {
         let cut = if mirrored { far - 2. } else { near + 2. };
@@ -622,14 +665,17 @@ fn profile_collision(
         if !left.is_finite() || right - left < 0.05 {
             continue;
         }
-        let width = (right - left) / sections as f32;
-        for index in 0..sections {
-            let section_start = width.mul_add(index as f32, left);
-            let section_finish = if index + 1 == sections {
-                right
-            } else {
-                section_start + width
-            };
+        let edges: Vec<_> = profile.first_cut.map_or_else(
+            || {
+                let width = (right - left) / sections as f32;
+                (0..sections)
+                    .map(|index| width.mul_add(index as f32, left))
+                    .chain(iter::once(right))
+                    .collect()
+            },
+            |cut| vec![left, (right - left).mul_add(cut, left), right],
+        );
+        for &[section_start, section_finish] in edges.array_windows::<2>() {
             let cell: Vec<_> = band
                 .iter()
                 .flat_map(|polygon| {
@@ -649,8 +695,19 @@ fn profile_collision(
                         .filter(|point| (point[0] - edge).abs() < 0.01),
                 )[2]
             });
-            let [bottom_start, high_start] = start_z;
-            let [bottom_finish, high_finish] = finish_z;
+            let [bottom_start, top_start] = start_z;
+            let [bottom_finish, top_finish] = finish_z;
+            let (high_start, high_finish) = match incline {
+                Some((origin, elevation, grade)) => (
+                    grade.mul_add(start - origin, elevation).min(top),
+                    grade.mul_add(finish - origin, elevation).min(top),
+                ),
+                None if profile.flat_top => {
+                    let [_, highest] = profile_bounds(cell.iter().copied())[2];
+                    (highest, highest)
+                }
+                None => (top_start, top_finish),
+            };
             // Allow for steep slopes when measuring the thickness normal to the top.
             let slope = (high_finish - high_start) / (finish - start);
             let minimum_depth = slope.hypot(1.) * 1.25;
@@ -669,7 +726,11 @@ fn profile_collision(
                     [start, back, high_start],
                 ]
                 .map(|[x, y, z]| Vertex {
-                    pos: [x.mul_add(cos, -y * sin), y.mul_add(cos, x * sin), z],
+                    pos: if vertical {
+                        [y, z, x]
+                    } else {
+                        [x.mul_add(cos, -y * sin), y.mul_add(cos, x * sin), z]
+                    },
                     normal: [0., 0., 1.],
                     uv: [0.; 2],
                 }),
@@ -709,6 +770,17 @@ fn profile_collision(
     ))
 }
 
+/// Baked motion used by one scenery material group.
+#[derive(Clone, Copy)]
+pub(super) enum EffectMotion {
+    /// The fountain's central jet.
+    Jet,
+    /// Small water droplets at the top of the fountain.
+    Spray,
+    /// A candle or torch flame attached to a stationary frame.
+    Flame,
+}
+
 /// Bake a looping two-bone Source animation for the moving part of an effect.
 #[allow(
     clippy::float_arithmetic,
@@ -721,22 +793,25 @@ fn write_effect_animation(
     qc: &mut String,
     triangles: &[Triangle],
     names: &[String],
-    fountain: bool,
-    material: usize,
+    effect: EffectMotion,
+    materials: &[usize],
 ) -> Result<()> {
     const HEADER: &str = "version 1\nnodes\n0 \"terrain_root\" -1\n1 \"effect\" 0\nend\nskeleton\n";
     const REST: &str = "0 0 0 0 0 0 0\n1 0 0 0 0 0 0\n";
     let mut reference = format!("{HEADER}time 0\n{REST}end\ntriangles\n");
     for triangle in triangles {
-        let bone = usize::from(triangle.material == material);
+        let bone = usize::from(materials.contains(&triangle.material));
         writeln!(reference, "{}", names[triangle.material])?;
-        for vertex in triangle.vertices.into_iter().rev() {
+        // StudioMDL rotates DMX into Source space. SMD is already in Source space.
+        for vertex in triangle.vertices {
             let [east, north, height] = vertex.pos;
             let [nx, ny, nz] = vertex.normal;
             let [tex_u, tex_v] = vertex.uv;
             writeln!(
                 reference,
-                "{bone} {east} {north} {height} {nx} {ny} {nz} {tex_u} {}",
+                "{bone} {} {east} {height} {} {nx} {nz} {tex_u} {}",
+                -north,
+                -ny,
                 1. - tex_v
             )?;
         }
@@ -747,27 +822,35 @@ fn write_effect_animation(
     for frame in 0_u8..=24 {
         let cycle = f32::from(frame) / 24.;
         let phase = cycle * TAU;
-        let (east, north, height) = if fountain {
-            (
-                1.2 * phase.sin(),
-                0.8 * phase.sin(),
-                44. * cycle * (1. - cycle),
-            )
-        } else {
-            (
-                0.9 * phase.sin(),
-                (phase * 2.).sin(),
+        let (east, north, height, heading) = match effect {
+            EffectMotion::Jet => (
+                0.45 * phase.sin(),
+                0.45 * phase.cos(),
+                2.2 * phase.sin(),
+                0.1 * phase.sin(),
+            ),
+            EffectMotion::Spray => (
+                2. * phase.sin(),
+                1.6 * phase.sin(),
+                65. + 48. * cycle * (1. - cycle),
+                0.5 * phase.sin(),
+            ),
+            EffectMotion::Flame => (
                 1.4 * (phase * 3.).sin(),
-            )
+                1.2 * (phase * 2.).sin(),
+                2.4 * (phase * 4.).sin(),
+                0.,
+            ),
         };
         writeln!(
             motion,
-            "time {frame}\n0 0 0 0 0 0 0\n1 {east} {north} {height} 0 0 0"
+            "time {frame}\n0 0 0 0 0 0 0\n1 {} {east} {height} 0 0 {heading}",
+            -north
         )?;
     }
     motion.push_str("end\n");
     fs::write(source.join("effect.smd"), motion)?;
-    qc.push_str("$body scenery_0 \"reference_0.smd\"\n$sequence idle \"effect.smd\" fps 24 loop\n");
+    qc.push_str("$body scenery_0 \"reference_0.smd\"\n$sequence idle \"effect.smd\" fps 24 loop ACT_IDLE 1\n");
     Ok(())
 }
 
@@ -782,6 +865,7 @@ fn write_effect_animation(
 )]
 pub(super) fn write_scenery(
     triangles: &[Triangle],
+    collision_triangles: &[Triangle],
     names: &[String],
     source: &Path,
     path: &str,
@@ -790,15 +874,15 @@ pub(super) fn write_scenery(
     solid: bool,
     complexity: CollisionComplexity,
     max_pieces: Option<usize>,
-    animation: Option<(bool, usize)>,
+    animation: Option<(EffectMotion, &[usize])>,
     profile: Option<(CollisionProfile, bool)>,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
         "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$surfaceprop {surface}\n"
     );
-    if let Some((fountain, material)) = animation {
-        write_effect_animation(source, &mut qc, triangles, names, fountain, material)?;
+    if let Some((effect, materials)) = animation {
+        write_effect_animation(source, &mut qc, triangles, names, effect, materials)?;
     } else {
         qc.push_str("$staticprop\n");
         for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
@@ -810,16 +894,13 @@ pub(super) fn write_scenery(
         }
         qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     }
-    if surface == "glass" {
-        qc.push_str("$mostlyopaque\n");
-    }
     if solid {
         let shell = complexity == CollisionComplexity::Shell;
         let panels = complexity == CollisionComplexity::Panels || shell;
         let limit = max_pieces.unwrap_or(if panels { 320 } else { 64 });
         let stair_without_rails = complexity == CollisionComplexity::LevelTreads;
         let treads = if complexity == CollisionComplexity::Treads || stair_without_rails {
-            let walkable: Vec<_> = triangles
+            let walkable: Vec<_> = collision_triangles
                 .iter()
                 .filter(|face| {
                     if face.vertices[0].normal[2] <= 0.9 {
@@ -850,12 +931,13 @@ pub(super) fn write_scenery(
         if profiled {
             let (settings, mirrored) = profile
                 .ok_or_else(|| anyhow::anyhow!("Missing collision profile for {path}/{stem}"))?;
-            let (body, counts, pieces) = profile_collision(triangles, settings, mirrored, limit)?;
+            let (body, counts, pieces) =
+                profile_collision(collision_triangles, settings, mirrored, limit)?;
             anyhow::ensure!(pieces != 0, "Empty collision profile for {path}/{stem}");
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
         } else if panels {
-            let (body, counts, pieces) = panel_collision(triangles, shell);
+            let (body, counts, pieces) = panel_collision(collision_triangles, shell);
             anyhow::ensure!(
                 pieces <= limit,
                 "Model {path}/{stem} needs {pieces} collision pieces, over its budget of {limit}"
@@ -866,22 +948,25 @@ pub(super) fn write_scenery(
             let (body, counts) = collision_body(&[], &treads);
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
-        } else if complexity == CollisionComplexity::Auto && use_scenery_hull(triangles) {
+        } else if complexity == CollisionComplexity::Auto && use_scenery_hull(collision_triangles) {
             // StudioMDL builds one convex hull around the model's own points.
-            let vertices = triangles.len().saturating_mul(3);
+            let vertices = collision_triangles.len().saturating_mul(3);
             super::collision::CollisionCounts {
                 vertices,
-                triangles: triangles.len(),
+                triangles: collision_triangles.len(),
             }
             .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(
                 source.join("collision.dmx"),
-                named_body(triangles, 0, &[], true),
+                named_body(collision_triangles, 0, &[], true),
             )?;
         } else {
             let mut mins = [f32::INFINITY; 3];
             let mut maxs = [f32::NEG_INFINITY; 3];
-            for point in triangles.iter().flat_map(|triangle| triangle.vertices) {
+            for point in collision_triangles
+                .iter()
+                .flat_map(|triangle| triangle.vertices)
+            {
                 for ((min, max), value) in mins.iter_mut().zip(&mut maxs).zip(point.pos) {
                     *min = min.min(value);
                     *max = max.max(value);

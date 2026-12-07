@@ -14,12 +14,14 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@class GarryscapeTerrainModel
 ---@field model string
 ---@field solid boolean
+---@field renderAlpha? integer
 ---@class GarryscapeSceneryPlacement
 ---@field model string
 ---@field position number[]
 ---@field yaw number
 ---@field slope? number[]
 ---@field solid boolean
+---@field renderAlpha? integer
 ---@class GarryscapeSceneryConfig
 ---@field placements GarryscapeSceneryPlacement[]
 ---@field models? GarryscapeTerrainModel[]
@@ -81,6 +83,14 @@ local function spawnWater(bounds)
     if not id then ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n"); end
 end
 
+---@param ent Entity
+---@param alpha integer?
+local function applyPaneAlpha(ent, alpha)
+    if not alpha then return; end
+    ent:SetRenderMode(RENDERMODE_TRANSCOLOR);
+    ent:SetColor(Color(255, 255, 255, alpha));
+end
+
 ---@param assets GarryscapeTerrainModel[]
 ---@param selection string
 local function spawnSingleModel(assets, selection)
@@ -97,6 +107,7 @@ local function spawnSingleModel(assets, selection)
             ent:SetKeyValue("solid", entry.solid and "6" or "0");
             ent:SetKeyValue("DefaultAnim", "idle");
             ent:Spawn();
+            applyPaneAlpha(ent, entry.renderAlpha);
             isolatedModel = ent;
             return;
         end
@@ -159,6 +170,7 @@ local function spawnTerrain()
                     ent:SetKeyValue("solid", entry.solid and "6" or "0");
                     ent:SetKeyValue("DefaultAnim", "idle");
                     ent:Spawn();
+                    applyPaneAlpha(ent, entry.renderAlpha);
                 end
             else
                 ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{dmx, export_texture, vtf};
+use super::{
+    dmx::{self, EffectMotion},
+    export_texture, vtf,
+};
 use crate::{
     cache::Cache,
     model::{self, Mesh},
@@ -43,6 +46,9 @@ struct Asset {
     surface_prop: String,
     /// Whether compiled physics or placement collision is required.
     solid: bool,
+    /// Optional alpha applied to a translucent pane entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_alpha: Option<u8>,
     /// Compilation input directory relative to the namespace model library.
     source: String,
     /// Material paths relative to the shared game output.
@@ -64,6 +70,9 @@ struct Instance {
     slope: [f32; 2],
     /// Whether compiled physics or placement collision is required.
     solid: bool,
+    /// Optional alpha applied when spawning this pane.
+    #[serde(rename = "renderAlpha", skip_serializing_if = "Option::is_none")]
+    render_alpha: Option<u8>,
 }
 
 #[derive(Default, Serialize)]
@@ -383,9 +392,14 @@ fn geometry(
         }
         let normal = terrain::normalize(cross);
         let stool_seat = model == 10089 && positions.iter().all(|position| position[2] >= 55. * sy);
-        let texture = if stool_seat {
+        let cabinet_pane = glass == Some(true) && face.texture.is_none();
+        let texture = if cabinet_pane {
+            Some(158)
+        } else if stool_seat {
             Some(73)
-        } else if matches!(model, 25171 | 41755) && face.texture == Some(132) {
+        } else if (model == 25171 && face.texture == Some(132))
+            || (model == 41755 && face.texture == Some(225))
+        {
             // This plane uses the native face colors to draw the picture over a wood texture.
             None
         } else {
@@ -431,6 +445,8 @@ fn geometry(
             let point = native_point(native_index);
             let uv = if texture.is_none() {
                 palette_uv
+            } else if cabinet_pane {
+                planar_uv(point, native_normal)
             } else if stool_seat && normal[2].abs() > 0.25 {
                 let [east, _, north] = point;
                 let [[min_east, max_east], [min_north, max_north]] = top_bounds;
@@ -619,14 +635,37 @@ pub(crate) fn write(
                 fs::create_dir_all(&materials)?;
                 super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
                 let mut names = Vec::new();
-                let mut animation = None;
+                let collision_geometry = config.collision_textures.as_ref().map(|textures| {
+                    triangles
+                        .iter()
+                        .filter(|triangle| {
+                            bindings
+                                .get(triangle.material)
+                                .and_then(|binding| binding.texture)
+                                .is_some_and(|id| textures.contains(&id))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                let mut animated_materials = Vec::new();
+                let effect = match model_id {
+                    24520 => Some(EffectMotion::Jet),
+                    24521 => Some(EffectMotion::Spray),
+                    2255 | 36492 | 38150 => Some(EffectMotion::Flame),
+                    _ => None,
+                };
                 for (index, (binding, face_colors)) in bindings.into_iter().zip(colors).enumerate()
                 {
                     let texture = binding.texture;
-                    if model_id == 24521
-                        || (matches!(model_id, 36492 | 38150) && texture == Some(111))
-                    {
-                        animation = Some((model_id == 24521, index));
+                    let animated = matches!(
+                        (model_id, texture),
+                        (24520, Some(451))
+                            | (24521, _)
+                            | (2255, Some(110))
+                            | (36492 | 38150, Some(111))
+                    );
+                    if animated {
+                        animated_materials.push(index);
                     }
                     let uses_palette = texture.is_none();
                     let available = texture.filter(|&id| {
@@ -680,11 +719,7 @@ pub(crate) fn write(
                         && image.is_some_and(|rendered| {
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
                         });
-                    let opacity = if glass == Some(true) {
-                        0.14
-                    } else {
-                        f32::from(255_u8.saturating_sub(binding.transparency)) / 255.
-                    };
+                    let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
                     let is_sunray = matches!(model_id, 36742 | 36743);
                     let sunray_effect;
                     let effects = match (model_id, texture) {
@@ -705,6 +740,9 @@ pub(crate) fn write(
                     };
                     let cutout = if model_id == 11549 {
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
+                    } else if matches!((model_id, texture), (2255, Some(110))) {
+                        "\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"0.8\"\n"
+                            .to_owned()
                     } else if model_id == 24521 {
                         String::new()
                     } else if binding.transparency != 0 {
@@ -719,9 +757,9 @@ pub(crate) fn write(
                     } else {
                         String::new()
                     };
-                    let shader = if glass == Some(true)
-                        || model_id == 11549
+                    let shader = if model_id == 11549
                         || model_id == 24521
+                        || (animated && matches!(model_id, 2255 | 36492 | 38150))
                         || is_sunray
                         || (model_id == 38150 && texture == Some(110))
                     {
@@ -741,6 +779,7 @@ pub(crate) fn write(
                 }
                 dmx::write_scenery(
                     &triangles,
+                    collision_geometry.as_deref().unwrap_or(&triangles),
                     &names,
                     &source_dir,
                     &path,
@@ -760,7 +799,9 @@ pub(crate) fn write(
                         config.complexity
                     },
                     config.max_pieces,
-                    animation,
+                    effect
+                        .filter(|_| !animated_materials.is_empty())
+                        .map(|motion| (motion, animated_materials.as_slice())),
                     config.profile.map(|profile| (profile, variant.mirror)),
                     max_triangles,
                 )?;
@@ -768,6 +809,11 @@ pub(crate) fn write(
                     model: format!("models/garryscape/{path}/{stem}.mdl"),
                     surface_prop: surface.to_owned(),
                     solid: part_solid,
+                    render_alpha: if glass == Some(true) {
+                        config.glass_alpha
+                    } else {
+                        None
+                    },
                     source,
                     materials: asset_materials,
                     textures: asset_textures,
@@ -819,6 +865,7 @@ fn add_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
             yaw: instance.yaw,
             slope: instance.slope,
             solid: asset.solid,
+            render_alpha: asset.render_alpha,
         });
     }
     export.materials.extend(asset.materials.iter().cloned());
