@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One nonsolid scenery model per region.
-use super::dmx::EffectMotion;
+use super::dmx::{EffectMotion, EFFECT_SEQUENCE};
 use crate::{region::Triangle, scenery::Placement};
 use anyhow::Result;
 use core::{fmt::Write as _, num::NonZeroUsize};
@@ -239,7 +239,7 @@ impl Batch {
             }
             motion.push_str("end\n");
             fs::write(source.join("effect.smd"), motion)?;
-            qc.push_str("$sequence idle \"effect.smd\" fps 24 loop ACT_IDLE 1\n");
+            qc.push_str(EFFECT_SEQUENCE);
         }
         fs::write(source.join("model.qc"), qc)?;
         Ok(Some(outputs))

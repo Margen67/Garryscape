@@ -437,7 +437,20 @@ def validate(root: str | Path) -> None:
                 assert len(vertices) <= 16 * budget
                 assert len(faces) <= 28 * budget
         if compiled:
-            assert (model_game / path).is_file()
+            model_path = model_game / path
+            assert model_path.is_file()
+            if (source / "effect.smd").is_file():
+                # The moving bones may animate, but the Source-space root must stay at rest.
+                data = model_path.read_bytes()
+                (animation,) = struct.unpack_from("<I", data, 184)
+                block, offset = struct.unpack_from("<II", data, animation + 52)
+                assert block == 0
+                assert offset > 0
+                record = animation + offset
+                while record:
+                    bone, flags, step = struct.unpack_from("<BBH", data, record)
+                    assert bone != 0 or flags == 0, f"{path} animates its scenery root"
+                    record = record + step if step else 0
             phy = model_game / path.with_suffix(".phy")
             assert phy.is_file() == model["solid"]
             if model["solid"]:

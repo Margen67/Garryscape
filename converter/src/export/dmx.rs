@@ -820,6 +820,10 @@ impl EffectMotion {
     }
 }
 
+/// Cancel the compiler's default root yaw for SMDs already in Source model space.
+pub(super) const EFFECT_SEQUENCE: &str =
+    "$sequence idle \"effect.smd\" rotate -90 fps 24 loop ACT_IDLE 1\n";
+
 /// Bake a looping two-bone Source animation for the moving part of an effect.
 #[allow(
     clippy::float_arithmetic,
@@ -868,7 +872,8 @@ fn write_effect_animation(
     }
     motion.push_str("end\n");
     fs::write(source.join("effect.smd"), motion)?;
-    qc.push_str("$body scenery_0 \"reference_0.smd\"\n$sequence idle \"effect.smd\" fps 24 loop ACT_IDLE 1\n");
+    qc.push_str("$body scenery_0 \"reference_0.smd\"\n");
+    qc.push_str(EFFECT_SEQUENCE);
     Ok(())
 }
 
