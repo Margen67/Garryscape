@@ -225,33 +225,40 @@ try {
         $helperSource = Join-Path $PSScriptRoot 'tools/hlsl_compile.rs'
         $helperDirectory = Join-Path $Output 'tools'
         [void][IO.Directory]::CreateDirectory($helperDirectory)
-        $helper = Join-Path $helperDirectory 'hlsl_compile.exe'
-        $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
-        foreach ($stage in 'vs', 'ps') {
-            $hlsl = Join-Path $shaderSource "water_$stage.hlsl"
-            $vcs = Join-Path $shaderDirectory "garryscape_water_${stage}30.vcs"
-            $shader = Get-Item -LiteralPath $vcs -ErrorAction SilentlyContinue
-            if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item -LiteralPath $hlsl).LastWriteTimeUtc -or
-                $shader.LastWriteTimeUtc -lt $helperModified) {
-                if (![IO.File]::Exists($helper) -or
-                    (Get-Item -LiteralPath $helper).LastWriteTimeUtc -lt $helperModified) {
-                    $rustc = Get-Command rustc -CommandType Application -TotalCount 1
-                    Push-Location -LiteralPath $PSScriptRoot
-                    try {
-                        $helperFlags = @(
-                            '--edition', '2024', '-D', 'warnings', '-C', 'target-cpu=native', '-C', 'opt-level=3'
-                            '-C', 'codegen-units=1', '-C', 'lto', '-C', 'panic=abort', '-C', 'strip=symbols'
-                        )
-                        & $rustc.Source @helperFlags $helperSource -o $helper
-                        if ($LASTEXITCODE -ne 0) { throw "Shader compiler helper build failed (exit $LASTEXITCODE)." }
+        $shaderLock = Lock-ModelLibrary (Join-Path $helperDirectory 'compile.lock')
+        try {
+            $helper = Join-Path $helperDirectory 'hlsl_compile.exe'
+            $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
+            foreach ($stage in 'vs', 'ps') {
+                $hlsl = Join-Path $shaderSource "water_$stage.hlsl"
+                $vcs = Join-Path $shaderDirectory "garryscape_water_${stage}30.vcs"
+                $shader = Get-Item -LiteralPath $vcs -ErrorAction SilentlyContinue
+                if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item -LiteralPath $hlsl).LastWriteTimeUtc -or
+                    $shader.LastWriteTimeUtc -lt $helperModified) {
+                    if (![IO.File]::Exists($helper) -or
+                        (Get-Item -LiteralPath $helper).LastWriteTimeUtc -lt $helperModified) {
+                        $rustc = Get-Command rustc -CommandType Application -TotalCount 1
+                        Push-Location -LiteralPath $PSScriptRoot
+                        try {
+                            $helperFlags = @(
+                                '--edition', '2024', '-D', 'warnings'
+                                '-C', 'target-cpu=native', '-C', 'opt-level=3'
+                                '-C', 'codegen-units=1', '-C', 'lto', '-C', 'panic=abort', '-C', 'strip=symbols'
+                            )
+                            & $rustc.Source @helperFlags $helperSource -o $helper
+                            if ($LASTEXITCODE -ne 0) {
+                                throw "Shader compiler helper build failed (exit $LASTEXITCODE)."
+                            }
+                        }
+                        finally { Pop-Location }
                     }
-                    finally { Pop-Location }
+                    & $helper $hlsl "${stage}_3_0" $shaderSource --vcs $vcs
+                    if ($LASTEXITCODE -ne 0) { throw "HD water shader compilation failed for $hlsl." }
                 }
-                & $helper $hlsl "${stage}_3_0" $shaderSource --vcs $vcs
-                if ($LASTEXITCODE -ne 0) { throw "HD water shader compilation failed for $hlsl." }
+                $shaderFiles += $vcs
             }
-            $shaderFiles += $vcs
         }
+        finally { $shaderLock.Dispose() }
     }
     $models = @($manifest.models)
     if ($manifest.scenery -and $manifest.scenery.models) {
