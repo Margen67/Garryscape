@@ -159,6 +159,7 @@ jobs:
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@main
         with:
+          rust-version: nightly-2026-11-19
           manifest-path: converter/Cargo.toml
           arguments: --locked --config deny.toml
 

@@ -262,13 +262,13 @@ def validate(root: str | Path) -> None:
             ids.update(group)
         qc = (source / "model.qc").read_text()
         assert f"$surfaceprop {prop}\n" in qc
-        undersides = sorted(source.glob("underside_*.dmx"))
-        for underside in undersides:
-            group, _, faces = parse_dmx(underside, max_triangles)
+        underside_paths = sorted(source.glob("underside_*.dmx"))
+        for underside_path in underside_paths:
+            group, _, faces = parse_dmx(underside_path, max_triangles)
             assert faces
             assert not ids.intersection(group)
             ids.update(group)
-        assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(undersides)
+        assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(underside_paths)
         mdl = root / "game" / model["model"]
         physics = mdl.with_suffix(".phy")
         if prop == "water":
