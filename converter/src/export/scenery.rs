@@ -5,7 +5,7 @@ use crate::{
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
-    scenery::Placement,
+    scenery::{model_collision, CollisionComplexity, ModelCollision, Placement},
     terrain,
     textures::{Texture, Textures},
 };
@@ -289,6 +289,21 @@ fn geometry(
                 .map_or(point, |contour| conform(point, contour, scale * 0.5))
         })
         .collect();
+    let pane_axis = usize::from(model == 11208);
+    let pane_bounds: Vec<_> = mesh
+        .faces
+        .iter()
+        .filter(|face| glass == Some(false) && face.transparency != 0)
+        .map(|face| {
+            let [first, second, third] = face.indices.map(|index| points[index]);
+            array::from_fn::<_, 3, _>(|axis| {
+                [
+                    first[axis].min(second[axis]).min(third[axis]),
+                    first[axis].max(second[axis]).max(third[axis]),
+                ]
+            })
+        })
+        .collect();
     let mut top_bounds = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
     if model == 10089 {
         for &[east, _, north] in &mesh.vertices {
@@ -309,17 +324,42 @@ fn geometry(
         if variant.mirror {
             order.swap(1, 2);
         }
-        let positions = order.map(|index| points[index]);
+        let mut positions = order.map(|index| points[index]);
+        if pane_bounds.iter().any(|bounds| {
+            positions.iter().all(|point| {
+                point
+                    .iter()
+                    .zip(bounds)
+                    .all(|(value, &[low, high])| *value >= low - 0.01 && *value <= high + 0.01)
+            })
+        }) {
+            continue;
+        }
+        if glass == Some(true) {
+            // Bias the panes away from coplanar frame trim.
+            for pos in &mut positions {
+                let bias = if model == 11208 {
+                    pos[pane_axis].signum()
+                } else {
+                    1.
+                };
+                pos[pane_axis] += bias * 0.15;
+            }
+        }
         let cross = face_normal(positions);
         if cross.iter().all(|value| value.abs() < 0.0001) {
             continue;
         }
         let normal = terrain::normalize(cross);
-        let texture = face
-            .texture
-            .map(|id| variant.textures.get(&id).copied().unwrap_or(id));
+        let texture = if model == 25171 && face.texture == Some(132) {
+            // This plane uses the native face colors to draw the picture over a wood texture.
+            None
+        } else {
+            face.texture
+                .map(|id| variant.textures.get(&id).copied().unwrap_or(id))
+        };
         // The named assets contain underside cards used by the cache renderer.
-        if matches!(model, 1637 | 5528 | 8040 | 36768) && normal[2] < -0.999 {
+        if matches!(model, 1570 | 1637 | 5528 | 8040 | 8157 | 36768) && normal[2] < -0.999 {
             continue;
         }
         let color = variant
@@ -416,8 +456,8 @@ pub(crate) fn write(
 
     placements: Vec<Placement>,
 ) -> Result<Export> {
-    let model_surfaces: BTreeMap<u16, Option<String>> =
-        serde_json::from_str(include_str!("../../../collision/models.json"))?;
+    let model_surfaces = model_collision()?;
+    let default_collision = ModelCollision::default();
     let texture_surfaces: BTreeMap<u16, String> =
         serde_json::from_str(include_str!("../../../collision/textures.json"))?;
     let cache_key = format!("{fingerprint:08x}");
@@ -455,17 +495,21 @@ pub(crate) fn write(
     let mut unavailable = BTreeSet::new();
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
+        let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
         let mut mesh_cache = None;
         for ((variant, solid), instances) in variants {
-            let parts: &[Option<bool>] = if matches!(model_id, 11208 | 35487) {
+            let parts: &[Option<bool>] = if config.surfaceprop.iter().any(|prop| prop == "glass")
+                && config.surfaceprop.len() == 2
+            {
                 &[Some(false), Some(true)]
             } else {
                 &[None]
             };
             for &glass in parts {
-                let part_solid = glass.is_some() || solid;
+                let collision_enabled =
+                    solid && !config.surfaceprop.iter().any(|prop| prop == "water");
                 let variant_key =
-                    crc32fast::hash(&serde_json::to_vec(&(&variant, part_solid, glass))?);
+                    crc32fast::hash(&serde_json::to_vec(&(&variant, collision_enabled, glass))?);
                 let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
@@ -505,16 +549,18 @@ pub(crate) fn write(
                     .then(|| single_texture.first())
                     .flatten()
                     .and_then(|id| texture_surfaces.get(id));
-                let native_surface = model_surfaces
-                    .get(&model_id)
-                    .and_then(Option::as_ref)
+                let native_surface = config
+                    .surfaceprop
+                    .first()
                     .or(fallback)
                     .map_or("concrete", String::as_str);
-                let surface = match glass {
-                    Some(true) => "glass",
-                    Some(false) => "wood",
-                    None if part_solid => native_surface,
-                    None => "none",
+                let part_solid = collision_enabled && native_surface != "water";
+                let surface = if !part_solid {
+                    "none"
+                } else if glass == Some(true) {
+                    "glass"
+                } else {
+                    native_surface
                 };
                 ensure!(
                     !surface.is_empty()
@@ -598,8 +644,38 @@ pub(crate) fn write(
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
                         });
                     let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
+                    let is_sunray = matches!(model_id, 36742 | 36743);
+                    let sunray_effect;
+                    let effects = match (model_id, texture) {
+                        (36742 | 36743, _) => {
+                            let minimum = opacity * 0.65;
+                            sunray_effect = format!(
+                                r#"
+    "$nocull" "1"
+    "Proxies" {{ "Sine" {{ "sinePeriod" "4.5" "sineMin" "{minimum}" "sineMax" "{opacity}" "resultVar" "$alpha" }} }}
+"#
+                            );
+                            &sunray_effect
+                        }
+                        (24521, _) => {
+                            r#" "$translucent" "1"
+    "$alpha" "0.65"
+    "Proxies" { "TextureScroll" { "textureScrollVar" "$basetexturetransform" "textureScrollRate" "0.55" "textureScrollAngle" "270" } }
+"#
+                        }
+                        (38150, Some(110)) => {
+                            r#" "$additive" "1"
+    "Proxies" { "Sine" { "sinePeriod" "0.23" "sineMin" "0.55" "sineMax" "1" "resultVar" "$alpha" } }
+"#
+                        }
+                        (25171, _) => "\"$nocull\" \"1\"\n",
+                        _ if glass == Some(true) => "\"$nocull\" \"1\"\n",
+                        _ => "",
+                    };
                     let cutout = if model_id == 11549 {
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
+                    } else if model_id == 24521 {
+                        String::new()
                     } else if binding.transparency != 0 {
                         format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if alpha {
@@ -612,14 +688,18 @@ pub(crate) fn write(
                     } else {
                         String::new()
                     };
-                    let shader = if model_id == 11549 {
+                    let shader = if model_id == 11549
+                        || model_id == 24521
+                        || is_sunray
+                        || (model_id == 38150 && texture == Some(110))
+                    {
                         "UnlitGeneric"
                     } else {
                         "VertexLitGeneric"
                     };
                     let material_surface = if part_solid { surface } else { "default" };
                     fs::write(materials.join(format!("{name}.vmt")),
-                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{material_surface}\"\n{cutout}{color}}}\n"))?;
+                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{material_surface}\"\n{cutout}{color}{effects}}}\n"))?;
                     asset_materials.push(format!("{material_root}/{name}.vmt"));
                     names.push(name);
                 }
@@ -631,8 +711,12 @@ pub(crate) fn write(
                     &stem,
                     if part_solid { surface } else { "default" },
                     part_solid,
-                    matches!(model_id, 36515 | 36517 | 36520),
-                    glass == Some(false) || (glass == Some(true) && model_id == 35487),
+                    if glass == Some(true) && model_id == 11208 {
+                        CollisionComplexity::Auto
+                    } else {
+                        config.complexity
+                    },
+                    config.max_pieces,
                     max_triangles,
                 )?;
                 let asset = Asset {

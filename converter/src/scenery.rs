@@ -11,7 +11,45 @@ use crate::{
     xtea,
 };
 use anyhow::{bail, ensure, Context as _, Result};
+use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
+
+/// Shape used to generate baked scenery collision.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CollisionComplexity {
+    /// Choose a box or single convex hull from the model geometry.
+    #[default]
+    Auto,
+    /// Use an axis-aligned box in model space.
+    Box,
+    /// Use solid slabs for merged walkable treads.
+    Treads,
+    /// Use a thin solid slab for each model face.
+    Panels,
+}
+
+/// Optional collision and surface overrides for one cache model.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ModelCollision {
+    /// Surface properties for the model and any separate glass panes.
+    pub surfaceprop: Vec<String>,
+    /// Override the cache location clipping flag.
+    pub solid: Option<bool>,
+    /// Override the automatic collision shape.
+    #[serde(default)]
+    pub complexity: CollisionComplexity,
+    /// Override the maximum number of convex pieces in a compound model.
+    pub max_pieces: Option<usize>,
+}
+
+/// Read the shared model collision configuration.
+pub(crate) fn model_collision() -> Result<BTreeMap<u16, ModelCollision>> {
+    Ok(serde_json::from_str(include_str!(
+        "../../collision/models.json"
+    ))?)
+}
 
 // Reference: RT4 LocType and 2009Scape LandscapeParser.
 #[derive(Clone)]
@@ -47,6 +85,8 @@ struct Definition {
     size: [i32; 2],
     /// Movement clipping mode.
     clip: u8,
+    /// How far shape-five decorations project inward from this wall.
+    wall_displacement: u8,
     /// Whether ground decoration follows the terrain.
     align_ground: bool,
     /// Whether clipping is disabled independently of shape.
@@ -71,6 +111,7 @@ impl Default for Definition {
             models: Vec::new(),
             size: [1; 2],
             clip: 2,
+            wall_displacement: 16,
             align_ground: false,
             force_no_clip: false,
             mirror: false,
@@ -115,7 +156,8 @@ fn definition(data: &[u8]) -> Result<Definition> {
             27 => result.clip = 1,
             21 => result.align_ground = true,
             18 | 22 | 23 | 64 | 73 | 82 | 88..=91 | 94..=97 => {}
-            19 | 28 | 29 | 39 | 69 | 75 | 81 | 101 => {
+            28 => result.wall_displacement = reader.u8()?,
+            19 | 29 | 39 | 69 | 75 | 81 | 101 => {
                 let _: u8 = reader.u8()?;
             }
             24 | 60 | 68 | 93 | 102 => {
@@ -325,11 +367,21 @@ pub(crate) fn load(
     scale: f32,
     map: Vec<Locations>,
 ) -> Result<Vec<Placement>> {
-    let collision: BTreeMap<u16, bool> =
-        serde_json::from_str(include_str!("../../collision/model-solidity.json"))?;
+    let collision = model_collision()?;
     let mut result = Vec::new();
-    for location in map {
-        let def = load_definition(cache, location.id)?;
+    let definitions = map
+        .iter()
+        .map(|location| load_definition(cache, location.id))
+        .collect::<Result<Vec<_>>>()?;
+    let mut wall_displacements = BTreeMap::new();
+    for (location, def) in map.iter().zip(&definitions) {
+        for &(tile, code) in &location.tiles {
+            if code >> 2 <= 3 {
+                let _: Option<u8> = wall_displacements.insert(tile, def.wall_displacement);
+            }
+        }
+    }
+    for (location, def) in map.into_iter().zip(definitions) {
         for (tile, code) in location.tiles {
             let plane = tile >> 12;
             let x = i32::try_from((tile >> 6) & 63)?;
@@ -422,6 +474,17 @@ pub(crate) fn load(
                         [0.; 2]
                     };
                     let mut model_position = position;
+                    if shape == 5 || (shape == 4 && matches!(model, 25171 | 25172 | 15265)) {
+                        // Model-space +X points away from the wall for wall decorations.
+                        let (sin, cos) = (yaw as f32).to_radians().sin_cos();
+                        let displacement = if shape == 5 {
+                            f32::from(wall_displacements.get(&tile).copied().unwrap_or(16))
+                        } else {
+                            8.
+                        } * unit;
+                        model_position[0] = sin.mul_add(-displacement, model_position[0]);
+                        model_position[1] = cos.mul_add(displacement, model_position[1]);
+                    }
                     if matches!(shape, 6..=8) {
                         let [dx, dz] = match quadrant & 3 {
                             0 => [45, -45],
@@ -440,7 +503,10 @@ pub(crate) fn load(
                         yaw,
                         slope,
                         contour,
-                        solid: collision.get(&model).copied().unwrap_or(solid),
+                        solid: collision
+                            .get(&model)
+                            .and_then(|config| config.solid)
+                            .unwrap_or(solid),
                         scale: model_scale,
                         mirror,
                         colors: def.colors.clone(),

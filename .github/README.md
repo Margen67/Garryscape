@@ -166,8 +166,7 @@ Plaintext landscapes need no key file. Missing or mismatched keys
 are reported with the region and JS5 group ID.
 Non-blocking instances are spawned without collision. Small, thick blocking
 models use a baked convex hull around the source geometry. Larger or thin
-pieces keep the inexpensive box proxy. Model-specific clipping overrides live
-in `collision/model-solidity.json`.
+pieces keep the inexpensive box proxy.
 
 Set `garryscape_preview_model` to a model ID or its full installed path before
 loading `garryscape` to inspect it by itself. The camera starts in noclip facing
@@ -179,10 +178,17 @@ Bank booth glass and frames export as separate models with their own materials
 and baked collision. Staircase treads use separate baked convex hulls.
 Models share cache-ID VTFs with the terrain wherever they use the same texture.
 
-Edit [collision/models.json](../collision/models.json) to override a model's
-surface property. A null entry permits a single native texture's property
-from [collision/textures.json](../collision/textures.json), followed by the
-concrete fallback. These tables affect the offline build.
+Edit [collision/models.json](../collision/models.json) to control baked scenery
+collision. Each entry has a `surfaceprop` array. An empty array falls back to
+the model's single native texture in [collision/textures.json](../collision/textures.json)
+or to concrete. A two-part glass asset lists its frame surface first and glass
+second. A `water` surface or `"solid": false` disables collision.
+Omit `solid` to use the cache's clipping flag.
+
+Omit `complexity` for automatic collision. Use `box`, `treads`, or `panels`
+to select a model-space box, merged walkable treads, or individual thin face
+slabs. The optional `maxPieces` sets a convex-piece budget for compound
+collision. Exceeding it fails conversion. The global DMX and PHY limits still apply.
 
 The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately. Right-clicking either prints its model path to the

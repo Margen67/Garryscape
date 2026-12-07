@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source model-1/keyvalues2 DMX, one mesh per input. Several QC bodies still
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
-use crate::region::{Triangle, Vertex};
+use crate::{
+    region::{Triangle, Vertex},
+    scenery::CollisionComplexity,
+};
 use anyhow::Result;
 use core::{fmt::Write as _, num::NonZeroUsize};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -435,8 +438,8 @@ pub(super) fn write_scenery(
     stem: &str,
     surface: &str,
     solid: bool,
-    stepped: bool,
-    panels: bool,
+    complexity: CollisionComplexity,
+    max_pieces: Option<usize>,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
@@ -451,7 +454,9 @@ pub(super) fn write_scenery(
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     if solid {
-        let treads = if stepped {
+        let panels = complexity == CollisionComplexity::Panels;
+        let limit = max_pieces.unwrap_or(if panels { 320 } else { 64 });
+        let treads = if complexity == CollisionComplexity::Treads {
             let walkable: Vec<_> = triangles
                 .iter()
                 .filter(|face| face.vertices[0].normal[2] > 0.9)
@@ -461,8 +466,18 @@ pub(super) fn write_scenery(
         } else {
             Vec::new()
         };
-        let stepped_collision = !treads.is_empty() && treads.len() <= 64;
+        anyhow::ensure!(
+            treads.len() <= limit,
+            "Model {path}/{stem} needs {} collision pieces, over its budget of {limit}",
+            treads.len()
+        );
+        let stepped_collision = !treads.is_empty();
         if panels {
+            anyhow::ensure!(
+                triangles.len() <= limit,
+                "Model {path}/{stem} needs {} collision pieces, over its budget of {limit}",
+                triangles.len()
+            );
             let (body, counts) = panel_collision(triangles);
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
@@ -470,7 +485,7 @@ pub(super) fn write_scenery(
             let (body, counts) = collision_body(&[], &treads);
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
-        } else if use_scenery_hull(triangles) {
+        } else if complexity == CollisionComplexity::Auto && use_scenery_hull(triangles) {
             // StudioMDL builds one convex hull around the model's own points.
             let vertices = triangles.len().saturating_mul(3);
             super::collision::CollisionCounts {
@@ -538,10 +553,11 @@ pub(super) fn write_scenery(
                 mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
             )?;
         }
-        if panels {
-            qc.push_str("$collisionmodel \"collision.dmx\" { $concave $maxconvexpieces 320 }\n");
-        } else if stepped_collision {
-            qc.push_str("$collisionmodel \"collision.dmx\" { $concave $maxconvexpieces 64 }\n");
+        if panels || stepped_collision {
+            writeln!(
+                qc,
+                "$collisionmodel \"collision.dmx\" {{ $concave $maxconvexpieces {limit} }}"
+            )?;
         } else {
             qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
         }
@@ -551,6 +567,10 @@ pub(super) fn write_scenery(
 }
 
 /// Write DMX mesh bodies and the QC that compiles them into one model.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "reverse normals for visible ceiling undersides"
+)]
 pub(super) fn write(
     triangles: &[Triangle],
     source: &Path,
@@ -559,6 +579,20 @@ pub(super) fn write(
     max_triangles: NonZeroUsize,
 ) -> Result<super::collision::CollisionCounts> {
     let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n$surfaceprop {surface_prop}\n");
+    let mut underside = Vec::new();
+    underside.extend(
+        triangles
+            .iter()
+            .filter(|triangle| triangle.overhead)
+            .cloned()
+            .map(|mut triangle| {
+                triangle.vertices.swap(1, 2);
+                for vertex in &mut triangle.vertices {
+                    vertex.normal = vertex.normal.map(|axis| -axis);
+                }
+                triangle
+            }),
+    );
     let bodies = triangles.chunks(max_triangles.get());
     let body_count = bodies.len();
     for (i, chunk) in bodies.enumerate() {
@@ -566,6 +600,14 @@ pub(super) fn write(
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+    for (index, chunk) in underside.chunks(max_triangles.get()).enumerate() {
+        let body_index = body_count.saturating_add(index);
+        fs::write(
+            source.join(format!("underside_{index}.dmx")),
+            body(chunk, body_index),
+        )?;
+        writeln!(qc, "$body underside_{index} \"underside_{index}.dmx\"")?;
+    }
     let mut counts = super::collision::CollisionCounts::default();
     if surface_prop != "water" {
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
