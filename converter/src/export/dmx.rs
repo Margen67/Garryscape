@@ -641,7 +641,7 @@ fn profile_collision(
             if !start.is_finite() || finish - start < 0.05 {
                 continue;
             }
-            let back = far_edge.max(front + 0.75);
+            let back = far_edge.max(front + 1.5);
             let [start_z, finish_z] = [start, finish].map(|edge| {
                 profile_bounds(
                     cell.iter()
@@ -649,10 +649,13 @@ fn profile_collision(
                         .filter(|point| (point[0] - edge).abs() < 0.01),
                 )[2]
             });
-            let [low_start, min_top_start] = start_z;
-            let [low_finish, min_top_finish] = finish_z;
-            let high_start = min_top_start.max(low_start + 0.75);
-            let high_finish = min_top_finish.max(low_finish + 0.75);
+            let [bottom_start, high_start] = start_z;
+            let [bottom_finish, high_finish] = finish_z;
+            // Allow for steep slopes when measuring the thickness normal to the top.
+            let slope = (high_finish - high_start) / (finish - start);
+            let minimum_depth = slope.hypot(1.) * 1.25;
+            let low_start = bottom_start.min(high_start - minimum_depth);
+            let low_finish = bottom_finish.min(high_finish - minimum_depth);
             let base = vertices.len();
             vertices.extend(
                 [
