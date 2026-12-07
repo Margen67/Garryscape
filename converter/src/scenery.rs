@@ -11,6 +11,7 @@ use crate::{
     xtea,
 };
 use anyhow::{bail, ensure, Context as _, Result};
+use core::num::NonZeroUsize;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -25,10 +26,41 @@ pub(crate) enum CollisionComplexity {
     Box,
     /// Use solid slabs for merged walkable treads.
     Treads,
+    /// Use only level tread faces and omit narrow trim.
+    LevelTreads,
+    /// Fit a few convex prisms to the outline of a wall or support.
+    Profile,
     /// Use a thin solid slab for each model face.
     Panels,
     /// Merge neighboring faces into convex slabs.
     Shell,
+}
+
+/// Longitudinal direction for a coarse collision profile in model space.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProfileAxis {
+    /// Eastward along local X.
+    #[default]
+    East,
+    /// Along the positive X/Y diagonal.
+    Diagonal,
+    /// Along the positive X / negative Y diagonal.
+    ReverseDiagonal,
+}
+
+/// Dimensions and subdivisions of a coarse collision profile.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CollisionProfile {
+    /// Direction in which to subdivide the input mesh.
+    #[serde(default)]
+    pub axis: ProfileAxis,
+    /// Longitudinal subdivisions.
+    pub sections: NonZeroUsize,
+    /// Separate the near facade from supports behind it.
+    #[serde(default)]
+    pub split_facade: bool,
 }
 
 /// Optional collision and surface overrides for one cache model.
@@ -44,6 +76,11 @@ pub(crate) struct ModelCollision {
     pub complexity: CollisionComplexity,
     /// Override the maximum number of convex pieces in a compound model.
     pub max_pieces: Option<usize>,
+    /// Optional coarse hull profile for walls and supports.
+    pub profile: Option<CollisionProfile>,
+    /// Apply cache terrain contours to scenery that needs baked vertex heights.
+    #[serde(default)]
+    pub ground_contour: bool,
 }
 
 /// Read the shared model collision configuration.
@@ -441,7 +478,10 @@ pub(crate) fn load(
                     if quadrant & 1 != 0 {
                         model_scale.swap(0, 2);
                     }
-                    let contour = (def.align_ground && matches!(model, 36527 | 36536))
+                    let baked_contour = collision
+                        .get(&model)
+                        .is_some_and(|config| config.ground_contour);
+                    let contour = (def.align_ground && baked_contour)
                         .then(|| {
                             let heights = [
                                 world.tile(plane, x, y).height,
@@ -452,7 +492,7 @@ pub(crate) fn load(
                             (heights.map(|height| height + ground), yaw.rem_euclid(360))
                         })
                         .filter(|contour| contour.0 != [0; 4]);
-                    let slope = if shape == 22 && def.align_ground && model != 36527 {
+                    let slope = if shape == 22 && def.align_ground && !baked_contour {
                         let gradient_x = (world.tile(plane, x, y + 1).height
                             - world.tile(plane, x, y).height)
                             as f32

@@ -185,10 +185,12 @@ or to concrete. A two-part glass asset lists its frame surface first and glass
 second. A `water` surface or `"solid": false` disables collision.
 Omit `solid` to use the cache's clipping flag.
 
-Omit `complexity` for automatic collision. Use `box`, `treads`, `shell`, or `panels`
-to select a model-space box, merged walkable treads, merged face slabs, or individual thin face
-slabs. The optional `maxPieces` sets a convex-piece budget for compound
-collision. Exceeding it fails conversion. The global DMX and PHY limits still apply.
+Omit `complexity` for automatic collision. Options include `box`, `treads`,
+`leveltreads`, `profile`, `shell`, and `panels`. A collision `profile`
+uses a few prisms fitted to the model's outline. Set `sections` to control
+subdivision, `axis` to follow a diagonal wall, or `splitFacade` to fit the
+front and back of a support independently. The optional `maxPieces` limits
+the hull count. The global DMX and PHY limits still apply.
 
 The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately and selects the HD tan, black, or disabled skybox. Right-clicking either prints its model path to the

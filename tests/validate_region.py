@@ -407,6 +407,9 @@ def validate(root: str | Path) -> None:
     model_game = model_library / scenery["cache"] / "game"
     model_textures = model_game / f"materials/garryscape/{namespace}"
     scenery_models = {model["model"]: model for model in scenery["models"]}
+    collision_models = json.loads(
+        (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()
+    )
     assert len(scenery_models) == len(scenery["models"])
     for placement in scenery["placements"]:
         assert placement["model"] in scenery_models
@@ -428,6 +431,11 @@ def validate(root: str | Path) -> None:
             _, vertices, faces = parse_dmx(source / "collision.dmx", 10_000)
             assert len(vertices) <= 20_000
             assert len(faces) <= 10_000
+            config = collision_models.get(path.parent.name, {})
+            if config.get("complexity") == "profile":
+                budget = config["maxPieces"]
+                assert len(vertices) <= 8 * budget
+                assert len(faces) <= 12 * budget
         if compiled:
             assert (model_game / path).is_file()
             phy = model_game / path.with_suffix(".phy")
@@ -439,9 +447,6 @@ def validate(root: str | Path) -> None:
     for path in scenery["materials"]:
         assert (model_game / path).is_file()
     if region == "50_50":
-        collision_models = json.loads(
-            (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()
-        )
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
         assert any(not placement["solid"] for placement in scenery["placements"])

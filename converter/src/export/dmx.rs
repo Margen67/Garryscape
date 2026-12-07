@@ -3,10 +3,15 @@
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
 use crate::{
     region::{Triangle, Vertex},
-    scenery::CollisionComplexity,
+    scenery::{CollisionComplexity, CollisionProfile, ProfileAxis},
 };
 use anyhow::Result;
-use core::{f32::consts::TAU, fmt::Write as _, num::NonZeroUsize};
+use core::{
+    array,
+    f32::consts::{FRAC_1_SQRT_2, TAU},
+    fmt::Write as _,
+    num::NonZeroUsize,
+};
 use std::{collections::BTreeMap, fs, path::Path};
 /// Lowest allowed triangle count per DMX body.
 pub(crate) const MIN_TRIANGLES: usize = 2400;
@@ -504,6 +509,203 @@ fn panel_collision(
     )
 }
 
+/// Clip a polygon to the requested half of an axis-aligned plane.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::suboptimal_flops,
+    reason = "interpolate clipped mesh edges in profile space"
+)]
+fn clip_profile(polygon: &[[f32; 3]], axis: usize, limit: f32, lower: bool) -> Vec<[f32; 3]> {
+    let inside = |point: [f32; 3]| {
+        if lower {
+            point[axis] >= limit
+        } else {
+            point[axis] <= limit
+        }
+    };
+    let mut clipped = Vec::new();
+    for (&first, &second) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        if inside(first) {
+            clipped.push(first);
+        }
+        if inside(first) != inside(second) {
+            let fraction = (limit - first[axis]) / (second[axis] - first[axis]);
+            let mut point = array::from_fn(|index| {
+                fraction.mul_add(second[index] - first[index], first[index])
+            });
+            point[axis] = limit;
+            clipped.push(point);
+        }
+    }
+    clipped
+}
+
+/// Find coordinate bounds for the retained section of the render mesh.
+fn profile_bounds(points: impl Iterator<Item = [f32; 3]>) -> [[f32; 2]; 3] {
+    points.fold(
+        [[f32::INFINITY, f32::NEG_INFINITY]; 3],
+        |mut bounds, point| {
+            for (range, coordinate) in bounds.iter_mut().zip(point) {
+                let [low, high] = *range;
+                *range = [low.min(coordinate), high.max(coordinate)];
+            }
+            bounds
+        },
+    )
+}
+
+/// Fit at most one eight-vertex prism to each coarse segment of a wall or support.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::min_ident_chars,
+    clippy::suboptimal_flops,
+    clippy::too_many_lines,
+    clippy::arithmetic_side_effects,
+    reason = "project, clip and fit convex hulls using model-space coordinates"
+)]
+fn profile_collision(
+    triangles: &[Triangle],
+    profile: CollisionProfile,
+    mirrored: bool,
+    budget: usize,
+) -> Result<(String, super::collision::CollisionCounts, usize)> {
+    let sections = profile.sections.get();
+    anyhow::ensure!(
+        sections <= budget,
+        "Collision profile exceeds its hull budget"
+    );
+    let diagonal = FRAC_1_SQRT_2;
+    let [cos, sin] = match (profile.axis, mirrored) {
+        (ProfileAxis::East, _) => [1., 0.],
+        (ProfileAxis::Diagonal, false) | (ProfileAxis::ReverseDiagonal, true) => {
+            [diagonal, diagonal]
+        }
+        (ProfileAxis::ReverseDiagonal, false) | (ProfileAxis::Diagonal, true) => {
+            [diagonal, -diagonal]
+        }
+    };
+    let projected: Vec<_> = triangles
+        .iter()
+        .map(|face| {
+            face.vertices.map(|vertex| {
+                let [x, y, z] = vertex.pos;
+                [x.mul_add(cos, y * sin), y.mul_add(cos, -x * sin), z]
+            })
+        })
+        .collect();
+    let [[_, _], [near, far], _] = profile_bounds(projected.iter().flatten().copied());
+    // Split off the thin outward facade before fitting the wider ribs behind it.
+    let bands = if profile.split_facade && far - near > 5. {
+        let cut = if mirrored { far - 2. } else { near + 2. };
+        vec![[near, cut], [cut, far]]
+    } else {
+        vec![[near, far]]
+    };
+
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    let mut pieces = 0_usize;
+    for [begin, end] in bands {
+        let band: Vec<_> = projected
+            .iter()
+            .map(|polygon| {
+                let clipped = clip_profile(polygon, 1, begin, true);
+                clip_profile(&clipped, 1, end, false)
+            })
+            .filter(|polygon| polygon.len() >= 3)
+            .collect();
+        let [[left, right], _, _] = profile_bounds(band.iter().flatten().copied());
+        if !left.is_finite() || right - left < 0.05 {
+            continue;
+        }
+        let width = (right - left) / sections as f32;
+        for index in 0..sections {
+            let section_start = width.mul_add(index as f32, left);
+            let section_finish = if index + 1 == sections {
+                right
+            } else {
+                section_start + width
+            };
+            let cell: Vec<_> = band
+                .iter()
+                .flat_map(|polygon| {
+                    let clipped = clip_profile(polygon, 0, section_start, true);
+                    clip_profile(&clipped, 0, section_finish, false)
+                })
+                .collect();
+            let [[start, finish], [front, far_edge], _] = profile_bounds(cell.iter().copied());
+            if !start.is_finite() || finish - start < 0.05 {
+                continue;
+            }
+            let back = far_edge.max(front + 0.75);
+            let [start_z, finish_z] = [start, finish].map(|edge| {
+                profile_bounds(
+                    cell.iter()
+                        .copied()
+                        .filter(|point| (point[0] - edge).abs() < 0.01),
+                )[2]
+            });
+            let [low_start, min_top_start] = start_z;
+            let [low_finish, min_top_finish] = finish_z;
+            let high_start = min_top_start.max(low_start + 0.75);
+            let high_finish = min_top_finish.max(low_finish + 0.75);
+            let base = vertices.len();
+            vertices.extend(
+                [
+                    [start, front, low_start],
+                    [finish, front, low_finish],
+                    [finish, back, low_finish],
+                    [start, back, low_start],
+                    [start, front, high_start],
+                    [finish, front, high_finish],
+                    [finish, back, high_finish],
+                    [start, back, high_start],
+                ]
+                .map(|[x, y, z]| Vertex {
+                    pos: [x.mul_add(cos, -y * sin), y.mul_add(cos, x * sin), z],
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                }),
+            );
+            faces.extend(
+                [
+                    [0, 2, 1],
+                    [0, 3, 2],
+                    [4, 5, 6],
+                    [4, 6, 7],
+                    [0, 1, 5],
+                    [0, 5, 4],
+                    [1, 2, 6],
+                    [1, 6, 5],
+                    [2, 3, 7],
+                    [2, 7, 6],
+                    [3, 0, 4],
+                    [3, 4, 7],
+                ]
+                .map(|face| face.map(|corner| base + corner)),
+            );
+            pieces = pieces.saturating_add(1);
+        }
+    }
+    anyhow::ensure!(
+        pieces <= budget,
+        "Collision profile needs {pieces} hulls, over budget {budget}"
+    );
+    let counts = super::collision::CollisionCounts {
+        vertices: vertices.len(),
+        triangles: faces.len(),
+    };
+    Ok((
+        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+        counts,
+        pieces,
+    ))
+}
+
 /// Bake a looping two-bone Source animation for the moving part of an effect.
 #[allow(
     clippy::float_arithmetic,
@@ -586,7 +788,7 @@ pub(super) fn write_scenery(
     complexity: CollisionComplexity,
     max_pieces: Option<usize>,
     animation: Option<(bool, usize)>,
-    stair_without_rails: bool,
+    profile: Option<(CollisionProfile, bool)>,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
@@ -612,7 +814,8 @@ pub(super) fn write_scenery(
         let shell = complexity == CollisionComplexity::Shell;
         let panels = complexity == CollisionComplexity::Panels || shell;
         let limit = max_pieces.unwrap_or(if panels { 320 } else { 64 });
-        let treads = if complexity == CollisionComplexity::Treads {
+        let stair_without_rails = complexity == CollisionComplexity::LevelTreads;
+        let treads = if complexity == CollisionComplexity::Treads || stair_without_rails {
             let walkable: Vec<_> = triangles
                 .iter()
                 .filter(|face| {
@@ -640,7 +843,15 @@ pub(super) fn write_scenery(
             treads.len()
         );
         let stepped_collision = !treads.is_empty();
-        if panels {
+        let profiled = complexity == CollisionComplexity::Profile;
+        if profiled {
+            let (settings, mirrored) = profile
+                .ok_or_else(|| anyhow::anyhow!("Missing collision profile for {path}/{stem}"))?;
+            let (body, counts, pieces) = profile_collision(triangles, settings, mirrored, limit)?;
+            anyhow::ensure!(pieces != 0, "Empty collision profile for {path}/{stem}");
+            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(source.join("collision.dmx"), body)?;
+        } else if panels {
             let (body, counts, pieces) = panel_collision(triangles, shell);
             anyhow::ensure!(
                 pieces <= limit,
@@ -720,7 +931,7 @@ pub(super) fn write_scenery(
                 mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
             )?;
         }
-        if panels || stepped_collision {
+        if panels || stepped_collision || profiled {
             writeln!(
                 qc,
                 "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {limit} }}"

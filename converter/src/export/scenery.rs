@@ -254,6 +254,29 @@ fn conform([east, north, height]: [f32; 3], contour: ([i32; 4], i32), unit: f32)
 }
 
 /// Transform one mesh variant and retain native cache texture assignments.
+/// Measure the span of a vertical pane along its thinnest horizontal axis.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    reason = "derive pane thickness from its geometry"
+)]
+fn pane_depth(points: impl Iterator<Item = [f32; 3]>) -> (usize, f32, f32) {
+    let [east, north] = points.fold(
+        [[f32::INFINITY, f32::NEG_INFINITY]; 2],
+        |mut bounds, [x, y, _]| {
+            for (axis, coordinate) in bounds.iter_mut().zip([x, y]) {
+                axis[0] = axis[0].min(coordinate);
+                axis[1] = axis[1].max(coordinate);
+            }
+            bounds
+        },
+    );
+    let thickness = |[low, high]: [f32; 2]| high - low;
+    let axis = usize::from(thickness(north) < thickness(east));
+    let extent = [east, north][axis];
+    (axis, f32::midpoint(extent[0], extent[1]), thickness(extent))
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -264,6 +287,7 @@ fn conform([east, north, height]: [f32; 3], contour: ([i32; 4], i32), unit: f32)
     clippy::too_many_lines,
     reason = "decode positions, normals and texture coordinates from validated model indices"
 )]
+/// Convert the native mesh to Source vertices and material bindings.
 fn geometry(
     mesh: &Mesh,
     variant: &Variant,
@@ -289,7 +313,14 @@ fn geometry(
                 .map_or(point, |contour| conform(point, contour, scale * 0.5))
         })
         .collect();
-    let pane_axis = usize::from(model == 11208);
+    let pane_layout = (glass == Some(true)).then(|| {
+        pane_depth(
+            mesh.faces
+                .iter()
+                .filter(|face| face.transparency != 0)
+                .flat_map(|face| face.indices.map(|index| points[index])),
+        )
+    });
     let pane_bounds: Vec<_> = mesh
         .faces
         .iter()
@@ -335,15 +366,15 @@ fn geometry(
         }) {
             continue;
         }
-        if glass == Some(true) {
-            // Bias the panes away from coplanar frame trim.
+        if let Some((axis, center, depth)) = pane_layout {
+            // Move opposite pane faces outward and clear coplanar trim.
             for pos in &mut positions {
-                let bias = if model == 11208 {
-                    pos[pane_axis].signum()
+                let bias = if depth >= 1. && pos[axis] < center {
+                    -0.15
                 } else {
-                    1.
+                    0.15
                 };
-                pos[pane_axis] += bias * 0.15;
+                pos[axis] += bias;
             }
         }
         let cross = face_normal(positions);
@@ -716,14 +747,21 @@ pub(crate) fn write(
                     &stem,
                     if part_solid { surface } else { "default" },
                     part_solid,
-                    if glass == Some(true) && model_id == 11208 {
+                    if glass == Some(true)
+                        && pane_depth(
+                            triangles
+                                .iter()
+                                .flat_map(|face| face.vertices.map(|vertex| vertex.pos)),
+                        )
+                        .2 >= 1.
+                    {
                         CollisionComplexity::Auto
                     } else {
                         config.complexity
                     },
                     config.max_pieces,
                     animation,
-                    model_id == 36515,
+                    config.profile.map(|profile| (profile, variant.mirror)),
                     max_triangles,
                 )?;
                 let asset = Asset {
