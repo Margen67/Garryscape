@@ -74,7 +74,7 @@ if ($Help -or !$PSBoundParameters.Count) {
 Usage: ./convert.ps1 regions X Y [options]
   -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
   -XteaKeys PATH    2009Scape or OpenRS2 JSON key file (default: search near the cache)
-  -Scale NUMBER     Model scale (default: 0.68)
+  -Scale NUMBER     Model scale (0.68-0.8, default: 0.68)
   -MaxTriangles N   Maximum triangles per DMX body (2400-10316, default: 10316)
   -Name NAME        Namespace (default: 2009scape; empty string uses 530)
   -Output PATH      Build and preview directory (default: output beside this script)
@@ -97,6 +97,9 @@ try {
     if ([int]$X -gt 255 -or [int]$Y -gt 255) { throw 'Region coordinates must be 0..255.' }
     $X = [int]$X
     $Y = [int]$Y
+    if (![double]::IsFinite($Scale) -or $Scale -lt 0.68 -or $Scale -gt 0.8) {
+        throw 'Scale must be from 0.68 to 0.8 inclusive.'
+    }
     $triangleLimit = 0
     if (![int]::TryParse($MaxTriangles, [ref]$triangleLimit) -or $triangleLimit -lt 2400 -or $triangleLimit -gt 10316) {
         throw 'Max triangles must be an integer from 2400 to 10316.'

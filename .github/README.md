@@ -27,7 +27,7 @@ Defaults:
 | --- | --- |
 | Cache | `$env:USERPROFILE/2009scape/cache/runescape` |
 | Max triangles per DMX body | 10316 (allowed range: 2400–10316, override with `-MaxTriangles` or `--max-triangles`) |
-| Scale | `0.68` |
+| Scale | `0.68` (allowed range `0.68`–`0.8`) |
 | Namespace | `2009scape` |
 | StudioMDL | `C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe` |
 | Addon | `C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape` |
@@ -173,8 +173,10 @@ Set `garryscape_preview_model` to a model ID or its full installed path before
 loading `garryscape` to inspect it by itself. The camera starts in noclip facing
 the model. Set the variable to `region` to bypass an installed `-PreviewModel`
 selection. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
-The primary material takes the surface-property name. Additional material
-bindings and models with multiple cache variants have filename suffixes.
+Solid models use their surface property in the filename. Non-solid models use
+`none.mdl` for the base asset and an unprefixed variant ID for other assets.
+Bank booth glass and frames export as separate models with their own materials
+and baked collision. Staircase treads use separate baked convex hulls.
 Models share cache-ID VTFs with the terrain wherever they use the same texture.
 
 Edit [collision/models.json](../collision/models.json) to override a model's

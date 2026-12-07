@@ -11,6 +11,8 @@ pub(crate) struct Face {
     pub indices: [usize; 3],
     /// Packed cache HSL color.
     pub color: u16,
+    /// Native transparency (0 is opaque).
+    pub transparency: u8,
     /// Optional cache texture identifier.
     pub texture: Option<u16>,
     /// Optional vertex indices defining texture coordinates.
@@ -186,6 +188,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
         if opacity < 255 && (!extended || info != 2) {
             faces.push(Face {
                 indices,
+                transparency: opacity,
                 color: if !extended && texture.is_some() {
                     127
                 } else {

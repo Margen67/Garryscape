@@ -53,6 +53,21 @@ fn main() {
         std::process::exit(1);
     }
 }
+/// Enforce the requested decimal scale range before converting to mesh precision.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "bounds are checked in double precision before emitting f32 mesh positions"
+)]
+fn parse_scale(value: &str) -> Result<f32> {
+    let scale = value.parse::<f64>().context("Invalid scale")?;
+    ensure!(
+        (0.68_f64..=0.8_f64).contains(&scale),
+        "Scale must be from 0.68 to 0.8 inclusive"
+    );
+    Ok(scale as f32)
+}
+
 /// Parse arguments and run a cached or fresh terrain conversion.
 #[allow(
     clippy::too_many_lines,
@@ -132,7 +147,7 @@ fn run() -> Result<()> {
             "--cache" => cache_path = Some(value.into()),
             "--output" => output = value.into(),
             "--xtea-keys" => xtea_keys = Some(value.into()),
-            "--scale" => scale = value.parse().context("Invalid scale")?,
+            "--scale" => scale = parse_scale(&value)?,
             "--name" => name = value,
             "--max-triangles" => {
                 let minimum = export::dmx::MIN_TRIANGLES;
@@ -149,10 +164,6 @@ fn run() -> Result<()> {
             _ => bail!("Unknown argument {arg}"),
         }
     }
-    ensure!(
-        scale.is_finite() && scale > 0. && scale <= 100.,
-        "Scale must be finite and greater than 0 (maximum 100)"
-    );
     if name.is_empty() {
         name = "530".into();
     }

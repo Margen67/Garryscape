@@ -25,6 +25,8 @@ pub(crate) struct Placement {
     pub yaw: i32,
     /// Pitch and roll for terrain-aligned ground decor.
     pub slope: [f32; 2],
+    /// Tile corner height offsets and heading for baked bridge contours.
+    pub contour: Option<([i32; 4], i32)>,
     /// Whether this instance blocks movement in the game.
     pub solid: bool,
     /// Per-axis native scaling factors, where 128 is unchanged.
@@ -385,7 +387,18 @@ pub(crate) fn load(
                     if quadrant & 1 != 0 {
                         model_scale.swap(0, 2);
                     }
-                    let slope = if shape == 22 && def.align_ground {
+                    let contour = (def.align_ground && matches!(model, 36527 | 36536))
+                        .then(|| {
+                            let heights = [
+                                world.tile(plane, x, y).height,
+                                world.tile(plane, x + 1, y).height,
+                                world.tile(plane, x + 1, y + 1).height,
+                                world.tile(plane, x, y + 1).height,
+                            ];
+                            (heights.map(|height| height + ground), yaw.rem_euclid(360))
+                        })
+                        .filter(|contour| contour.0 != [0; 4]);
+                    let slope = if shape == 22 && def.align_ground && model != 36527 {
                         let gradient_x = (world.tile(plane, x, y + 1).height
                             - world.tile(plane, x, y).height)
                             as f32
@@ -426,6 +439,7 @@ pub(crate) fn load(
                         position: model_position,
                         yaw,
                         slope,
+                        contour,
                         solid: collision.get(&model).copied().unwrap_or(solid),
                         scale: model_scale,
                         mirror,

@@ -372,9 +372,58 @@ fn use_scenery_hull(triangles: &[Triangle]) -> bool {
     high - low >= 1.
 }
 
+/// Build independent solid slabs so a wood frame does not fill its glass opening.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::default_numeric_fallback,
+    clippy::arithmetic_side_effects,
+    reason = "extrude each face inward by a small amount"
+)]
+fn panel_collision(triangles: &[Triangle]) -> (String, super::collision::CollisionCounts) {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for triangle in triangles {
+        let base = vertices.len();
+        let normal = triangle
+            .vertices
+            .first()
+            .map_or([0.; 3], |vertex| vertex.normal);
+        vertices.extend(triangle.vertices);
+        vertices.extend(triangle.vertices.map(|vertex| {
+            let mut bottom = vertex;
+            for (coord, axis) in bottom.pos.iter_mut().zip(normal) {
+                *coord -= axis;
+            }
+            bottom
+        }));
+        faces.extend(
+            [
+                [0, 1, 2],
+                [3, 5, 4],
+                [0, 3, 1],
+                [1, 3, 4],
+                [1, 4, 2],
+                [2, 4, 5],
+                [2, 5, 0],
+                [0, 5, 3],
+            ]
+            .map(|face| face.map(|corner| base.saturating_add(corner))),
+        );
+    }
+    let counts = super::collision::CollisionCounts {
+        vertices: vertices.len(),
+        triangles: faces.len(),
+    };
+    (
+        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+        counts,
+    )
+}
+
 /// Write static scenery assets and a single convex blocking proxy when applicable.
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::float_arithmetic,
     reason = "export parameters and bounds apply to one static model"
 )]
@@ -386,6 +435,8 @@ pub(super) fn write_scenery(
     stem: &str,
     surface: &str,
     solid: bool,
+    stepped: bool,
+    panels: bool,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
@@ -400,7 +451,26 @@ pub(super) fn write_scenery(
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     if solid {
-        if use_scenery_hull(triangles) {
+        let treads = if stepped {
+            let walkable: Vec<_> = triangles
+                .iter()
+                .filter(|face| face.vertices[0].normal[2] > 0.9)
+                .cloned()
+                .collect();
+            super::physics::patches(&walkable)
+        } else {
+            Vec::new()
+        };
+        let stepped_collision = !treads.is_empty() && treads.len() <= 64;
+        if panels {
+            let (body, counts) = panel_collision(triangles);
+            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(source.join("collision.dmx"), body)?;
+        } else if stepped_collision {
+            let (body, counts) = collision_body(&[], &treads);
+            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(source.join("collision.dmx"), body)?;
+        } else if use_scenery_hull(triangles) {
             // StudioMDL builds one convex hull around the model's own points.
             let vertices = triangles.len().saturating_mul(3);
             super::collision::CollisionCounts {
@@ -468,7 +538,13 @@ pub(super) fn write_scenery(
                 mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
             )?;
         }
-        qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
+        if panels {
+            qc.push_str("$collisionmodel \"collision.dmx\" { $concave $maxconvexpieces 320 }\n");
+        } else if stepped_collision {
+            qc.push_str("$collisionmodel \"collision.dmx\" { $concave $maxconvexpieces 64 }\n");
+        } else {
+            qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
+        }
     }
     fs::write(source.join("model.qc"), qc)?;
     Ok(())

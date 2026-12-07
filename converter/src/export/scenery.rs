@@ -23,6 +23,8 @@ use std::{
 struct Variant {
     /// Native per-axis scale.
     scale: [u16; 3],
+    /// Local bridge terrain offsets and heading.
+    contour: Option<([i32; 4], i32)>,
     /// Reflection used by the location definition.
     mirror: bool,
     /// Packed HSL replacements.
@@ -216,6 +218,41 @@ fn planar_uv([east, height, north]: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
     coords.map(|coordinate| coordinate / 128.)
 }
 
+/// A model texture and its native transparency and optional distinct color.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    /// Cache texture used for this face.
+    texture: Option<u16>,
+    /// Native transparency, where 0 is opaque.
+    transparency: u8,
+    /// Preserve separate color groups when one texture serves different parts.
+    color: Option<u16>,
+}
+
+/// Add terrain height without rotating or shearing the horizontal footprint.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "interpolate native model-local terrain offsets"
+)]
+fn conform([east, north, height]: [f32; 3], contour: ([i32; 4], i32), unit: f32) -> [f32; 3] {
+    let (heights, heading) = contour;
+    let [eastward, northward] = match heading {
+        90_i32 => [-north, east],
+        180_i32 => [-east, -north],
+        270_i32 => [north, -east],
+        _ => [east, north],
+    };
+    let local = [eastward, northward].map(|coord| (coord / (128. * unit) + 0.5).clamp(0., 1.));
+    [
+        east,
+        north,
+        height + terrain::hd_height(heights, local) * unit,
+    ]
+}
+
 /// Transform one mesh variant and retain native cache texture assignments.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -224,13 +261,16 @@ fn planar_uv([east, height, north]: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
     clippy::float_arithmetic,
     clippy::suboptimal_flops,
     clippy::indexing_slicing,
+    clippy::too_many_lines,
     reason = "decode positions, normals and texture coordinates from validated model indices"
 )]
 fn geometry(
     mesh: &Mesh,
     variant: &Variant,
     scale: f32,
-) -> (Vec<Triangle>, Vec<Option<u16>>, Vec<Vec<u16>>) {
+    model: u16,
+    glass: Option<bool>,
+) -> (Vec<Triangle>, Vec<Binding>, Vec<Vec<u16>>) {
     let unit = scale * 0.5 / 128.;
     let [sx, sy, sz] = variant.scale.map(|value| unit * f32::from(value));
     let points: Vec<_> = mesh
@@ -243,11 +283,28 @@ fn geometry(
                 -y as f32 * sy,
             ]
         })
+        .map(|point| {
+            variant
+                .contour
+                .map_or(point, |contour| conform(point, contour, scale * 0.5))
+        })
         .collect();
+    let mut top_bounds = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
+    if model == 10089 {
+        for &[east, _, north] in &mesh.vertices {
+            for (bounds, coordinate) in top_bounds.iter_mut().zip([east as f32, north as f32]) {
+                bounds[0] = bounds[0].min(coordinate);
+                bounds[1] = bounds[1].max(coordinate);
+            }
+        }
+    }
     let mut bindings = Vec::new();
     let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
     for face in &mesh.faces {
+        if glass.is_some_and(|pane| pane != (face.transparency != 0)) {
+            continue;
+        }
         let mut order = face.indices;
         if variant.mirror {
             order.swap(1, 2);
@@ -261,20 +318,29 @@ fn geometry(
         let texture = face
             .texture
             .map(|id| variant.textures.get(&id).copied().unwrap_or(id));
-        let binding = bindings
-            .iter()
-            .position(|entry| *entry == texture)
-            .unwrap_or_else(|| {
-                let index = bindings.len();
-                bindings.push(texture);
-                colors.push(Vec::new());
-                index
-            });
+        // The named assets contain underside cards used by the cache renderer.
+        if matches!(model, 1637 | 5528 | 8040 | 36768) && normal[2] < -0.999 {
+            continue;
+        }
         let color = variant
             .colors
             .get(&face.color)
             .copied()
             .unwrap_or(face.color);
+        let material = Binding {
+            texture,
+            transparency: face.transparency,
+            color: (model == 1699 && texture.is_some()).then_some(color),
+        };
+        let binding = bindings
+            .iter()
+            .position(|entry| *entry == material)
+            .unwrap_or_else(|| {
+                let index = bindings.len();
+                bindings.push(material);
+                colors.push(Vec::new());
+                index
+            });
         colors[binding].push(color);
         let palette_uv = [
             (f32::from(color & 255) + 0.5) / 256.,
@@ -291,6 +357,16 @@ fn geometry(
             let point = native_point(native_index);
             let uv = if texture.is_none() {
                 palette_uv
+            } else if model == 10089
+                && native_normal[1] < 0.
+                && native_normal[1].abs() > native_normal[0].abs().max(native_normal[2].abs())
+            {
+                let [east, _, north] = point;
+                let [[min_east, max_east], [min_north, max_north]] = top_bounds;
+                [
+                    (east - min_east) / (max_east - min_east).max(1.),
+                    (max_north - north) / (max_north - min_north).max(1.),
+                ]
             } else if let Some(basis) = anchor {
                 project(point, basis).unwrap_or([0.; 2])
             } else if face.projected {
@@ -323,6 +399,8 @@ fn geometry(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::print_stderr,
+    clippy::cognitive_complexity,
+    clippy::float_arithmetic,
     reason = "export one region's model assets, material dependencies and placements together"
 )]
 /// Export static scenery models and their shared textures.
@@ -358,6 +436,7 @@ pub(crate) fn write(
     for placement in placements {
         let key = Variant {
             scale: placement.scale,
+            contour: placement.contour,
             mirror: placement.mirror,
             colors: placement.colors.clone(),
             textures: placement.textures.clone(),
@@ -378,158 +457,195 @@ pub(crate) fn write(
         let _: bool = result.model_ids.insert(model_id);
         let mut mesh_cache = None;
         for ((variant, solid), instances) in variants {
-            let variant_key = crc32fast::hash(&serde_json::to_vec(&(&variant, solid))?);
-            let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
-            let source_dir = root.join(&source);
-            let metadata = source_dir.join("asset.json");
-            if let Some(asset) = read_asset(&metadata, &source_dir, &game, &images)? {
-                add_asset(&mut result, asset, instances);
-                continue;
-            }
-            if mesh_cache.is_none() {
-                let data = cache
-                    .file(7, u32::from(model_id), 0)
-                    .with_context(|| format!("Loading model {model_id}"))?;
-                mesh_cache = Some(
-                    model::decode(&data).with_context(|| format!("Decoding model {model_id}"))?,
-                );
-            }
-            let mesh = mesh_cache
-                .as_ref()
-                .context("Missing decoded scenery model")?;
-            if decoder.is_none() {
-                decoder = Some(Textures::new(cache)?);
-            }
-            let native = decoder
-                .as_mut()
-                .context("Missing scenery texture decoder")?;
-
-            let (triangles, bindings, colors) = geometry(mesh, &variant, scale);
-            if triangles.is_empty() {
-                continue;
-            }
-            let single_texture = bindings.iter().copied().flatten().collect::<BTreeSet<_>>();
-            let fallback = (single_texture.len() == 1)
-                .then(|| single_texture.first())
-                .flatten()
-                .and_then(|id| texture_surfaces.get(id));
-            let surface = model_surfaces
-                .get(&model_id)
-                .and_then(Option::as_ref)
-                .or(fallback)
-                .map_or("concrete", String::as_str);
-            ensure!(
-                !surface.is_empty()
-                    && surface
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
-                "Invalid scenery surface property {surface:?} for {model_id}"
-            );
-            let base_variant = variant.scale == [128; 3]
-                && !variant.mirror
-                && variant.colors.is_empty()
-                && variant.textures.is_empty();
-            let stem = match (base_variant, solid) {
-                (true, true) => surface.to_owned(),
-                (true, false) => format!("{surface}_nonsolid"),
-                _ => format!("{surface}_{variant_key:08x}"),
+            let parts: &[Option<bool>] = if matches!(model_id, 11208 | 35487) {
+                &[Some(false), Some(true)]
+            } else {
+                &[None]
             };
-            let path = format!("{namespace}/models/{model_id}");
-            let material_root = format!("materials/models/garryscape/{path}");
-            let materials = game.join(&material_root);
-            let mut asset_materials = Vec::new();
-            let mut asset_textures = BTreeSet::new();
-            fs::create_dir_all(&source_dir)?;
-            fs::create_dir_all(&materials)?;
-            super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
-            let mut names = Vec::new();
-            for (index, (texture, face_colors)) in bindings.into_iter().zip(colors).enumerate() {
-                let uses_palette = texture.is_none();
-                let available = texture.filter(|&id| {
-                    if unavailable.contains(&id) {
-                        return false;
-                    }
-                    if let Err(error) = native.load(cache, i32::from(id)) {
-                        eprintln!("Warning: scenery texture {id} unavailable: {error:#}");
-                        let _: bool = unavailable.insert(id);
-                        return false;
-                    }
-                    true
-                });
-                let texture_name = available.map_or_else(
-                    || if uses_palette { "_palette" } else { "_white" }.to_owned(),
-                    |id| id.to_string(),
-                );
-                let _: bool = asset_textures.insert(texture_name.clone());
-                if result.textures.insert(texture_name.clone())
-                    && !images.join(format!("{texture_name}.vtf")).is_file()
-                {
-                    if let Some(texture_id) = available {
-                        let id = i32::from(texture_id);
-                        let image = native
-                            .images
-                            .get(&id)
-                            .context("Missing generated scenery texture")?;
-                        let _: u32 = export_texture(
-                            image.pixels.as_flattened(),
-                            image.size,
-                            &texture_name,
-                            shared,
-                            &images,
-                        )?;
-                    } else if uses_palette {
-                        fs::write(
-                            images.join("_palette.vtf"),
-                            vtf::encode(&palette(), [256; 2])?,
-                        )?;
-                    } else {
-                        fs::write(images.join("_white.vtf"), vtf::encode(&[255; 4], [1; 2])?)?;
-                    }
+            for &glass in parts {
+                let part_solid = glass.is_some() || solid;
+                let variant_key =
+                    crc32fast::hash(&serde_json::to_vec(&(&variant, part_solid, glass))?);
+                let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
+                let source_dir = root.join(&source);
+                let metadata = source_dir.join("asset.json");
+                if let Some(asset) = read_asset(&metadata, &source_dir, &game, &images)? {
+                    add_asset(&mut result, asset, &instances);
+                    continue;
                 }
-                let name = if index == 0 {
-                    stem.clone()
-                } else {
-                    format!("{stem}_{index}")
+                if mesh_cache.is_none() {
+                    let data = cache
+                        .file(7, u32::from(model_id), 0)
+                        .with_context(|| format!("Loading model {model_id}"))?;
+                    mesh_cache = Some(
+                        model::decode(&data)
+                            .with_context(|| format!("Decoding model {model_id}"))?,
+                    );
+                }
+                let mesh = mesh_cache
+                    .as_ref()
+                    .context("Missing decoded scenery model")?;
+                if decoder.is_none() {
+                    decoder = Some(Textures::new(cache)?);
+                }
+                let native = decoder
+                    .as_mut()
+                    .context("Missing scenery texture decoder")?;
+
+                let (triangles, bindings, colors) =
+                    geometry(mesh, &variant, scale, model_id, glass);
+                if triangles.is_empty() {
+                    continue;
+                }
+                let single_texture = bindings
+                    .iter()
+                    .filter_map(|binding| binding.texture)
+                    .collect::<BTreeSet<_>>();
+                let fallback = (single_texture.len() == 1)
+                    .then(|| single_texture.first())
+                    .flatten()
+                    .and_then(|id| texture_surfaces.get(id));
+                let native_surface = model_surfaces
+                    .get(&model_id)
+                    .and_then(Option::as_ref)
+                    .or(fallback)
+                    .map_or("concrete", String::as_str);
+                let surface = match glass {
+                    Some(true) => "glass",
+                    Some(false) => "wood",
+                    None if part_solid => native_surface,
+                    None => "none",
                 };
-                let image = available.and_then(|id| native.images.get(&i32::from(id)));
-                let alpha = available.is_some_and(|id| !native.is_opaque(id))
-                    && image
-                        .is_some_and(|rendered| rendered.pixels.iter().any(|pixel| pixel[3] < 255));
-                let cutout = if alpha {
-                    "\"$alphatest\" \"1\"\n\"$alphatestreference\" \"0.01\"\n"
-                } else {
-                    ""
+                ensure!(
+                    !surface.is_empty()
+                        && surface
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
+                    "Invalid scenery surface property {surface:?} for {model_id}"
+                );
+                let base_variant = variant.scale == [128; 3]
+                    && variant.contour.is_none()
+                    && !variant.mirror
+                    && variant.colors.is_empty()
+                    && variant.textures.is_empty();
+                let stem = match (base_variant, part_solid) {
+                    (true, _) => surface.to_owned(),
+                    (false, true) => format!("{surface}_{variant_key:08x}"),
+                    (false, false) => format!("{variant_key:08x}"),
                 };
-                let color = if texture.is_some() {
-                    model_tint(&face_colors, image)
-                } else {
-                    String::new()
+                let path = format!("{namespace}/models/{model_id}");
+                let material_root = format!("materials/models/garryscape/{path}");
+                let materials = game.join(&material_root);
+                let mut asset_materials = Vec::new();
+                let mut asset_textures = BTreeSet::new();
+                fs::create_dir_all(&source_dir)?;
+                fs::create_dir_all(&materials)?;
+                super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
+                let mut names = Vec::new();
+                for (index, (binding, face_colors)) in bindings.into_iter().zip(colors).enumerate()
+                {
+                    let texture = binding.texture;
+                    let uses_palette = texture.is_none();
+                    let available = texture.filter(|&id| {
+                        if unavailable.contains(&id) {
+                            return false;
+                        }
+                        if let Err(error) = native.load(cache, i32::from(id)) {
+                            eprintln!("Warning: scenery texture {id} unavailable: {error:#}");
+                            let _: bool = unavailable.insert(id);
+                            return false;
+                        }
+                        true
+                    });
+                    let texture_name = available.map_or_else(
+                        || if uses_palette { "_palette" } else { "_white" }.to_owned(),
+                        |id| id.to_string(),
+                    );
+                    let _: bool = asset_textures.insert(texture_name.clone());
+                    if result.textures.insert(texture_name.clone())
+                        && !images.join(format!("{texture_name}.vtf")).is_file()
+                    {
+                        if let Some(texture_id) = available {
+                            let id = i32::from(texture_id);
+                            let image = native
+                                .images
+                                .get(&id)
+                                .context("Missing generated scenery texture")?;
+                            let _: u32 = export_texture(
+                                image.pixels.as_flattened(),
+                                image.size,
+                                &texture_name,
+                                shared,
+                                &images,
+                            )?;
+                        } else if uses_palette {
+                            fs::write(
+                                images.join("_palette.vtf"),
+                                vtf::encode(&palette(), [256; 2])?,
+                            )?;
+                        } else {
+                            fs::write(images.join("_white.vtf"), vtf::encode(&[255; 4], [1; 2])?)?;
+                        }
+                    }
+                    let name = if index == 0 {
+                        stem.clone()
+                    } else {
+                        format!("{stem}_{index}")
+                    };
+                    let image = available.and_then(|id| native.images.get(&i32::from(id)));
+                    let alpha = available.is_some_and(|id| !native.is_opaque(id))
+                        && image.is_some_and(|rendered| {
+                            rendered.pixels.iter().any(|pixel| pixel[3] < 255)
+                        });
+                    let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
+                    let cutout = if model_id == 11549 {
+                        format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
+                    } else if binding.transparency != 0 {
+                        format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
+                    } else if alpha {
+                        "\"$alphatest\" \"1\"\n\"$alphatestreference\" \"0.01\"\n".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let color = if texture.is_some() {
+                        model_tint(&face_colors, image)
+                    } else {
+                        String::new()
+                    };
+                    let shader = if model_id == 11549 {
+                        "UnlitGeneric"
+                    } else {
+                        "VertexLitGeneric"
+                    };
+                    let material_surface = if part_solid { surface } else { "default" };
+                    fs::write(materials.join(format!("{name}.vmt")),
+                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{material_surface}\"\n{cutout}{color}}}\n"))?;
+                    asset_materials.push(format!("{material_root}/{name}.vmt"));
+                    names.push(name);
+                }
+                dmx::write_scenery(
+                    &triangles,
+                    &names,
+                    &source_dir,
+                    &path,
+                    &stem,
+                    if part_solid { surface } else { "default" },
+                    part_solid,
+                    matches!(model_id, 36515 | 36517 | 36520),
+                    glass == Some(false) || (glass == Some(true) && model_id == 35487),
+                    max_triangles,
+                )?;
+                let asset = Asset {
+                    model: format!("models/garryscape/{path}/{stem}.mdl"),
+                    surface_prop: surface.to_owned(),
+                    solid: part_solid,
+                    source,
+                    materials: asset_materials,
+                    textures: asset_textures,
                 };
-                fs::write(materials.join(format!("{name}.vmt")),
-                    format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{surface}\"\n{cutout}{color}}}\n"))?;
-                asset_materials.push(format!("{material_root}/{name}.vmt"));
-                names.push(name);
+                super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
+                add_asset(&mut result, asset, &instances);
             }
-            dmx::write_scenery(
-                &triangles,
-                &names,
-                &source_dir,
-                &path,
-                &stem,
-                surface,
-                solid,
-                max_triangles,
-            )?;
-            let asset = Asset {
-                model: format!("models/garryscape/{path}/{stem}.mdl"),
-                surface_prop: surface.to_owned(),
-                solid,
-                source,
-                materials: asset_materials,
-                textures: asset_textures,
-            };
-            super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-            add_asset(&mut result, asset, instances);
         }
     }
     Ok(result)
@@ -563,14 +679,14 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
 }
 
 /// Add one shared model and its region-specific spawn positions to the manifest.
-fn add_asset(export: &mut Export, asset: Asset, instances: Vec<Placement>) {
+fn add_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
     for instance in instances {
         export.placements.push(Instance {
             model: asset.model.clone(),
             position: instance.position,
             yaw: instance.yaw,
             slope: instance.slope,
-            solid: instance.solid,
+            solid: asset.solid,
         });
     }
     export.materials.extend(asset.materials.iter().cloned());
