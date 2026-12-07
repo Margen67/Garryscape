@@ -23,7 +23,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 29;
+pub(crate) const OUTPUT_SCHEMA: u64 = 30;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -339,6 +339,11 @@ fn write_native_materials(
         } else {
             format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
         };
+        let surface_material = if surface.water {
+            String::new()
+        } else {
+            format!("\"$surfaceprop\" \"{prop}\"\n")
+        };
         let (suffix, blend) = if surface.water {
             (
                 "_stock",
@@ -352,7 +357,7 @@ fn write_native_materials(
         };
         fs::write(
             materials.join(format!("{index}{suffix}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n\"$surfaceprop\" \"{prop}\"\n{color}{blend}}}\n"),
+            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n{surface_material}{color}{blend}}}\n"),
         )?;
         if let Some([fog_red, fog_green, fog_blue]) = surface.water_color {
             let uv_scale = surface.scale / 1024.;
@@ -363,7 +368,6 @@ fn write_native_materials(
                     r#""screenspace_general_8tex"
 {{
 "$basetexture" "garryscape/{namespace}/_water_noise"
-"$surfaceprop" "{prop}"
 "$vertexshader" "garryscape_water_vs30"
 "$pixshader" "garryscape_water_ps30"
 "$vertextransform" "1"

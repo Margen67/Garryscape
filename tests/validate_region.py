@@ -384,7 +384,10 @@ def validate(root: str | Path) -> None:
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
-        assert f'"$surfaceprop" "{prop}"' in vmt
+        if surface["water"]:
+            assert '"$surfaceprop"' not in vmt
+        else:
+            assert f'"$surfaceprop" "{prop}"' in vmt
         if surface["water"]:
             assert 0 < surface["tint"][3] < 1
             continue
@@ -414,6 +417,12 @@ def validate(root: str | Path) -> None:
         source = model_library / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
+        for material_path in model["materials"]:
+            material = (model_game / material_path).read_text()
+            if model["solid"]:
+                assert f'"$surfaceprop" "{model["surfaceProp"]}"' in material
+            else:
+                assert '"$surfaceprop"' not in material
         if model["solid"]:
             _, vertices, faces = parse_dmx(source / "collision.dmx", 10_000)
             assert len(vertices) <= 20_000

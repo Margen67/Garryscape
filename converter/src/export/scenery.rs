@@ -521,10 +521,10 @@ pub(crate) fn write(
                     let data = cache
                         .file(7, u32::from(model_id), 0)
                         .with_context(|| format!("Loading model {model_id}"))?;
-                    mesh_cache = Some(
-                        model::decode(&data)
-                            .with_context(|| format!("Decoding model {model_id}"))?,
-                    );
+                    let mut mesh = model::decode(&data)
+                        .with_context(|| format!("Decoding model {model_id}"))?;
+                    mesh.remove_underside_cards();
+                    mesh_cache = Some(mesh);
                 }
                 let mesh = mesh_cache
                     .as_ref()
@@ -698,9 +698,13 @@ pub(crate) fn write(
                     } else {
                         "VertexLitGeneric"
                     };
-                    let material_surface = if part_solid { surface } else { "default" };
+                    let material_surface = if part_solid {
+                        format!("\"$surfaceprop\" \"{surface}\"\n")
+                    } else {
+                        String::new()
+                    };
                     fs::write(materials.join(format!("{name}.vmt")),
-                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{material_surface}\"\n{cutout}{color}{effects}}}\n"))?;
+                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n{material_surface}{cutout}{color}{effects}}}\n"))?;
                     asset_materials.push(format!("{material_root}/{name}.vmt"));
                     names.push(name);
                 }

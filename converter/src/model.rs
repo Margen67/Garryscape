@@ -3,6 +3,7 @@
 use crate::binary::Reader;
 use anyhow::{bail, ensure, Context as _, Result};
 use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Layout reference: RT4 RawModel.decodeOld and RawModel.decodeNew.
 /// Decoded model face and its material bindings.
@@ -27,6 +28,128 @@ pub(crate) struct Mesh {
     pub vertices: Vec<[i32; 3]>,
     /// Visible model faces.
     pub faces: Vec<Face>,
+}
+
+/// Return undirected edges, welding exactly coincident native positions.
+fn edges([first, second, third]: [[i32; 3]; 3]) -> [[[i32; 3]; 2]; 3] {
+    [[first, second], [second, third], [third, first]].map(|mut edge| {
+        edge.sort_unstable();
+        edge
+    })
+}
+
+/// Whether a horizontal face has downward winding in model space.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "wide integer arithmetic for native winding"
+)]
+fn faces_down([first, second, third]: [[i32; 3]; 3]) -> bool {
+    let [ax, ay, az] = first.map(i128::from);
+    let [bx, by, bz] = second.map(i128::from);
+    let [cx, cy, cz] = third.map(i128::from);
+    ay == by && ay == cy && (bx - ax) * (cz - az) < (bz - az) * (cx - ax)
+}
+
+/// Find inclusive bounds along native east and north axes.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "native vertex indices and XZ axes are valid"
+)]
+fn horizontal_bounds(points: impl Iterator<Item = [i32; 3]>) -> [[i32; 2]; 2] {
+    points.fold([[i32::MAX, i32::MIN]; 2], |mut bounds, [east, _, north]| {
+        for (range, coordinate) in bounds.iter_mut().zip([east, north]) {
+            range[0] = range[0].min(coordinate);
+            range[1] = range[1].max(coordinate);
+        }
+        bounds
+    })
+}
+
+impl Mesh {
+    /// Remove untextured underside rectangles with one attached edge and a large overhang.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::min_ident_chars,
+        reason = "compare native bounds and use validated face indices"
+    )]
+    pub(crate) fn remove_underside_cards(&mut self) {
+        let positions = |face: &Face| face.indices.map(|index| self.vertices[index]);
+        let mut candidates = BTreeMap::<[[i32; 3]; 2], Vec<usize>>::new();
+        for (index, face) in self.faces.iter().enumerate() {
+            if face.texture.is_none() && face.transparency == 0 && faces_down(positions(face)) {
+                for edge in edges(positions(face)) {
+                    candidates.entry(edge).or_default().push(index);
+                }
+            }
+        }
+        if candidates.values().all(|faces| faces.len() < 2) {
+            return;
+        }
+        let mut attachments = BTreeMap::<[[i32; 3]; 2], usize>::new();
+        for face in &self.faces {
+            for edge in edges(positions(face)) {
+                let count = attachments.entry(edge).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+
+        let mut removed = BTreeSet::new();
+        for (diagonal, faces) in candidates {
+            let &[first, second] = faces.as_slice() else {
+                continue;
+            };
+            let pair = [&self.faces[first], &self.faces[second]];
+            if pair[0].color != pair[1].color || attachments.get(&diagonal) != Some(&2) {
+                continue;
+            }
+            let corners: BTreeSet<_> = pair.into_iter().flat_map(positions).collect();
+            let [east, north] = horizontal_bounds(corners.iter().copied());
+            if corners.len() != 4
+                || !corners
+                    .iter()
+                    .all(|&[x, _, z]| east.contains(&x) && north.contains(&z))
+            {
+                continue;
+            }
+            let joined = pair
+                .into_iter()
+                .flat_map(|face| edges(positions(face)))
+                .filter(|edge| {
+                    *edge != diagonal && attachments.get(edge).is_some_and(|count| *count > 1)
+                })
+                .count();
+            if joined != 1 {
+                continue;
+            }
+            let body = horizontal_bounds(
+                self.faces
+                    .iter()
+                    .enumerate()
+                    .filter(|entry| entry.0 != first && entry.0 != second)
+                    .flat_map(|(_, face)| positions(face)),
+            );
+            if [east, north]
+                .into_iter()
+                .zip(body)
+                .any(|([low, high], [body_low, body_high])| {
+                    let span = i64::from(high) - i64::from(low);
+                    let overhang = (i64::from(body_low) - i64::from(low))
+                        .max(i64::from(high) - i64::from(body_high));
+                    span >= 32 && overhang >= 16 && overhang * 4 >= span
+                })
+            {
+                let _: bool = removed.insert(first);
+                let _: bool = removed.insert(second);
+            }
+        }
+        let mut index = 0_usize;
+        self.faces.retain(|_| {
+            let keep = !removed.contains(&index);
+            index = index.saturating_add(1);
+            keep
+        });
+    }
 }
 
 /// Represent an absent optional stream without allocating.
@@ -203,4 +326,52 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
         }
     }
     Ok(Mesh { vertices, faces })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underside_card_requires_overhang_and_an_open_boundary() {
+        let face = |indices| Face {
+            indices,
+            color: 5408,
+            transparency: 0,
+            texture: None,
+            anchor: None,
+            projected: false,
+        };
+        let vertices: Vec<[i32; 3]> = vec![
+            [64, 0, -64],
+            [-39, 0, -64],
+            [-39, 0, 64],
+            [64, 0, 64],
+            [-64, 0, -63],
+            [-35, -60, 50],
+            [64, -40, 64],
+        ];
+        let faces = || {
+            vec![
+                face([0, 1, 2]),
+                face([0, 2, 3]),
+                face([4, 1, 2]),
+                face([4, 2, 5]),
+            ]
+        };
+        let mut open = Mesh {
+            vertices: vertices.clone(),
+            faces: faces(),
+        };
+        open.remove_underside_cards();
+        assert_eq!(open.faces.len(), 2);
+
+        let mut supported = Mesh {
+            vertices,
+            faces: faces(),
+        };
+        supported.faces.push(face([3, 2, 6]));
+        supported.remove_underside_cards();
+        assert_eq!(supported.faces.len(), 5);
+    }
 }
