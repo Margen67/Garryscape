@@ -23,7 +23,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 28;
+pub(crate) const OUTPUT_SCHEMA: u64 = 29;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -342,7 +342,10 @@ fn write_native_materials(
         let (suffix, blend) = if surface.water {
             (
                 "_stock",
-                format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n"),
+                format!(
+                    "\"$translucent\" \"1\"\n\"$alpha\" \"{}\"\n",
+                    opacity.min(0.55)
+                ),
             )
         } else {
             ("", String::new())

@@ -410,6 +410,7 @@ try {
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $luaFiles = @(
             'lua/autorun/client/garryscape_water_fog.lua'
+            'lua/autorun/client/garryscape_skybox.lua'
             'lua/autorun/server/garryscape_preview.lua'
             'lua/autorun/garryscape_terrain_protection.lua'
         )

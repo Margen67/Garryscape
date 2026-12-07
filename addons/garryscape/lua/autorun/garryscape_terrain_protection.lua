@@ -17,6 +17,10 @@ if CLIENT then
             panel:CheckBox("Object glowing", "garryscape_glow_models");
             panel:CheckBox("Custom water shader", "garryscape_water_shader");
             panel:CheckBox("Water fog", "garryscape_water_fog");
+            local sky = panel:ComboBox("Skybox", "garryscape_skybox");
+            sky:AddChoice("HD tan", "tan");
+            sky:AddChoice("Black", "black");
+            sky:AddChoice("Disabled", "disabled");
         end);
     end);
 end
@@ -70,6 +74,7 @@ if CLIENT then
     properties.GetHovered = function(eyePos, direction)
         local ent, trace = getHovered(eyePos, direction);
         if #nonSolidScenery == 0 then return ent, trace; end
+        ---@type Vector
         local ray = direction * 1024;
         local obstruction = trace or util.TraceLine({
             start = eyePos,

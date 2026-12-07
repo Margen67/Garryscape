@@ -6,7 +6,7 @@ use crate::{
     scenery::CollisionComplexity,
 };
 use anyhow::Result;
-use core::{fmt::Write as _, num::NonZeroUsize};
+use core::{f32::consts::TAU, fmt::Write as _, num::NonZeroUsize};
 use std::{collections::BTreeMap, fs, path::Path};
 /// Lowest allowed triangle count per DMX body.
 pub(crate) const MIN_TRIANGLES: usize = 2400;
@@ -375,43 +375,123 @@ fn use_scenery_hull(triangles: &[Triangle]) -> bool {
     high - low >= 1.
 }
 
+/// Measure the area of a convex polygon in its projection plane.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    clippy::min_ident_chars,
+    reason = "use the shoelace formula for a projected polygon"
+)]
+fn projected_area(polygon: &[[f32; 3]]) -> f32 {
+    polygon
+        .iter()
+        .zip(polygon.iter().cycle().skip(1))
+        .map(|(&[x, y, _], &[next_x, next_y, _])| x * next_y - y * next_x)
+        .sum::<f32>()
+        .abs()
+        * 0.5
+}
+
 /// Build independent solid slabs so a wood frame does not fill its glass opening.
 #[allow(
     clippy::float_arithmetic,
     clippy::default_numeric_fallback,
     clippy::arithmetic_side_effects,
-    reason = "extrude each face inward by a small amount"
+    clippy::min_ident_chars,
+    clippy::many_single_char_names,
+    clippy::indexing_slicing,
+    reason = "project and extrude collision facets along coordinate axes"
 )]
-fn panel_collision(triangles: &[Triangle]) -> (String, super::collision::CollisionCounts) {
+fn panel_collision(
+    triangles: &[Triangle],
+    merge: bool,
+) -> (String, super::collision::CollisionCounts, usize) {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for triangle in triangles {
+        let normal = triangle.vertices.first().map_or([0.; 3], |v| v.normal);
+        let [x, y, z] = normal.map(f32::abs);
+        let axis = if x >= y && x >= z {
+            0
+        } else if y >= z {
+            1
+        } else {
+            2
+        };
+        let offset = match axis {
+            0 => x,
+            1 => y,
+            _ => z,
+        };
+        let sign = match axis {
+            0 => normal[0],
+            1 => normal[1],
+            _ => normal[2],
+        }
+        .is_sign_positive();
+        let mut projected = triangle.clone();
+        for vertex in &mut projected.vertices {
+            let [px, py, pz] = vertex.pos;
+            vertex.pos = match axis {
+                0 => [py, pz, px],
+                1 => [pz, px, py],
+                _ => [px, py, pz],
+            };
+        }
+        if offset > 0. {
+            groups.entry((axis, sign)).or_default().push(projected);
+        }
+    }
+
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
-    for triangle in triangles {
-        let base = vertices.len();
-        let normal = triangle
-            .vertices
-            .first()
-            .map_or([0.; 3], |vertex| vertex.normal);
-        vertices.extend(triangle.vertices);
-        vertices.extend(triangle.vertices.map(|vertex| {
-            let mut bottom = vertex;
-            for (coord, axis) in bottom.pos.iter_mut().zip(normal) {
-                *coord -= axis;
+    let mut pieces = 0_usize;
+    for ((axis, positive), group) in groups {
+        let polygons = if merge {
+            super::physics::patches(&group)
+        } else {
+            group
+                .iter()
+                .map(|triangle| triangle.vertices.map(|vertex| vertex.pos).to_vec())
+                .collect()
+        };
+        for polygon in polygons {
+            if merge && projected_area(&polygon) < 18. {
+                continue;
             }
-            bottom
-        }));
-        faces.extend(
-            [
-                [0, 1, 2],
-                [3, 5, 4],
-                [0, 3, 1],
-                [1, 3, 4],
-                [1, 4, 2],
-                [2, 4, 5],
-                [2, 5, 0],
-                [0, 5, 3],
-            ]
-            .map(|face| face.map(|corner| base.saturating_add(corner))),
-        );
+            let count = polygon.len();
+            let base = vertices.len();
+            let thickness = if positive { -1. } else { 1. };
+            for depth in [0., thickness] {
+                vertices.extend(polygon.iter().map(|&[x, y, z]| Vertex {
+                    pos: match axis {
+                        0 => [z + depth, x, y],
+                        1 => [y, z + depth, x],
+                        _ => [x, y, z + depth],
+                    },
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                }));
+            }
+            for corner in 1..count.saturating_sub(1) {
+                faces.push([base, base + corner, base + corner + 1]);
+                faces.push([
+                    base + count,
+                    base + count + corner + 1,
+                    base + count + corner,
+                ]);
+            }
+            for corner in 0..count {
+                let current = base + corner;
+                let next = if corner + 1 == count {
+                    base
+                } else {
+                    current + 1
+                };
+                faces.push([current, current + count, next]);
+                faces.push([next, current + count, next + count]);
+            }
+            pieces = pieces.saturating_add(1);
+        }
     }
     let counts = super::collision::CollisionCounts {
         vertices: vertices.len(),
@@ -420,7 +500,70 @@ fn panel_collision(triangles: &[Triangle]) -> (String, super::collision::Collisi
     (
         mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
         counts,
+        pieces,
     )
+}
+
+/// Bake a looping two-bone Source animation for the moving part of an effect.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::suboptimal_flops,
+    reason = "sample the effect trajectory and write Source SMD vertices"
+)]
+fn write_effect_animation(
+    source: &Path,
+    qc: &mut String,
+    triangles: &[Triangle],
+    names: &[String],
+    fountain: bool,
+    material: usize,
+) -> Result<()> {
+    const HEADER: &str = "version 1\nnodes\n0 \"terrain_root\" -1\n1 \"effect\" 0\nend\nskeleton\n";
+    const REST: &str = "0 0 0 0 0 0 0\n1 0 0 0 0 0 0\n";
+    let mut reference = format!("{HEADER}time 0\n{REST}end\ntriangles\n");
+    for triangle in triangles {
+        let bone = usize::from(triangle.material == material);
+        writeln!(reference, "{}", names[triangle.material])?;
+        for vertex in triangle.vertices.into_iter().rev() {
+            let [east, north, height] = vertex.pos;
+            let [nx, ny, nz] = vertex.normal;
+            let [tex_u, tex_v] = vertex.uv;
+            writeln!(
+                reference,
+                "{bone} {east} {north} {height} {nx} {ny} {nz} {tex_u} {}",
+                1. - tex_v
+            )?;
+        }
+    }
+    reference.push_str("end\n");
+    fs::write(source.join("reference_0.smd"), reference)?;
+    let mut motion = HEADER.to_owned();
+    for frame in 0_u8..=24 {
+        let cycle = f32::from(frame) / 24.;
+        let phase = cycle * TAU;
+        let (east, north, height) = if fountain {
+            (
+                1.2 * phase.sin(),
+                0.8 * phase.sin(),
+                44. * cycle * (1. - cycle),
+            )
+        } else {
+            (
+                0.9 * phase.sin(),
+                (phase * 2.).sin(),
+                1.4 * (phase * 3.).sin(),
+            )
+        };
+        writeln!(
+            motion,
+            "time {frame}\n0 0 0 0 0 0 0\n1 {east} {north} {height} 0 0 0"
+        )?;
+    }
+    motion.push_str("end\n");
+    fs::write(source.join("effect.smd"), motion)?;
+    qc.push_str("$body scenery_0 \"reference_0.smd\"\n$sequence idle \"effect.smd\" fps 24 loop\n");
+    Ok(())
 }
 
 /// Write static scenery assets and a single convex blocking proxy when applicable.
@@ -428,6 +571,8 @@ fn panel_collision(triangles: &[Triangle]) -> (String, super::collision::Collisi
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    clippy::min_ident_chars,
     reason = "export parameters and bounds apply to one static model"
 )]
 pub(super) fn write_scenery(
@@ -440,29 +585,52 @@ pub(super) fn write_scenery(
     solid: bool,
     complexity: CollisionComplexity,
     max_pieces: Option<usize>,
+    animation: Option<(bool, usize)>,
+    stair_without_rails: bool,
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
-        "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$staticprop\n$surfaceprop {surface}\n"
+        "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$surfaceprop {surface}\n"
     );
-    for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
-        fs::write(
-            source.join(format!("reference_{index}.dmx")),
-            named_body(chunk, index, names, true),
-        )?;
-        writeln!(qc, "$body scenery_{index} \"reference_{index}.dmx\"")?;
+    if let Some((fountain, material)) = animation {
+        write_effect_animation(source, &mut qc, triangles, names, fountain, material)?;
+    } else {
+        qc.push_str("$staticprop\n");
+        for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
+            fs::write(
+                source.join(format!("reference_{index}.dmx")),
+                named_body(chunk, index, names, true),
+            )?;
+            writeln!(qc, "$body scenery_{index} \"reference_{index}.dmx\"")?;
+        }
+        qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     }
-    qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+    if surface == "glass" {
+        qc.push_str("$mostlyopaque\n");
+    }
     if solid {
-        let panels = complexity == CollisionComplexity::Panels;
+        let shell = complexity == CollisionComplexity::Shell;
+        let panels = complexity == CollisionComplexity::Panels || shell;
         let limit = max_pieces.unwrap_or(if panels { 320 } else { 64 });
         let treads = if complexity == CollisionComplexity::Treads {
             let walkable: Vec<_> = triangles
                 .iter()
-                .filter(|face| face.vertices[0].normal[2] > 0.9)
+                .filter(|face| {
+                    if face.vertices[0].normal[2] <= 0.9 {
+                        return false;
+                    }
+                    let [first, second, third] = face.vertices.map(|vertex| vertex.pos[2]);
+                    // The curved staircase has sloped rails and level steps.
+                    !stair_without_rails
+                        || ((first - second).abs() < 0.001 && (first - third).abs() < 0.001)
+                })
                 .cloned()
                 .collect();
-            super::physics::patches(&walkable)
+            let mut patches = super::physics::patches(&walkable);
+            if stair_without_rails {
+                patches.retain(|polygon| projected_area(polygon) >= 24.);
+            }
+            patches
         } else {
             Vec::new()
         };
@@ -473,12 +641,11 @@ pub(super) fn write_scenery(
         );
         let stepped_collision = !treads.is_empty();
         if panels {
+            let (body, counts, pieces) = panel_collision(triangles, shell);
             anyhow::ensure!(
-                triangles.len() <= limit,
-                "Model {path}/{stem} needs {} collision pieces, over its budget of {limit}",
-                triangles.len()
+                pieces <= limit,
+                "Model {path}/{stem} needs {pieces} collision pieces, over its budget of {limit}"
             );
-            let (body, counts) = panel_collision(triangles);
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
         } else if stepped_collision {
@@ -556,7 +723,7 @@ pub(super) fn write_scenery(
         if panels || stepped_collision {
             writeln!(
                 qc,
-                "$collisionmodel \"collision.dmx\" {{ $concave $maxconvexpieces {limit} }}"
+                "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {limit} }}"
             )?;
         } else {
             qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
@@ -579,6 +746,9 @@ pub(super) fn write(
     max_triangles: NonZeroUsize,
 ) -> Result<super::collision::CollisionCounts> {
     let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n$surfaceprop {surface_prop}\n");
+    if surface_prop == "water" {
+        qc.push_str("$mostlyopaque\n");
+    }
     let mut underside = Vec::new();
     underside.extend(
         triangles

@@ -95,6 +95,7 @@ local function spawnSingleModel(assets, selection)
             ent:SetPos(origin);
             ent:SetNW2Bool("GarryscapeScenery", true);
             ent:SetKeyValue("solid", entry.solid and "6" or "0");
+            ent:SetKeyValue("DefaultAnim", "idle");
             ent:Spawn();
             isolatedModel = ent;
             return;
@@ -156,6 +157,7 @@ local function spawnTerrain()
                     ent:SetAngles(Angle(slope[1], entry.yaw, slope[2]));
                     ent:SetNW2Bool("GarryscapeScenery", true);
                     ent:SetKeyValue("solid", entry.solid and "6" or "0");
+                    ent:SetKeyValue("DefaultAnim", "idle");
                     ent:Spawn();
                 end
             else

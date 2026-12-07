@@ -27,6 +27,8 @@ pub(crate) enum CollisionComplexity {
     Treads,
     /// Use a thin solid slab for each model face.
     Panels,
+    /// Merge neighboring faces into convex slabs.
+    Shell,
 }
 
 /// Optional collision and surface overrides for one cache model.

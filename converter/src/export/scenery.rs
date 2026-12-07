@@ -351,7 +351,10 @@ fn geometry(
             continue;
         }
         let normal = terrain::normalize(cross);
-        let texture = if model == 25171 && face.texture == Some(132) {
+        let stool_seat = model == 10089 && positions.iter().all(|position| position[2] >= 55. * sy);
+        let texture = if stool_seat {
+            Some(73)
+        } else if matches!(model, 25171 | 41755) && face.texture == Some(132) {
             // This plane uses the native face colors to draw the picture over a wood texture.
             None
         } else {
@@ -397,10 +400,7 @@ fn geometry(
             let point = native_point(native_index);
             let uv = if texture.is_none() {
                 palette_uv
-            } else if model == 10089
-                && native_normal[1] < 0.
-                && native_normal[1].abs() > native_normal[0].abs().max(native_normal[2].abs())
-            {
+            } else if stool_seat && normal[2].abs() > 0.25 {
                 let [east, _, north] = point;
                 let [[min_east, max_east], [min_north, max_north]] = top_bounds;
                 [
@@ -588,9 +588,15 @@ pub(crate) fn write(
                 fs::create_dir_all(&materials)?;
                 super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
                 let mut names = Vec::new();
+                let mut animation = None;
                 for (index, (binding, face_colors)) in bindings.into_iter().zip(colors).enumerate()
                 {
                     let texture = binding.texture;
+                    if model_id == 24521
+                        || (matches!(model_id, 36492 | 38150) && texture == Some(111))
+                    {
+                        animation = Some((model_id == 24521, index));
+                    }
                     let uses_palette = texture.is_none();
                     let available = texture.filter(|&id| {
                         if unavailable.contains(&id) {
@@ -643,7 +649,11 @@ pub(crate) fn write(
                         && image.is_some_and(|rendered| {
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
                         });
-                    let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
+                    let opacity = if glass == Some(true) {
+                        0.14
+                    } else {
+                        f32::from(255_u8.saturating_sub(binding.transparency)) / 255.
+                    };
                     let is_sunray = matches!(model_id, 36742 | 36743);
                     let sunray_effect;
                     let effects = match (model_id, texture) {
@@ -657,18 +667,8 @@ pub(crate) fn write(
                             );
                             &sunray_effect
                         }
-                        (24521, _) => {
-                            r#" "$translucent" "1"
-    "$alpha" "0.65"
-    "Proxies" { "TextureScroll" { "textureScrollVar" "$basetexturetransform" "textureScrollRate" "0.55" "textureScrollAngle" "270" } }
-"#
-                        }
-                        (38150, Some(110)) => {
-                            r#" "$additive" "1"
-    "Proxies" { "Sine" { "sinePeriod" "0.23" "sineMin" "0.55" "sineMax" "1" "resultVar" "$alpha" } }
-"#
-                        }
-                        (25171, _) => "\"$nocull\" \"1\"\n",
+                        (24521, _) => "\"$translucent\" \"1\"\n\"$alpha\" \"0.65\"\n",
+                        (25171 | 36462 | 41755, _) => "\"$nocull\" \"1\"\n",
                         _ if glass == Some(true) => "\"$nocull\" \"1\"\n",
                         _ => "",
                     };
@@ -688,7 +688,8 @@ pub(crate) fn write(
                     } else {
                         String::new()
                     };
-                    let shader = if model_id == 11549
+                    let shader = if glass == Some(true)
+                        || model_id == 11549
                         || model_id == 24521
                         || is_sunray
                         || (model_id == 38150 && texture == Some(110))
@@ -717,6 +718,8 @@ pub(crate) fn write(
                         config.complexity
                     },
                     config.max_pieces,
+                    animation,
+                    model_id == 36515,
                     max_triangles,
                 )?;
                 let asset = Asset {
@@ -753,7 +756,10 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
     let Ok(qc) = fs::read_to_string(source.join("model.qc")) else {
         return Ok(None);
     };
-    for line in qc.lines().filter(|line| line.starts_with("$body ")) {
+    for line in qc
+        .lines()
+        .filter(|line| line.starts_with("$body ") || line.starts_with("$sequence "))
+    {
         let name = line.split('"').nth(1).context("Invalid shared model QC")?;
         if !source.join(name).is_file() {
             return Ok(None);

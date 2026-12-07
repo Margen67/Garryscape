@@ -7,7 +7,7 @@ const float4 Animation : register(c1); // volume phase, reciprocal Source scale
 float4 main(float2 uv : TEXCOORD0, float4 depthProjection : TEXCOORD1) : COLOR {
     float4 sample = tex3D(Noise, float3(uv * Water.w, frac(Animation.x)));
     float3 surfaceColor = 2 * (sample.rrr + float3(0.1, 0.1, 0.15));
-    float surfaceAlpha = sample.a + 0.1;
+    float surfaceAlpha = saturate(sample.a) * 0.45 + 0.12;
 
     float surfaceW = max(depthProjection.z, 0.001);
     float2 screenUv = depthProjection.xy / surfaceW * float2(0.5, -0.5) + 0.5;
@@ -19,7 +19,7 @@ float4 main(float2 uv : TEXCOORD0, float4 depthProjection : TEXCOORD1) : COLOR {
         : 0;
 
     // Composite the surface over the fog, then return straight alpha for Source.
-    float fogAlpha = fog * (1 - surfaceAlpha);
+    float fogAlpha = fog * (0.75 - surfaceAlpha);
     float alpha = surfaceAlpha + fogAlpha;
     return float4((surfaceColor * surfaceAlpha + Water.rgb * fogAlpha) / alpha, alpha);
 }
