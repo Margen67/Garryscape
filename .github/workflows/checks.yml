@@ -88,8 +88,12 @@ jobs:
           Import-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0
           $files = git ls-files -- '*.ps1' '*.psm1' '*.psd1'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # PSScriptAnalyzer 1.25.0 can crash when rules query command metadata in parallel.
+          $rules = (Get-ScriptAnalyzerRule).RuleName | Sort-Object -Unique
           $findings = foreach ($file in $files) {
-            Invoke-ScriptAnalyzer -Path $file -Settings ./PSScriptAnalyzerSettings.psd1
+            foreach ($rule in $rules) {
+              Invoke-ScriptAnalyzer -Path $file -Settings ./PSScriptAnalyzerSettings.psd1 -IncludeRule $rule
+            }
           }
           if ($findings) {
             $findings | Format-Table ScriptName, Line, Severity, RuleName, Message -Wrap
