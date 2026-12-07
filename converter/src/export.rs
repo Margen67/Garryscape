@@ -370,6 +370,7 @@ fn write_native_materials(
 "$vertexnormal" "1"
 "$translucent" "1"
 "$alphablend" "1"
+"$alpha_blend" "1"
 "$depthtest" "1"
 "$cull" "1"
 "$texture1" "_rt_ResolvedFullFrameDepth"

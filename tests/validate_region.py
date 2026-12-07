@@ -368,6 +368,7 @@ def validate(root: str | Path) -> None:
             assert vmt.startswith('"screenspace_general_8tex"\n')
             assert f'"$basetexture" "garryscape/{namespace}/_water_noise"' in vmt
             assert '"$alphablend" "1"' in vmt
+            assert '"$alpha_blend" "1"' in vmt
             assert '"$depthtest" "1"' in vmt
             assert '"$texture1" "_rt_ResolvedFullFrameDepth"' in vmt
             assert '"$vertexnormal" "1"' in vmt
