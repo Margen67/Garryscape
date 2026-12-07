@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -26,24 +27,27 @@ except ModuleNotFoundError as error:
         msg = "Blender was not found. Add it to PATH or run this script inside Blender."
         raise SystemExit(msg) from None
 
+    arguments = sys.argv[1:]
+    if len(arguments) != 1:
+        msg = "Usage: python tools/open_in_blender.py path/to/region.gltf"
+        raise SystemExit(msg) from None
     script = Path(__file__).resolve()
+    preview_path = Path(arguments[0]).resolve(strict=True)
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [blender, "--python-exit-code", "1", "--python", str(script)],
+        [blender, "--python-exit-code", "1", "--python", str(script), "--", str(preview_path)],
         check=False,
     )
     raise SystemExit(result.returncode) from None
 
-editor = bpy.context.space_data
-if isinstance(editor, bpy.types.SpaceTextEditor) and editor.text and editor.text.filepath:
-    # The Blender stubs omit types on optional abspath parameters.
-    folder = Path(bpy.path.abspath(editor.text.filepath)).resolve().parent  # pyright: ignore[reportUnknownMemberType]
+arguments = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+if len(arguments) == 1:
+    path = Path(arguments[0]).resolve(strict=True)
 else:
-    folder = Path(__file__).resolve().parent
-paths = list(folder.glob("*.gltf"))
-if len(paths) != 1:
-    msg = "Expected one glTF in the preview directory"
-    raise RuntimeError(msg)
-path = paths[0]
+    paths = list(Path.cwd().glob("*.gltf"))
+    if len(paths) != 1:
+        msg = "Pass the region glTF after -- or run Blender from the preview directory."
+        raise RuntimeError(msg)
+    path = paths[0]
 startup_types = {"Camera": "CAMERA", "Cube": "MESH", "Light": "LIGHT"}
 scene = cast("bpy.types.Scene | None", bpy.context.scene)
 if scene is not None and (eevee := scene.eevee) is not None:

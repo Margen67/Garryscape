@@ -170,13 +170,14 @@ impl Batch {
         source: &Path,
         game: &Path,
         path: &str,
+        stem: &str,
         cap: NonZeroUsize,
     ) -> Result<Option<Vec<String>>> {
         if self.faces.is_empty() {
             return Ok(None);
         }
         fs::create_dir_all(source)?;
-        let material_dir = format!("materials/models/garryscape/{path}");
+        let material_dir = format!("materials/models/garryscape/{path}/{stem}");
         fs::create_dir_all(game.join(&material_dir))?;
         let mut outputs = Vec::new();
         for (index, material) in self.materials.iter().enumerate() {
@@ -184,7 +185,7 @@ impl Batch {
             fs::write(game.join(&relative), material)?;
             outputs.push(relative);
         }
-        let mut qc = format!("$modelname \"garryscape/{path}/nonsolid.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$mostlyopaque\n");
+        let mut qc = format!("$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n");
         if self.effects.is_empty() {
             qc.push_str("$staticprop\n");
         }

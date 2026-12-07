@@ -178,13 +178,12 @@ fn run() -> Result<()> {
     let id = format!("{x}_{y}");
     let namespace_root = output.join(&name);
     let build = namespace_root.join("regions").join(&id);
-    let shared_images = namespace_root.join("textures");
+    let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
     let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
     region_hash.update(&[x, y]);
     let fingerprint = region_hash.finalize();
-    let models = namespace_root.join("models");
     let marker = build.join("complete.json");
     if !rebuild {
         if let Ok(bytes) = fs::read(&marker) {
@@ -195,7 +194,7 @@ fn run() -> Result<()> {
                         == Some(env!("CARGO_PKG_VERSION"))
                     && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(fingerprint))
-                    && outputs_present(&build, &name, &id, &shared_images, &models)?
+                    && outputs_present(&build, &name, &id, &shared_images, &namespace_root)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -212,7 +211,7 @@ fn run() -> Result<()> {
     let placements = scenery::load(&mut cache, &world, scale, landscape)?;
     let scenery = export::scenery::write(
         &mut cache,
-        &models,
+        &namespace_root,
         &name,
         &id,
         &shared_images,
@@ -223,7 +222,7 @@ fn run() -> Result<()> {
     )?;
     export::write(
         &baked,
-        &build,
+        &namespace_root,
         &name,
         &id,
         max_triangles,
@@ -260,12 +259,11 @@ fn outputs_present(
     name: &str,
     id: &str,
     shared_images: &Path,
-    models_root: &Path,
+    namespace_root: &Path,
 ) -> Result<bool> {
     for path in [
         build.join(format!("preview/{id}.gltf")),
         build.join(format!("preview/{id}.bin")),
-        build.join("preview/open_in_blender.py"),
         build.join("manifest.json"),
     ] {
         if !path.is_file() {
@@ -282,8 +280,8 @@ fn outputs_present(
     if !manifest
         .get("waterBounds")
         .is_none_or(serde_json::Value::is_null)
-        && !build
-            .join(format!("game/materials/garryscape/{name}/_water_noise.vtf"))
+        && !namespace_root
+            .join(format!("materials/garryscape/{name}/_water_noise.vtf"))
             .is_file()
     {
         return Ok(false);
@@ -298,8 +296,8 @@ fn outputs_present(
         let texture = texture_value
             .as_str()
             .context("Invalid texture name in manifest")?;
-        if !build
-            .join(format!("game/materials/garryscape/{name}/{texture}.vtf"))
+        if !namespace_root
+            .join(format!("materials/garryscape/{name}/{texture}.vtf"))
             .is_file()
         {
             return Ok(false);
@@ -311,9 +309,8 @@ fn outputs_present(
     else {
         return Ok(false);
     };
-    let material_directory = build.join(format!(
-        "game/materials/models/garryscape/{name}/regions/{id}"
-    ));
+    let material_directory =
+        namespace_root.join(format!("materials/models/garryscape/{name}/regions/{id}"));
     for (index, material) in materials.iter().enumerate() {
         if !material_directory.join(format!("{index}.vmt")).is_file()
             || (material.get("water").and_then(serde_json::Value::as_bool) == Some(true)
@@ -333,16 +330,11 @@ fn outputs_present(
     let Some(scenery_models) = scenery.get("models").and_then(serde_json::Value::as_array) else {
         return Ok(false);
     };
-    let model_cache = scenery
-        .get("cache")
-        .and_then(serde_json::Value::as_str)
-        .context("Missing shared scenery cache key")?;
-    let scenery_game = models_root.join(model_cache).join("game");
     for (field, base, suffix) in [
-        ("materials", scenery_game.clone(), ""),
+        ("materials", namespace_root.to_owned(), ""),
         (
             "textures",
-            scenery_game.join(format!("materials/garryscape/{name}")),
+            namespace_root.join(format!("materials/garryscape/{name}")),
             ".vtf",
         ),
     ] {
@@ -369,7 +361,7 @@ fn outputs_present(
             .and_then(serde_json::Value::as_str)
             .map_or_else(
                 || build.join("source").join(prop),
-                |location| models_root.join(location),
+                |location| namespace_root.join(location),
             );
         if model.get("solid").and_then(serde_json::Value::as_bool) == Some(true)
             && !source.join("collision.dmx").is_file()
@@ -381,7 +373,10 @@ fn outputs_present(
             return Ok(false);
         }
         let qc = fs::read_to_string(qc_path)?;
-        for line in qc.lines().filter(|l| l.starts_with("$body ")) {
+        for line in qc
+            .lines()
+            .filter(|l| l.starts_with("$body ") || l.starts_with("$sequence "))
+        {
             let file = line.split('"').nth(1).context("Invalid cached QC")?;
             if !source.join(file).is_file() {
                 return Ok(false);

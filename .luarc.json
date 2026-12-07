@@ -45,5 +45,5 @@
         "function_param_name_style": "camel_case",
         "table_field_name_style": "camel_case"
     },
-    "workspace.ignoreDir": ["output", "converter/target", "archive"]
+    "workspace.ignoreDir": ["output", "converter/target", "shadersrc/2009scape/terrain"]
 }

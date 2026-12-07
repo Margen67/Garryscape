@@ -69,36 +69,35 @@ rather than silently substituting a texture.
 For `regions 50 50`, namespace `2009scape`:
 
 ```text
-output/2009scape/
-  textures/<cache-texture-id>.webp
-output/2009scape/regions/50_50/
-  preview/
-    50_50.gltf
-    50_50.bin
-    open_in_blender.py
-  source/<surfaceprop>/
-    model.qc
-    reference_*.dmx
-    collision.dmx
-    compile.log
-  game/
-    models/garryscape/2009scape/regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx,phy}
-    materials/garryscape/2009scape/
-      <cache-texture-id>.vtf
-      _white.vtf
-    materials/models/garryscape/2009scape/regions/50_50/
-      0.vmt ... 22.vmt
-  manifest.json
-  cache-crcs.json
-  complete.json
-  compiled.json
-  compiled-tool.txt
+output/
+  tools/hlsl_compile.exe
+  2009scape/
+    materialsrc/<cache-texture-id>.webp
+    materials/garryscape/2009scape/<cache-texture-id>.vtf
+    materials/models/garryscape/2009scape/
+      regions/50_50/<material>.vmt
+      regions/50_50/nonsolid_<index>/<material>.vmt
+      models/<cache-model-id>/<material>.vmt
+    models/garryscape/2009scape/
+      regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx,phy}
+      regions/50_50/nonsolid_<index>.{mdl,vvd,dx90.vtx}
+      models/<cache-model-id>/<model>.{mdl,vvd,dx90.vtx,phy}
+    modelsrc/<cache-key>/<cache-model-id>/<variant>/
+    shaders/fxc/<shader>.vcs
+    regions/50_50/
+      preview/
+      source/<surfaceprop>/
+      source/nonsolid_<index>/
+      manifest.json
+      cache-crcs.json
+      complete.json
+      compiled.json
+      compiled-tool.txt
 ```
 
-The addon receives model companions, materials, Lua, the
-license, and `data/garryscape/terrain_preview.json`. glTF, DMX, QC, logs, cache files,
-and the working `game/` stay outside the addon. Generated assets are ignored by
-Git; commits contain source, scripts, tests, documentation, and notices only.
+The addon receives the models and materials required by placed scenery or the
+selected model preview, along with terrain, compiled shaders, Lua, the license,
+and the preview manifest. Generated assets are ignored by Git.
 
 Each surface property compiles into its own model. Its QC splits render geometry
 into bodies using the configured maximum triangle count.
@@ -142,7 +141,7 @@ When replacing an existing addon, the installer saves the previous version in
 `%TEMP%` as `garryscape-previous-<guid>`.
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
-Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/textures/`.
+Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/materialsrc/`.
 WebP and VTF encodings are reused across regions in that namespace. The exporter validates cached files against the native pixels and encoder schema.
 The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
 The manifest records WebP checksums for verification.
@@ -150,11 +149,12 @@ The manifest records WebP checksums for verification.
 ### Static scenery
 
 The region export reads scenery placements and model definitions from the cache.
-Scenery DMX, compiled models, and material files are shared by regions under
-`output/<namespace>/models/`. Within that library, a cache and build-options
-key separates incompatible exports. Moving to a new region or rebuilding a
-region reuses valid scenery assets already exported from the same cache with
-the same options. Scenery placement lists stay in the region manifest.
+Scenery source files in `output/<namespace>/modelsrc/` are shared across regions
+for the same cache and build options. Compiled models and materials live in the
+namespace's `models/` and `materials/` folders. Variants of a model share
+identical materials. Placements and the sources for each non-solid scenery
+batch belong to their region. Use `-PreviewModel ID` to install a standalone
+model for scenery that normally appears only in a batch.
 The addon spawns scenery by default using the cache's movement clipping flags.
 Set `garryscape_spawn_scenery 0` before loading the map to disable it.
 For XTEA-encrypted landscapes, the converter looks for the 2009Scape server’s
@@ -209,12 +209,12 @@ lossless WebP and uses standard glTF materials with Blender's own lighting.
 
 ```bash
 # After conversion, open the preview in a new Blender process:
-python output/2009scape/regions/50_50/preview/open_in_blender.py
+python tools/open_in_blender.py output/2009scape/regions/50_50/preview/50_50.gltf
 ```
 
 The script looks for Blender on `PATH` and in Steam's default Windows install
 location. You can also open the script in Blender's Text Editor and choose
-**Run Script** to import into the current scene.
+**Run Script** when Blender was started from the region preview directory.
 
 Direct glTF import in Blender also works.
 

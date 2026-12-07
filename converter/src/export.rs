@@ -24,7 +24,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 35;
+pub(crate) const OUTPUT_SCHEMA: u64 = 36;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -152,13 +152,15 @@ pub(crate) fn write(
     shared_images: &Path,
     scenery: &scenery::Export,
 ) -> Result<()> {
+    let namespace_root = root;
+    let root = namespace_root.join("regions").join(id);
     let source = root.join("source");
-    let materials = root
-        .join("game/materials/models/garryscape")
+    let materials = namespace_root
+        .join("materials/models/garryscape")
         .join(namespace)
         .join("regions")
         .join(id);
-    let source_images = root.join("game/materials/garryscape").join(namespace);
+    let source_images = namespace_root.join("materials/garryscape").join(namespace);
     let preview = root.join("preview");
     for p in [
         source.as_path(),
@@ -176,11 +178,6 @@ pub(crate) fn write(
         preview.join("ground_blending.json"),
         root.join("preview-atlas.png"),
         root.join("preview-encoding.json"),
-        root.join("game/gameinfo.txt"),
-        root.join("game/shaders/fxc/garryscape_terrain_vs30.vcs"),
-        root.join("game/shaders/fxc/garryscape_terrain_ps30.vcs"),
-        root.join("game/shaders/fxc/garryscape_terrain_debug_ps30.vcs"),
-        root.join("../../shaders/hlsl_compile.exe"),
     ] {
         remove_generated_file(&obsolete)?;
     }
@@ -203,13 +200,9 @@ pub(crate) fn write(
         &textures.names,
         &textures.material_bindings,
     )?;
-    fs::write(
-        preview.join("open_in_blender.py"),
-        include_str!("../../tools/open_in_blender.py"),
-    )?;
     let (models, water_bounds, collision_counts) = collision::write_models(
         baked,
-        root,
+        &root,
         &format!("{namespace}/regions/{id}"),
         &props,
         max_triangles,
@@ -254,7 +247,6 @@ fn export_texture(
 ) -> Result<u32> {
     let cache = shared_images.join(".encoded");
     fs::create_dir_all(&cache)?;
-    let shared_vtf = cache.join(format!("{name}.vtf"));
     let webp = shared_images.join(format!("{name}.webp"));
     let stamp = cache.join(format!("{name}.json"));
     let output_vtf = source_images.join(format!("{name}.vtf"));
@@ -265,12 +257,11 @@ fn export_texture(
             serde_json::from_slice::<[u64; 4]>(&saved)
         {
             if schema == OUTPUT_SCHEMA && dimension == u64::try_from(size)? {
-                if let (Ok(vtf), Ok(preview)) = (fs::read(&shared_vtf), fs::read(&webp)) {
+                if let (Ok(vtf), Ok(preview)) = (fs::read(&output_vtf), fs::read(&webp)) {
                     if vtf.ends_with(pixels)
                         && u64::from(crc32fast::hash(&vtf)) == vtf_crc
                         && u64::from(crc32fast::hash(&preview)) == webp_crc
                     {
-                        fs::write(output_vtf, vtf)?;
                         return Ok(u32::try_from(webp_crc)?);
                     }
                 }
@@ -280,7 +271,7 @@ fn export_texture(
 
     let vtf = vtf::encode(pixels, [size, size])?;
     let webp_crc = write_webp(pixels, size, size, &webp)?;
-    publish_texture_file(&shared_vtf, &vtf)?;
+    publish_texture_file(&output_vtf, &vtf)?;
     publish_texture_file(
         &stamp,
         &serde_json::to_vec(&[
@@ -290,8 +281,29 @@ fn export_texture(
             u64::from(crc32fast::hash(&vtf)),
         ])?,
     )?;
-    fs::write(output_vtf, vtf)?;
     Ok(webp_crc)
+}
+
+/// Write a material with tab indentation at every nesting level.
+fn format_vmt(source: &str) -> String {
+    let mut depth = 0_usize;
+    let mut output = String::new();
+    for line in source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line == "}" {
+            depth = depth.saturating_sub(1);
+        }
+        output.push_str(&"\t".repeat(depth));
+        output.push_str(line);
+        output.push('\n');
+        if line == "{" {
+            depth = depth.saturating_add(1);
+        }
+    }
+    output
 }
 
 /// Export repeating native-size textures and engine-lit materials.
@@ -358,14 +370,14 @@ fn write_native_materials(
         };
         fs::write(
             materials.join(format!("{index}{suffix}.vmt")),
-            format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n{surface_material}{color}{blend}}}\n"),
+            format_vmt(&format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n{surface_material}{color}{blend}}}\n")),
         )?;
         if let Some([fog_red, fog_green, fog_blue]) = surface.water_color {
             let uv_scale = surface.scale / 1024.;
             let distance_scale = 2. / baked.scale;
             fs::write(
                 materials.join(format!("{index}.vmt")),
-                format!(
+                format_vmt(&format!(
                     r#""screenspace_general_8tex"
 {{
 "$basetexture" "garryscape/{namespace}/_water_noise"
@@ -398,7 +410,7 @@ fn write_native_materials(
 }}
 }}
 "#
-                ),
+                )),
             )?;
         }
     }

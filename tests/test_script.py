@@ -22,14 +22,13 @@ key=f'{args[1]}_{args[2]}'
 b=out/ns/'regions'/key
 s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
-(b/'game').mkdir(exist_ok=True)
 preview=b/'preview';preview.mkdir(exist_ok=True)
-textures=out/ns/'textures';textures.mkdir(exist_ok=True)
+textures=out/ns/'materialsrc';textures.mkdir(exist_ok=True)
 (textures/'123.webp').write_bytes(b'texture')
 (preview/f'{key}.gltf').write_text('{}')
-m=b/'game/materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exist_ok=True)
+m=out/ns/'materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exist_ok=True)
 (m/'0.vmt').write_text('material')
-t=b/'game/materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
+t=out/ns/'materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 (t/'123.vtf').write_text('texture')
 model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
 entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
@@ -246,7 +245,7 @@ exit $LASTEXITCODE""",
                 build = self.path / "relative output/2009scape/regions/50_50"
                 log = build / "source/concrete/compile.log"
                 self.assertTrue(log.exists())
-                self.assertFalse((build / "game/gameinfo.txt").exists())
+                self.assertFalse((build.parents[1] / "gameinfo.txt").exists())
 
     def test_failure_preserves_previous_installation(self) -> None:
         """Keep the installed addon after a compiler failure."""
@@ -284,7 +283,7 @@ exit $LASTEXITCODE""",
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.counter.exists())
         self.assertFalse(self.addon.exists())
-        self.assertTrue((self.path / "relative output/2009scape/textures/123.webp").is_file())
+        self.assertTrue((self.path / "relative output/2009scape/materialsrc/123.webp").is_file())
 
     def test_region_required(self) -> None:
         """Reject conversion without both region coordinates."""

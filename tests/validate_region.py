@@ -226,6 +226,7 @@ def validate(root: str | Path) -> None:
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
+    namespace_root = root.parents[1]
     assert len(manifest["trianglesPerFloor"]) == 4
     assert manifest["trianglesPerFloor"][0] > 0
     max_triangles = manifest.get("maxTriangles", 2400)
@@ -269,7 +270,7 @@ def validate(root: str | Path) -> None:
             assert not ids.intersection(group)
             ids.update(group)
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(underside_paths)
-        mdl = root / "game" / model["model"]
+        mdl = namespace_root / model["model"]
         physics = mdl.with_suffix(".phy")
         if prop == "water":
             assert model["solid"] is False
@@ -280,7 +281,7 @@ def validate(root: str | Path) -> None:
             assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
             assert mins[2] == math.floor(mins[2])
             if compiled:
-                positions = compiled_positions((root / "game" / model["model"]).with_suffix(".vvd"))
+                positions = compiled_positions(mdl.with_suffix(".vvd"))
                 axes = list(zip(*positions, strict=True))
                 assert all(round(mins[axis], 2) == min(axes[axis]) for axis in range(2))
                 assert all(round(maxs[axis], 2) == max(axes[axis]) for axis in range(3))
@@ -357,8 +358,8 @@ def validate(root: str | Path) -> None:
         assert collision_triangles == manifest["triangles"] - manifest["waterTriangles"]
         assert ground_hulls > 0
         assert ceiling_hulls > 0
-    materials = root / f"game/materials/models/garryscape/{namespace}/regions/{region}"
-    textures = root / f"game/materials/garryscape/{namespace}"
+    materials = namespace_root / f"materials/models/garryscape/{namespace}/regions/{region}"
+    textures = namespace_root / f"materials/garryscape/{namespace}"
     source_textures = {
         name: validate_vtf(textures / f"{name}.vtf") for name in manifest["sourceTextures"]
     }
@@ -403,9 +404,6 @@ def validate(root: str | Path) -> None:
         if texture_path.name == "_white":
             assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
     scenery = manifest["scenery"]
-    model_library = root.parents[1] / "models"
-    model_game = model_library / scenery["cache"] / "game"
-    model_textures = model_game / f"materials/garryscape/{namespace}"
     scenery_models = {model["model"]: model for model in scenery["models"]}
     collision_models = json.loads(
         (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()
@@ -417,12 +415,15 @@ def validate(root: str | Path) -> None:
             assert scenery_models[placement["model"]]["solid"]
     for model in scenery_models.values():
         path = Path(model["model"])
-        assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
-        source = model_library / model["source"]
+        if path.name.startswith("nonsolid_"):
+            assert path.parent.as_posix() == model_root
+        else:
+            assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
+        source = namespace_root / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
         for material_path in model["materials"]:
-            material = (model_game / material_path).read_text()
+            material = (namespace_root / material_path).read_text()
             if model["solid"]:
                 assert f'"$surfaceprop" "{model["surfaceProp"]}"' in material
             else:
@@ -437,7 +438,7 @@ def validate(root: str | Path) -> None:
                 assert len(vertices) <= 16 * budget
                 assert len(faces) <= 28 * budget
         if compiled:
-            model_path = model_game / path
+            model_path = namespace_root / path
             assert model_path.is_file()
             if (source / "effect.smd").is_file():
                 # The moving bones may animate, but the Source-space root must stay at rest.
@@ -451,14 +452,25 @@ def validate(root: str | Path) -> None:
                     bone, flags, step = struct.unpack_from("<BBH", data, record)
                     assert bone != 0 or flags == 0, f"{path} animates its scenery root"
                     record = record + step if step else 0
-            phy = model_game / path.with_suffix(".phy")
+            phy = namespace_root / path.with_suffix(".phy")
             assert phy.is_file() == model["solid"]
             if model["solid"]:
                 assert phy.stat().st_size <= 800_000
     for name in scenery["textures"]:
-        assert (model_textures / f"{name}.vtf").is_file()
+        assert (textures / f"{name}.vtf").is_file()
     for path in scenery["materials"]:
-        assert (model_game / path).is_file()
+        assert (namespace_root / path).is_file()
+    for material in materials.rglob("*.vmt"):
+        depth = 0
+        for line in material.read_text().splitlines():
+            assert line.strip()
+            assert line == line.rstrip()
+            if line.strip() == "}":
+                depth -= 1
+            assert line == "\t" * depth + line.lstrip()
+            if line.strip() == "{":
+                depth += 1
+        assert depth == 0
     if region == "50_50":
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
@@ -466,7 +478,7 @@ def validate(root: str | Path) -> None:
         assert nonsolid
         for placement in nonsolid:
             batch = scenery_models[placement["model"]]
-            assert f"/models/region_{region}_" in batch["model"]
+            assert batch["model"].startswith(f"{model_root}/nonsolid_")
             assert len(batch["materials"]) <= 64
             assert placement["position"] == [0, 0, 0]
     assert "atlasImages" not in manifest
@@ -497,7 +509,7 @@ def validate(root: str | Path) -> None:
         assert "source" not in texture
         image = doc["images"][texture["extensions"][webp_extension]["source"]]
         texture_id = str(surface["texture"]) if surface["texture"] >= 0 else "_white"
-        assert image["uri"] == f"../../../textures/{texture_id}.webp"
+        assert image["uri"] == f"../../../materialsrc/{texture_id}.webp"
         expected_dimensions = source_textures[texture_id][:2]
         webp = (folder / image["uri"]).read_bytes()
         assert zlib.crc32(webp) == manifest["previewTextures"][texture_id]

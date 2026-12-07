@@ -165,6 +165,9 @@ try {
     )
     if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
     if ($Rebuild) { $converterArgs += '--rebuild' }
+    $namespaceOutput = Join-Path $Output $Name
+    [void][IO.Directory]::CreateDirectory($namespaceOutput)
+    $sharedLock = Lock-ModelLibrary (Join-Path $namespaceOutput 'compile.lock')
     & $cli @converterArgs
     if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
 
@@ -200,22 +203,29 @@ try {
 
     "Addon destination: $Addon"
     $source = Join-Path $build 'source'
-    $game = Join-Path $build 'game'
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
-    if ($PreviewModel -and !($manifest.scenery.models | Where-Object {
-                $_.model -ceq $PreviewModel -or $_.model -cmatch "/models/$([regex]::Escape($PreviewModel))/"
-            })) {
-        throw "Model $PreviewModel is unavailable in region $id."
+    $previewAssets = @()
+    if ($PreviewModel) {
+        $previewPattern = "/models/$([regex]::Escape($PreviewModel))/"
+        $previewAssets = @($manifest.scenery.models | Where-Object {
+                $_.model -ceq $PreviewModel -or $_.model -cmatch $previewPattern
+            })
+        if (!$previewAssets) { throw "Model $PreviewModel is unavailable in region $id." }
     }
     $shaderFiles = @()
     if ($manifest.waterBounds) {
         if (!$IsWindows) { throw 'Compiling the HD water shader requires Windows D3DCompile.' }
-        $shaderDirectory = Join-Path $game 'shaders/fxc'
+        $shaderDirectory = Join-Path $namespaceOutput 'shaders/fxc'
         [void][IO.Directory]::CreateDirectory($shaderDirectory)
-        $shaderSource = Join-Path $PSScriptRoot 'shaders'
-        $helperSource = Join-Path $PSScriptRoot 'archive/terrain-shaders/hlsl_compile.rs'
-        $helper = Join-Path $build 'hlsl_compile.exe'
+        $shaderSource = Join-Path $PSScriptRoot "shadersrc/$Name"
+        if (![IO.File]::Exists((Join-Path $shaderSource 'water_vs.hlsl'))) {
+            $shaderSource = Join-Path $PSScriptRoot 'shadersrc/2009scape'
+        }
+        $helperSource = Join-Path $PSScriptRoot 'tools/hlsl_compile.rs'
+        $helperDirectory = Join-Path $Output 'tools'
+        [void][IO.Directory]::CreateDirectory($helperDirectory)
+        $helper = Join-Path $helperDirectory 'hlsl_compile.exe'
         $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
         foreach ($stage in 'vs', 'ps') {
             $hlsl = Join-Path $shaderSource "water_$stage.hlsl"
@@ -228,7 +238,11 @@ try {
                     $rustc = Get-Command rustc -CommandType Application -TotalCount 1
                     Push-Location -LiteralPath $PSScriptRoot
                     try {
-                        & $rustc.Source --edition 2024 -D warnings $helperSource -o $helper
+                        $helperFlags = @(
+                            '--edition', '2024', '-D', 'warnings', '-C', 'target-cpu=native', '-C', 'opt-level=3'
+                            '-C', 'codegen-units=1', '-C', 'lto', '-C', 'panic=abort', '-C', 'strip=symbols'
+                        )
+                        & $rustc.Source @helperFlags $helperSource -o $helper
                         if ($LASTEXITCODE -ne 0) { throw "Shader compiler helper build failed (exit $LASTEXITCODE)." }
                     }
                     finally { Pop-Location }
@@ -240,15 +254,11 @@ try {
         }
     }
     $models = @($manifest.models)
-    $modelLibrary = Join-Path $Output "$Name/models"
-    $sceneryGame = $game
     if ($manifest.scenery -and $manifest.scenery.models) {
         $models += @($manifest.scenery.models)
-        $sceneryGame = Join-Path $modelLibrary "$($manifest.scenery.cache)/game"
-        $sharedLock = Lock-ModelLibrary (Join-Path $sceneryGame 'compile.lock')
     }
     $required = '.mdl', '.vvd', '.dx90.vtx'
-    $suffixes = $required + '.dx80.vtx', '.sw.vtx', '.phy'
+    $suffixes = $required + '.phy'
     $complete = Join-Path $build 'complete.json'
     $compiled = Join-Path $build 'compiled.json'
     $toolMarker = Join-Path $build 'compiled-tool.txt'
@@ -256,7 +266,7 @@ try {
     $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
     $toolSignature = "$toolHash $($compilerFlags -join ' ')"
     $missingOutputs = foreach ($entry in $manifest.models) {
-        $stem = Join-Path $game ($entry.model.Substring(0, $entry.model.Length - 4))
+        $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
         foreach ($suffix in $expected) {
             $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
@@ -273,14 +283,16 @@ try {
     foreach ($entry in $models) {
         $isShared = [bool]$entry.source
         if (!$isShared -and $reuse) { continue }
-        $modelGame = if ($isShared) { $sceneryGame } else { $game }
-        $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
-        $modelSource = if ($isShared) { Join-Path $modelLibrary $entry.source }
+        $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
+        $modelSource = if ($isShared) { Join-Path $namespaceOutput $entry.source }
         else { Join-Path $source $entry.surfaceProp }
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
-        $assetMarker = Join-Path $modelSource 'compiled-tool.txt'
+        $qc = Join-Path $modelSource 'model.qc'
+        $assetMarker = Join-Path $namespaceOutput "modelsrc/.compiled/$($entry.model).txt"
+        $assetSignature = "$toolSignature $($entry.source)"
         if ($isShared -and [IO.File]::Exists($assetMarker) -and
-            $toolSignature -ceq [IO.File]::ReadAllText($assetMarker).Trim()) {
+            $assetSignature -ceq [IO.File]::ReadAllText($assetMarker).Trim() -and
+            (Get-Item -LiteralPath $assetMarker).LastWriteTimeUtc -ge (Get-Item -LiteralPath $qc).LastWriteTimeUtc) {
             $missing = foreach ($suffix in $expected) {
                 $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
                 if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
@@ -290,14 +302,13 @@ try {
                 continue
             }
         }
-        if ($isShared) { [IO.File]::Delete($assetMarker) }
-        $qc = Join-Path $modelSource 'model.qc'
+        if ($isShared -and [IO.File]::Exists($assetMarker)) { [IO.File]::Delete($assetMarker) }
         $log = Join-Path $modelSource 'compile.log'
         "Compiling $qc"
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stem))
         foreach ($suffix in $suffixes) { [IO.File]::Delete("$stem$suffix") }
         [IO.File]::WriteAllText($log, '')
-        $gameInfo = Join-Path $modelGame 'gameinfo.txt'
+        $gameInfo = Join-Path $namespaceOutput 'gameinfo.txt'
         Push-Location -LiteralPath $modelSource
         try {
             [IO.File]::WriteAllText($gameInfo, @'
@@ -314,7 +325,7 @@ try {
 }
 }
 '@)
-            & $StudioMdl -game $modelGame @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
+            & $StudioMdl -game $namespaceOutput @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
             if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
         }
         finally {
@@ -330,7 +341,10 @@ try {
         if (Select-String -LiteralPath $log -Pattern $failurePattern -Quiet) {
             throw "StudioMDL reported errors. See $log."
         }
-        if ($isShared) { [IO.File]::WriteAllText($assetMarker, "$toolSignature`n") }
+        if ($isShared) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($assetMarker))
+            [IO.File]::WriteAllText($assetMarker, "$assetSignature`n")
+        }
     }
     if ($sharedCount) { "Reused $sharedCount compiled scenery models." }
     $maxPhysicsBytes = 800000
@@ -338,18 +352,17 @@ try {
     $terrainModelPaths = @($manifest.models.model)
     foreach ($entry in $models) {
         if (!$entry.solid) { continue }
-        $modelGame = if ($entry.source) { $sceneryGame } else { $game }
-        $stem = Join-Path $modelGame ($entry.model.Substring(0, $entry.model.Length - 4))
+        $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
         $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
         if ($physicsBytes -gt $maxPhysicsBytes) {
             throw ("Model $($entry.model) exceeds the collision PHY budget: " +
-                "$physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game.")
+                "$physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $namespaceOutput.")
         }
         if ($entry.model -cin $terrainModelPaths) { $terrainPhysicsBytes += $physicsBytes }
     }
     if ($terrainPhysicsBytes -gt $maxPhysicsBytes) {
         throw ('Combined terrain collision exceeds the PHY budget: ' +
-            "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $game.")
+            "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $namespaceOutput.")
     }
 
     if (!$reuse) {
@@ -364,12 +377,19 @@ try {
     [void][IO.Directory]::CreateDirectory($parent)
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
-        foreach ($entry in $models) {
-            $modelGame = if ($entry.source) { $sceneryGame } else { $game }
+        $installedScenery = @()
+        if ($manifest.scenery) {
+            $placed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($placement in $manifest.scenery.placements) { [void]$placed.Add($placement.model) }
+            foreach ($asset in $previewAssets) { [void]$placed.Add($asset.model) }
+            $installedScenery = @($manifest.scenery.models | Where-Object { $placed.Contains($_.model) })
+            $manifest.scenery.models = $installedScenery
+        }
+        foreach ($entry in @($manifest.models) + $installedScenery) {
             $stem = $entry.model.Substring(0, $entry.model.Length - 4)
             $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
             foreach ($suffix in $shipped) {
-                $file = Join-Path $modelGame "$stem$suffix"
+                $file = Join-Path $namespaceOutput "$stem$suffix"
                 if ([IO.File]::Exists($file)) {
                     Copy-Asset $file (Join-Path $staged "$stem$suffix")
                 }
@@ -378,11 +398,12 @@ try {
         $materials = "materials/models/garryscape/$region"
         $textures = "materials/garryscape/$Name"
         foreach ($texture in $manifest.sourceTextures) {
-            Copy-Asset (Join-Path $game "$textures/$texture.vtf") (Join-Path $staged "$textures/$texture.vtf")
+            $textureFile = "$textures/$texture.vtf"
+            Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
         }
         if ($manifest.waterBounds) {
             $noise = "$textures/_water_noise.vtf"
-            Copy-Asset (Join-Path $game $noise) (Join-Path $staged $noise)
+            Copy-Asset (Join-Path $namespaceOutput $noise) (Join-Path $staged $noise)
             foreach ($shaderFile in $shaderFiles) {
                 Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
             }
@@ -390,22 +411,26 @@ try {
         if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
         for ($index = 0; $index -lt $manifest.materialCount; $index++) {
             $vmt = "$materials/$index.vmt"
-            Copy-Asset (Join-Path $game $vmt) (Join-Path $staged $vmt)
+            Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
             $surface = if ($manifest.materials) { $manifest.materials[$index] }
             if ($surface.water) {
                 $stockVmt = "$materials/${index}_stock.vmt"
-                Copy-Asset (Join-Path $game $stockVmt) (Join-Path $staged $stockVmt)
+                Copy-Asset (Join-Path $namespaceOutput $stockVmt) (Join-Path $staged $stockVmt)
             }
         }
+        $sceneryTextures = @($installedScenery.textures | Sort-Object -Unique)
+        $sceneryMaterials = @($installedScenery.materials | Sort-Object -Unique)
         if ($manifest.scenery) {
-            foreach ($texture in $manifest.scenery.textures) {
-                if ($texture -cin $manifest.sourceTextures) { continue }
-                $textureFile = "$textures/$texture.vtf"
-                Copy-Asset (Join-Path $sceneryGame $textureFile) (Join-Path $staged $textureFile)
-            }
-            foreach ($vmt in $manifest.scenery.materials) {
-                Copy-Asset (Join-Path $sceneryGame $vmt) (Join-Path $staged $vmt)
-            }
+            $manifest.scenery.textures = $sceneryTextures
+            $manifest.scenery.materials = $sceneryMaterials
+        }
+        foreach ($texture in $sceneryTextures) {
+            if ($texture -cin $manifest.sourceTextures) { continue }
+            $textureFile = "$textures/$texture.vtf"
+            Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
+        }
+        foreach ($vmt in $sceneryMaterials) {
+            Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
         }
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $luaFiles = @(
@@ -418,14 +443,9 @@ try {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
         $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
-        if ($PreviewModel) {
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
-            $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel
-            [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
-        }
-        else {
-            Copy-Asset (Join-Path $build 'manifest.json') $previewManifest
-        }
+        if ($PreviewModel) { $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
+        [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {
             $backupRoot = if ($IsWindows -and $env:TEMP) { Get-FullPath $env:TEMP }

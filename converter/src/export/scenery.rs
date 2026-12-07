@@ -18,7 +18,7 @@ use anyhow::{ensure, Context as _, Result};
 use core::{array, num::NonZeroUsize};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs, io,
     path::Path,
 };
@@ -51,9 +51,9 @@ struct Asset {
     /// Optional alpha applied to a translucent pane entity.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_alpha: Option<u8>,
-    /// Compilation input directory relative to the namespace model library.
+    /// Compilation input directory relative to the namespace output root.
     source: String,
-    /// Material paths relative to the shared game output.
+    /// Material paths relative to the namespace output root.
     materials: Vec<String>,
     /// Texture file stems used by this model.
     textures: BTreeSet<String>,
@@ -511,15 +511,14 @@ pub(crate) fn write(
     let texture_surfaces: BTreeMap<u16, String> =
         serde_json::from_str(include_str!("../../../collision/textures.json"))?;
     let cache_key = format!("{fingerprint:08x}");
-    let game = root.join(&cache_key).join("game");
-    let images = game.join("materials/garryscape").join(namespace);
+    let images = root.join("materials/garryscape").join(namespace);
     fs::create_dir_all(&images)?;
     let library_lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join(&cache_key).join("convert.lock"))?;
+        .open(root.join("convert.lock"))?;
     library_lock.lock()?;
     let mut decoder = None;
     let mut groups = BTreeMap::new();
@@ -543,11 +542,29 @@ pub(crate) fn write(
         ..Export::default()
     };
     let mut unavailable = BTreeSet::new();
+    let mut batch_textures = BTreeSet::new();
     let mut batch = Batch::default();
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
         let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
         let mut mesh_cache = None;
+        let path = format!("{namespace}/models/{model_id}");
+        let material_root = format!("materials/models/garryscape/{path}");
+        let materials = root.join(&material_root);
+        fs::create_dir_all(&materials)?;
+        let mut material_ids = BTreeMap::new();
+        let mut next_material = 0_usize;
+        for entry in fs::read_dir(&materials)? {
+            let file = entry?.path();
+            if let Some(index) = file
+                .file_stem()
+                .and_then(|name| name.to_str()?.parse::<usize>().ok())
+                .filter(|_| file.extension().is_some_and(|extension| extension == "vmt"))
+            {
+                next_material = next_material.max(index.saturating_add(1));
+                let _previous = material_ids.insert(fs::read_to_string(file)?, index);
+            }
+        }
         for ((variant, solid), instances) in variants {
             let parts: &[Option<bool>] = if config.surfaceprop.iter().any(|prop| prop == "glass")
                 && config.surfaceprop.len() == 2
@@ -561,11 +578,11 @@ pub(crate) fn write(
                     solid && !config.surfaceprop.iter().any(|prop| prop == "water");
                 let variant_key =
                     crc32fast::hash(&serde_json::to_vec(&(&variant, collision_enabled, glass))?);
-                let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
+                let source = format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
                 if let Some(asset) =
-                    read_asset(&metadata, &source_dir, &game, &images)?.filter(|asset| asset.solid)
+                    read_asset(&metadata, &source_dir, root, &images)?.filter(|asset| asset.solid)
                 {
                     add_asset(&mut result, asset, &instances);
                     continue;
@@ -632,14 +649,9 @@ pub(crate) fn write(
                     (false, true) => format!("{surface}_{variant_key:08x}"),
                     (false, false) => format!("{variant_key:08x}"),
                 };
-                let path = format!("{namespace}/models/{model_id}");
-                let material_root = format!("materials/models/garryscape/{path}");
-                let materials = game.join(&material_root);
                 let mut asset_materials = Vec::new();
                 let mut asset_textures = BTreeSet::new();
                 fs::create_dir_all(&source_dir)?;
-                fs::create_dir_all(&materials)?;
-                super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
                 let mut names = Vec::new();
                 let collision_geometry = config.collision_textures.as_ref().map(|textures| {
                     triangles
@@ -715,11 +727,6 @@ pub(crate) fn write(
                             fs::write(images.join("_white.vtf"), vtf::encode(&[255; 4], [1; 2])?)?;
                         }
                     }
-                    let name = if index == 0 {
-                        stem.clone()
-                    } else {
-                        format!("{stem}_{index}")
-                    };
                     let image = available.and_then(|id| native.images.get(&i32::from(id)));
                     let alpha = available.is_some_and(|id| !native.is_opaque(id))
                         && image.is_some_and(|rendered| {
@@ -734,7 +741,16 @@ pub(crate) fn write(
                             sunray_effect = format!(
                                 r#"
     "$nocull" "1"
-    "Proxies" {{ "Sine" {{ "sinePeriod" "4.5" "sineMin" "{minimum}" "sineMax" "{opacity}" "resultVar" "$alpha" }} }}
+"Proxies"
+{{
+"Sine"
+{{
+"sinePeriod" "4.5"
+"sineMin" "{minimum}"
+"sineMax" "{opacity}"
+"resultVar" "$alpha"
+}}
+}}
 "#
                             );
                             &sunray_effect
@@ -778,8 +794,23 @@ pub(crate) fn write(
                     } else {
                         String::new()
                     };
-                    fs::write(materials.join(format!("{name}.vmt")),
-                    format!("\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n{material_surface}{cutout}{color}{effects}}}\n"))?;
+                    let material = super::format_vmt(&format!(
+                        "\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n{material_surface}{cutout}{color}{effects}}}\n"
+                    ));
+                    let material_id = match material_ids.entry(material) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let identifier = next_material;
+                            next_material = next_material.saturating_add(1);
+                            super::publish_texture_file(
+                                &materials.join(format!("{identifier}.vmt")),
+                                entry.key().as_bytes(),
+                            )?;
+                            let _binding = entry.insert(identifier);
+                            identifier
+                        }
+                    };
+                    let name = material_id.to_string();
                     asset_materials.push(format!("{material_root}/{name}.vmt"));
                     names.push(name);
                 }
@@ -826,10 +857,11 @@ pub(crate) fn write(
                 };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
                 if !part_solid {
+                    batch_textures.extend(asset.textures.iter().cloned());
                     let material_contents = asset
                         .materials
                         .iter()
-                        .map(|material| fs::read_to_string(game.join(material)))
+                        .map(|material| fs::read_to_string(root.join(material)))
                         .collect::<io::Result<Vec<_>>>()?;
                     batch.add(
                         &triangles,
@@ -849,12 +881,13 @@ pub(crate) fn write(
         result.placements.retain(|placement| placement.solid);
     }
     for (index, partition) in batches.into_iter().enumerate() {
-        let path = format!("{namespace}/models/region_{region_id}_{index}");
-        let source = format!("{cache_key}/region_{region_id}_{index}");
+        let path = format!("{namespace}/regions/{region_id}");
+        let stem = format!("nonsolid_{index}");
+        let source = format!("regions/{region_id}/source/{stem}");
         if let Some(materials) =
-            partition.write(&root.join(&source), &game, &path, max_triangles)?
+            partition.write(&root.join(&source), root, &path, &stem, max_triangles)?
         {
-            let model = format!("models/garryscape/{path}/nonsolid.mdl");
+            let model = format!("models/garryscape/{path}/{stem}.mdl");
             result.placements.push(Instance {
                 model: model.clone(),
                 position: [0.; 3],
@@ -871,7 +904,7 @@ pub(crate) fn write(
                 render_alpha: None,
                 source,
                 materials,
-                textures: BTreeSet::new(),
+                textures: batch_textures.clone(),
             });
         }
     }
