@@ -69,6 +69,8 @@ pub(crate) struct Textures {
     pub images: BTreeMap<i32, Texture>,
     /// Special-effect classifications indexed by texture ID.
     effects: Vec<u8>,
+    /// Whether the native material treats its texture as opaque.
+    opaque: Vec<bool>,
     /// Native image dimensions indexed by texture ID.
     sizes: Vec<usize>,
     /// Native floor-color brightness interpolation factor.
@@ -79,6 +81,11 @@ pub(crate) struct Textures {
     active: HashSet<i32>,
 }
 impl Textures {
+    /// Whether RT4 renders this texture without a cutout.
+    pub(crate) fn is_opaque(&self, id: u16) -> bool {
+        self.opaque.get(usize::from(id)).copied().unwrap_or(false)
+    }
+
     /// Read texture metadata from the native cache.
     #[allow(
         clippy::indexing_slicing,
@@ -104,6 +111,7 @@ impl Textures {
             .take(count)
             .collect::<Result<Vec<_>>>()?;
         let mut effects = vec![0; count];
+        let mut opaque = vec![false; count];
         let mut sizes = vec![128; count];
         let mut brightness = vec![0; count];
         let mut boost = vec![0; count];
@@ -117,6 +125,7 @@ impl Textures {
                 } else {
                     let b = r.u8()?;
                     match field {
+                        1_i32 => opaque[i] = b == 1,
                         2_i32 => sizes[i] = if b == 1 { 64 } else { 128 },
                         6_i32 => effects[i] = b,
                         5_i32 => brightness[i] = b,
@@ -130,6 +139,7 @@ impl Textures {
         Ok(Self {
             images: BTreeMap::new(),
             effects,
+            opaque,
             sizes,
             brightness,
             boost,

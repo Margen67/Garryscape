@@ -23,6 +23,8 @@ pub(crate) struct Placement {
     pub position: [f32; 3],
     /// Source yaw in degrees.
     pub yaw: i32,
+    /// Pitch and roll for terrain-aligned ground decor.
+    pub slope: [f32; 2],
     /// Whether this instance blocks movement in the game.
     pub solid: bool,
     /// Per-axis native scaling factors, where 128 is unchanged.
@@ -43,6 +45,8 @@ struct Definition {
     size: [i32; 2],
     /// Movement clipping mode.
     clip: u8,
+    /// Whether ground decoration follows the terrain.
+    align_ground: bool,
     /// Whether clipping is disabled independently of shape.
     force_no_clip: bool,
     /// Whether the model is mirrored.
@@ -65,6 +69,7 @@ impl Default for Definition {
             models: Vec::new(),
             size: [1; 2],
             clip: 2,
+            align_ground: false,
             force_no_clip: false,
             mirror: false,
             scale: [128; 3],
@@ -106,7 +111,8 @@ fn definition(data: &[u8]) -> Result<Definition> {
             14 | 15 => result.size[usize::from(code - 14)] = i32::from(reader.u8()?),
             17 => result.clip = 0,
             27 => result.clip = 1,
-            18 | 21..=23 | 64 | 73 | 82 | 88..=91 | 94..=97 => {}
+            21 => result.align_ground = true,
+            18 | 22 | 23 | 64 | 73 | 82 | 88..=91 | 94..=97 => {}
             19 | 28 | 29 | 39 | 69 | 75 | 81 | 101 => {
                 let _: u8 = reader.u8()?;
             }
@@ -130,8 +136,7 @@ fn definition(data: &[u8]) -> Result<Definition> {
             62 => result.mirror = true,
             65..=67 => result.scale[usize::from(code - 65)] = reader.u16()?,
             70..=72 => {
-                result.offset[usize::from(code - 70)] =
-                    i32::from(reader.u16()?.cast_signed()) * 4_i32;
+                result.offset[usize::from(code - 70)] = i32::from(reader.u16()?.cast_signed());
             }
             74 => result.force_no_clip = true,
             77 | 92 => {
@@ -297,6 +302,10 @@ pub(crate) fn read_landscape(
 
 /// Expand each landscape location into its model instances.
 #[allow(
+    clippy::too_many_lines,
+    reason = "apply native positioning, orientation and clipping together"
+)]
+#[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::cast_precision_loss,
@@ -314,6 +323,8 @@ pub(crate) fn load(
     scale: f32,
     map: Vec<Locations>,
 ) -> Result<Vec<Placement>> {
+    let collision: BTreeMap<u16, bool> =
+        serde_json::from_str(include_str!("../../collision/model-solidity.json"))?;
     let mut result = Vec::new();
     for location in map {
         let def = load_definition(cache, location.id)?;
@@ -360,21 +371,67 @@ pub(crate) fn load(
                 if model_shape != lookup {
                     continue;
                 }
-                let yaw = -90 * rotation - if shape == 11 { 45 } else { 0 };
-                result.push(Placement {
-                    model,
-                    position,
-                    yaw,
-                    solid,
-                    scale: def.scale,
-                    mirror: def.mirror,
-                    colors: def.colors.clone(),
-                    textures: def.textures.clone(),
-                });
-                if shape == 2 || shape == 8 {
-                    let mut second = result.last().context("Missing scenery corner")?.clone();
-                    second.yaw += if shape == 2 { -90 } else { 180 };
-                    result.push(second);
+                let orientations = match shape {
+                    2 => vec![(rotation, !def.mirror, 0), (rotation + 1, def.mirror, 0)],
+                    6 | 11 => vec![(rotation, def.mirror, -45)],
+                    7 => vec![(rotation + 2, def.mirror, -45)],
+                    8 => vec![(rotation, def.mirror, -45), (rotation + 2, def.mirror, -45)],
+                    _ => vec![(rotation, def.mirror, 0)],
+                };
+                for (quadrant, mirror, extra_yaw) in orientations {
+                    let yaw = -90 * quadrant + extra_yaw;
+                    let mut model_scale = def.scale;
+                    // RT4 scales along scene axes after the quarter-turn.
+                    if quadrant & 1 != 0 {
+                        model_scale.swap(0, 2);
+                    }
+                    let slope = if shape == 22 && def.align_ground {
+                        let gradient_x = (world.tile(plane, x, y + 1).height
+                            - world.tile(plane, x, y).height)
+                            as f32
+                            / 128.;
+                        let gradient_y = (world.tile(plane, x, y).height
+                            - world.tile(plane, x + 1, y).height)
+                            as f32
+                            / 128.;
+                        let (sin, cos) = (yaw as f32).to_radians().sin_cos();
+                        [
+                            -gradient_y
+                                .mul_add(sin, gradient_x * cos)
+                                .atan()
+                                .to_degrees(),
+                            gradient_x
+                                .mul_add(-sin, gradient_y * cos)
+                                .atan()
+                                .to_degrees(),
+                        ]
+                    } else {
+                        [0.; 2]
+                    };
+                    let mut model_position = position;
+                    if matches!(shape, 6..=8) {
+                        let [dx, dz] = match quadrant & 3 {
+                            0 => [45, -45],
+                            1 => [-45, -45],
+                            2 => [-45, 45],
+                            _ => [45, 45],
+                        };
+                        model_position[0] = (dz as f32 * f32::from(def.scale[2]) / 128.)
+                            .mul_add(-unit, model_position[0]);
+                        model_position[1] = (dx as f32 * f32::from(def.scale[0]) / 128.)
+                            .mul_add(unit, model_position[1]);
+                    }
+                    result.push(Placement {
+                        model,
+                        position: model_position,
+                        yaw,
+                        slope,
+                        solid: collision.get(&model).copied().unwrap_or(solid),
+                        scale: model_scale,
+                        mirror,
+                        colors: def.colors.clone(),
+                        textures: def.textures.clone(),
+                    });
                 }
             }
         }

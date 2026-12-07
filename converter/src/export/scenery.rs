@@ -7,10 +7,10 @@ use crate::{
     region::{Triangle, Vertex},
     scenery::Placement,
     terrain,
-    textures::Textures,
+    textures::{Texture, Textures},
 };
 use anyhow::{ensure, Context as _, Result};
-use core::num::NonZeroUsize;
+use core::{array, num::NonZeroUsize};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,6 +58,8 @@ struct Instance {
     position: [f32; 3],
     /// Source heading in degrees.
     yaw: i32,
+    /// Source pitch and roll.
+    slope: [f32; 2],
     /// Whether compiled physics or placement collision is required.
     solid: bool,
 }
@@ -108,6 +110,42 @@ fn palette() -> Vec<u8> {
     output
 }
 
+/// Approximate RT4 texture modulation with a shared tint per model material.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops,
+    clippy::indexing_slicing,
+    reason = "cache color modulation and face averaging"
+)]
+fn model_tint(colors: &[u16], texture: Option<&Texture>) -> String {
+    if colors.is_empty() {
+        return String::new();
+    }
+    let brightness = texture.map_or(0., |image| f32::from(image.brightness)) / 256.;
+    let gain = 1. + texture.map_or(0., |image| f32::from(image.boost)) / 256.;
+    let mut sums = [0.; 3];
+    for &color in colors {
+        let hue = f32::from(color >> 10_i32) / 64. + 0.007_812_5;
+        let saturation = f32::from((color >> 7_i32) & 7) / 8. + 0.0625;
+        let light = f32::from(color & 127) / 128.;
+        let amplitude = saturation * light.min(1. - light);
+        for (sum, phase) in sums.iter_mut().zip([0., 8., 4.]) {
+            let phase_coord = (hue * 12. + phase).rem_euclid(12.);
+            let channel =
+                light - amplitude * (phase_coord - 3.).min(9. - phase_coord).clamp(-1., 1.);
+            *sum += (channel * (1. - brightness) + brightness) * gain;
+        }
+    }
+    let [red, green, blue] = sums.map(|sum| (sum / colors.len() as f32).clamp(0., 1.));
+    if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
+        String::new()
+    } else {
+        format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
+    }
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::float_arithmetic,
@@ -149,6 +187,35 @@ fn project(point: [f32; 3], [origin, end_u, end_v]: [[f32; 3]; 3]) -> Option<[f3
     })
 }
 
+/// Return the unnormalized face normal so collapsed triangles can be discarded.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "native triangle cross product"
+)]
+fn face_normal([first, second, third]: [[f32; 3]; 3]) -> [f32; 3] {
+    let [ax, ay, az] = subtract(second, first);
+    let [bx, by, bz] = subtract(third, first);
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+}
+
+/// Keep adjacent faces on a common texture grid for complex projections.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "convert native texture grid to repeats"
+)]
+fn planar_uv([east, height, north]: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let [nx, ny, nz] = normal.map(f32::abs);
+    let coords = if ny >= nx.max(nz) {
+        [east, north]
+    } else if nx >= nz {
+        [north, height]
+    } else {
+        [east, height]
+    };
+    coords.map(|coordinate| coordinate / 128.)
+}
+
 /// Transform one mesh variant and retain native cache texture assignments.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -159,7 +226,11 @@ fn project(point: [f32; 3], [origin, end_u, end_v]: [[f32; 3]; 3]) -> Option<[f3
     clippy::indexing_slicing,
     reason = "decode positions, normals and texture coordinates from validated model indices"
 )]
-fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<Option<u16>>) {
+fn geometry(
+    mesh: &Mesh,
+    variant: &Variant,
+    scale: f32,
+) -> (Vec<Triangle>, Vec<Option<u16>>, Vec<Vec<u16>>) {
     let unit = scale * 0.5 / 128.;
     let [sx, sy, sz] = variant.scale.map(|value| unit * f32::from(value));
     let points: Vec<_> = mesh
@@ -174,16 +245,15 @@ fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<O
         })
         .collect();
     let mut bindings = Vec::new();
+    let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
     for face in &mesh.faces {
         let mut order = face.indices;
         if variant.mirror {
             order.swap(1, 2);
         }
-        let [first, second, third] = order.map(|index| points[index]);
-        let [ax, ay, az] = subtract(second, first);
-        let [bx, by, bz] = subtract(third, first);
-        let cross = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+        let positions = order.map(|index| points[index]);
+        let cross = face_normal(positions);
         if cross.iter().all(|value| value.abs() < 0.0001) {
             continue;
         }
@@ -197,6 +267,7 @@ fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<O
             .unwrap_or_else(|| {
                 let index = bindings.len();
                 bindings.push(texture);
+                colors.push(Vec::new());
                 index
             });
         let color = variant
@@ -204,22 +275,38 @@ fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<O
             .get(&face.color)
             .copied()
             .unwrap_or(face.color);
+        colors[binding].push(color);
         let palette_uv = [
             (f32::from(color & 255) + 0.5) / 256.,
             (f32::from(color >> 8_i32) + 0.5) / 256.,
         ];
+        let native_point = |index: usize| mesh.vertices[index].map(|coordinate| coordinate as f32);
         let anchor = face
             .anchor
             .filter(|indices| indices.iter().all(|&index| index < points.len()))
-            .unwrap_or(face.indices)
-            .map(|index| points[index]);
-        let vertices = [first, second, third].map(|pos| {
-            let uv = if texture.is_some() {
-                project(pos, anchor).unwrap_or([0.; 2])
-            } else {
+            .map(|indices| indices.map(native_point));
+        let native_normal = face_normal(face.indices.map(native_point));
+        let vertices = array::from_fn(|index| {
+            let native_index = order[index];
+            let point = native_point(native_index);
+            let uv = if texture.is_none() {
                 palette_uv
+            } else if let Some(basis) = anchor {
+                project(point, basis).unwrap_or([0.; 2])
+            } else if face.projected {
+                planar_uv(point, native_normal)
+            } else if native_index == face.indices[0] {
+                [0., 1.]
+            } else if native_index == face.indices[1] {
+                [1., 1.]
+            } else {
+                [0., 0.]
             };
-            Vertex { pos, normal, uv }
+            Vertex {
+                pos: positions[index],
+                normal,
+                uv,
+            }
         });
         triangles.push(Triangle {
             vertices,
@@ -229,7 +316,7 @@ fn geometry(mesh: &Mesh, variant: &Variant, scale: f32) -> (Vec<Triangle>, Vec<O
             overhead: false,
         });
     }
-    (triangles, bindings)
+    (triangles, bindings, colors)
 }
 
 #[allow(
@@ -317,7 +404,7 @@ pub(crate) fn write(
                 .as_mut()
                 .context("Missing scenery texture decoder")?;
 
-            let (triangles, bindings) = geometry(mesh, &variant, scale);
+            let (triangles, bindings, colors) = geometry(mesh, &variant, scale);
             if triangles.is_empty() {
                 continue;
             }
@@ -356,7 +443,7 @@ pub(crate) fn write(
             fs::create_dir_all(&materials)?;
             super::remove_generated_file(&source_dir.join("compiled-tool.txt"))?;
             let mut names = Vec::new();
-            for (index, texture) in bindings.into_iter().enumerate() {
+            for (index, (texture, face_colors)) in bindings.into_iter().zip(colors).enumerate() {
                 let uses_palette = texture.is_none();
                 let available = texture.filter(|&id| {
                     if unavailable.contains(&id) {
@@ -404,14 +491,22 @@ pub(crate) fn write(
                 } else {
                     format!("{stem}_{index}")
                 };
-                let alpha = available
-                    .and_then(|id| native.images.get(&i32::from(id)))
-                    .is_some_and(|image| {
-                        image.pixels.iter().any(|&[_, _, _, opacity]| opacity < 255)
-                    });
-                let cutout = if alpha { "\"$alphatest\" \"1\"\n" } else { "" };
+                let image = available.and_then(|id| native.images.get(&i32::from(id)));
+                let alpha = available.is_some_and(|id| !native.is_opaque(id))
+                    && image
+                        .is_some_and(|rendered| rendered.pixels.iter().any(|pixel| pixel[3] < 255));
+                let cutout = if alpha {
+                    "\"$alphatest\" \"1\"\n\"$alphatestreference\" \"0.01\"\n"
+                } else {
+                    ""
+                };
+                let color = if texture.is_some() {
+                    model_tint(&face_colors, image)
+                } else {
+                    String::new()
+                };
                 fs::write(materials.join(format!("{name}.vmt")),
-                    format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{surface}\"\n{cutout}}}\n"))?;
+                    format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n\"$surfaceprop\" \"{surface}\"\n{cutout}{color}}}\n"))?;
                 asset_materials.push(format!("{material_root}/{name}.vmt"));
                 names.push(name);
             }
@@ -474,6 +569,7 @@ fn add_asset(export: &mut Export, asset: Asset, instances: Vec<Placement>) {
             model: asset.model.clone(),
             position: instance.position,
             yaw: instance.yaw,
+            slope: instance.slope,
             solid: instance.solid,
         });
     }

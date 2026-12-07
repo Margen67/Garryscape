@@ -54,6 +54,9 @@ The 2009Scape Server repository is not needed for this milestone.
 
 # Override the installed addon location:
 ./convert.ps1 regions 50 50 -Addon 'D:/Steam/GarrysMod/garrysmod/addons/garryscape'
+
+# Open the garryscape map to preview only a cooking pot:
+./convert.ps1 regions 50 50 -PreviewModel 4645
 ```
 
 Coordinates are mandatory. `-Help` lists all options. The Rust CLI also supports
@@ -161,8 +164,15 @@ For XTEA-encrypted landscapes, the converter looks for the 2009Scape server’s
 location or for an [OpenRS2 per-cache JSON export](https://archive.openrs2.org/api).
 Plaintext landscapes need no key file. Missing or mismatched keys
 are reported with the region and JS5 group ID.
-Non-blocking instances are spawned without collision. Blocking models use
-simple baked convex proxies. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
+Non-blocking instances are spawned without collision. Small, thick blocking
+models use a baked convex hull around the source geometry. Larger or thin
+pieces keep the inexpensive box proxy. Model-specific clipping overrides live
+in `collision/model-solidity.json`.
+
+Set `garryscape_preview_model` to a model ID or its full installed path before
+loading `garryscape` to inspect it by itself. The camera starts in noclip facing
+the model. Set the variable to `region` to bypass an installed `-PreviewModel`
+selection. Cache model IDs use `models/garryscape/<namespace>/models/<id>/`.
 The primary material takes the surface-property name. Additional material
 bindings and models with multiple cache variants have filename suffixes.
 Models share cache-ID VTFs with the terrain wherever they use the same texture.

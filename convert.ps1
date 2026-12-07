@@ -14,6 +14,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'output'),
     [string]$StudioMdl = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe',
     [string]$Addon = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape',
+    [string]$PreviewModel,
     [switch]$PreviewOnly,
     [switch]$Rebuild,
     [Alias('h')][switch]$Help
@@ -79,6 +80,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -Output PATH      Build and preview directory (default: output beside this script)
   -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
   -Addon PATH       Compiled model and material destination
+  -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
   -Rebuild          Regenerate converted assets
 Only terrain is implemented. Region coordinates are required.
@@ -198,6 +200,11 @@ try {
     $game = Join-Path $build 'game'
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
+    if ($PreviewModel -and !($manifest.scenery.models | Where-Object {
+                $_.model -ceq $PreviewModel -or $_.model -cmatch "/models/$([regex]::Escape($PreviewModel))/"
+            })) {
+        throw "Model $PreviewModel is unavailable in region $id."
+    }
     $shaderFiles = @()
     if ($manifest.waterBounds) {
         if (!$IsWindows) { throw 'Compiling the HD water shader requires Windows D3DCompile.' }
@@ -406,7 +413,15 @@ try {
         foreach ($lua in $luaFiles) {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
-        Copy-Asset (Join-Path $build 'manifest.json') (Join-Path $staged 'data/garryscape/terrain_preview.json')
+        $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
+        if ($PreviewModel) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
+            $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel
+            [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
+        }
+        else {
+            Copy-Asset (Join-Path $build 'manifest.json') $previewManifest
+        }
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {
             $backupRoot = if ($IsWindows -and $env:TEMP) { Get-FullPath $env:TEMP }

@@ -74,7 +74,7 @@ end, hookId);
 hook.Add("InitPostEntity", "Garryscape.WaterMaterial", updateWaterModels);
 hook.Add("NetworkEntityCreated", "Garryscape.WaterMaterial", updateWaterModel);
 hook.Add("NeedsDepthPass", hookId, function()
-    if customShader:GetBool() and enabled:GetBool() then return true; end
+    if not GetGlobalBool("GarryscapeModelPreview") and customShader:GetBool() and enabled:GetBool() then return true; end
 end);
 updateWaterModels();
 updateFog();

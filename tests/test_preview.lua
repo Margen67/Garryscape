@@ -81,6 +81,10 @@ timer = {
 ---@return ConVar
 ---@diagnostic disable-next-line: name-style-check
 function CreateConVar(name, default)
+    if name == "garryscape_preview_model" then
+        assert(default == "");
+        return {GetString = function() return {Trim = function() return ""; end}; end} --[[@as ConVar]];
+    end
     assert(name == "garryscape_spawn_scenery" and default == "1");
     return {GetBool = function() return default == "1"; end} --[[@as ConVar]];
 end
@@ -107,6 +111,12 @@ util = {
     end
 };
 
+---@param key string
+---@param value boolean
+---@diagnostic disable-next-line: name-style-check
+function SetGlobalBool(key, value)
+    assert(key == "GarryscapeModelPreview" and type(value) == "boolean");
+end
 MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
 ents = {
@@ -209,6 +219,16 @@ assert(#entities == 0 and #errors == 1);
 validModel = true;
 hooks.InitPostEntity();
 assert(entities[1].model == "models/garryscape/2009scape/regions/50_50/concrete.mdl");
+local targetModel = "models/garryscape/530/models/4645/solidmetal.mdl";
+reset("garryscape", {
+    models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},
+    previewModel = "4645",
+    scenery = {models = {{model = targetModel, solid = true}}, placements = {}}
+});
+hooks.InitPostEntity();
+assert(#entities == 1 and entities[1].model == targetModel);
+assert(entities[1].GarryscapeScenery and entities[1].solid == "6");
+
 local waterVolume, waterSpawnCount = nil, 0;
 rawset(_G, "WLWater", {
     Spawn = function(playerOwner, mins, maxs)

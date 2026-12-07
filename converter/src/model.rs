@@ -15,6 +15,8 @@ pub(crate) struct Face {
     pub texture: Option<u16>,
     /// Optional vertex indices defining texture coordinates.
     pub anchor: Option<[usize; 3]>,
+    /// Whether the texture uses a non-vertex projection.
+    pub projected: bool,
 }
 
 /// Decoded native model geometry.
@@ -181,12 +183,19 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
             (None, None)
         };
         let anchor = anchor_id.and_then(|id| anchors.get(usize::from(id)).copied().flatten());
-        if opacity < 255 && (!extended || info & 2 == 0) {
+        if opacity < 255 && (!extended || info != 2) {
             faces.push(Face {
                 indices,
-                color,
+                color: if !extended && texture.is_some() {
+                    127
+                } else {
+                    color
+                },
                 texture,
                 anchor,
+                projected: anchor_id
+                    .and_then(|id| map_types.get(usize::from(id)))
+                    .is_some_and(|&mapping| mapping != 0),
             });
         }
     }

@@ -2,6 +2,10 @@
 -- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
 local spawnScenery = CreateConVar("garryscape_spawn_scenery", "1", 0, "Spawn scenery when loading Garryscape.");
+local previewModel = CreateConVar("garryscape_preview_model", "", 0,
+    "Preview one installed model by cache ID or full model path. Empty loads the region.");
+---@type Entity?
+local isolatedModel;
 local origin = Vector(0, 0, -12000);
 local position = Vector(0, 0, -10400);
 
@@ -14,13 +18,16 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field model string
 ---@field position number[]
 ---@field yaw number
+---@field slope? number[]
 ---@field solid boolean
 ---@class GarryscapeSceneryConfig
 ---@field placements GarryscapeSceneryPlacement[]
+---@field models? GarryscapeTerrainModel[]
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
 ---@field waterBounds? number[][]
+---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
 local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
 if config then
@@ -35,8 +42,17 @@ hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
     timer.Simple(0, function()
         if not IsValid(ply) then return; end
         ply:SetMoveType(MOVETYPE_NOCLIP);
-        ply:SetPos(position);
-        ply:SetEyeAngles(Angle(89, 0, 0));
+        local model = isolatedModel;
+        if model and IsValid(model) then
+            local center = model:LocalToWorld(model:OBBCenter());
+            local distance = math.max(96, (model:OBBMaxs() - model:OBBMins()):Length() * 1.25);
+            local eye = center + Vector(1, -1, 0.6):GetNormalized() * distance;
+            ply:SetPos(eye - ply:GetViewOffset());
+            ply:SetEyeAngles((center - eye):Angle());
+        else
+            ply:SetPos(position);
+            ply:SetEyeAngles(Angle(89, 0, 0));
+        end
     end);
 end);
 
@@ -65,7 +81,30 @@ local function spawnWater(bounds)
     if not id then ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n"); end
 end
 
+---@param assets GarryscapeTerrainModel[]
+---@param selection string
+local function spawnSingleModel(assets, selection)
+    for _, entry in ipairs(assets) do
+        local path = entry.model;
+        if path == selection or path:match("/models/(%d+)/") == selection then
+            if not util.IsValidModel(path) then break; end
+            local ent = ents.Create("prop_dynamic_override");
+            if not IsValid(ent) then break; end
+            ent:SetName("garryscape_terrain_preview");
+            ent:SetModel(path);
+            ent:SetPos(origin);
+            ent:SetNW2Bool("GarryscapeScenery", true);
+            ent:SetKeyValue("solid", entry.solid and "6" or "0");
+            ent:Spawn();
+            isolatedModel = ent;
+            return;
+        end
+    end
+    ErrorNoHalt("[Garryscape] Model is unavailable in this addon: " .. selection .. "\n");
+end
+
 local function spawnTerrain()
+    isolatedModel = nil;
     if waterApi and waterId then
         waterApi.RemoveBox(waterId);
         waterId = nil;
@@ -76,6 +115,14 @@ local function spawnTerrain()
 
     if not config or not config.models then
         ErrorNoHalt("[Garryscape] Missing terrain preview manifest; convert the region again.\n");
+        return;
+    end
+    local selection = previewModel:GetString():Trim():lower();
+    if selection == "" then selection = config.previewModel or ""; end
+    local previewing = selection ~= "" and selection ~= "region";
+    SetGlobalBool("GarryscapeModelPreview", previewing);
+    if previewing then
+        spawnSingleModel(config.scenery and config.scenery.models or {}, selection);
         return;
     end
     for _, entry in ipairs(config.models) do
@@ -105,7 +152,8 @@ local function spawnTerrain()
                     ent:SetName("garryscape_terrain_preview");
                     ent:SetModel(entry.model);
                     ent:SetPos(Vector(origin.x + pos[1], origin.y + pos[2], origin.z + pos[3]));
-                    ent:SetAngles(Angle(0, entry.yaw, 0));
+                    local slope = entry.slope or {0, 0};
+                    ent:SetAngles(Angle(slope[1], entry.yaw, slope[2]));
                     ent:SetNW2Bool("GarryscapeScenery", true);
                     ent:SetKeyValue("solid", entry.solid and "6" or "0");
                     ent:Spawn();

@@ -340,6 +340,38 @@ fn collision_body(
     )
 }
 
+/// Use the actual silhouette for small, adequately thick scenery pieces.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    clippy::indexing_slicing,
+    reason = "measure perpendicular thickness against a model face"
+)]
+fn use_scenery_hull(triangles: &[Triangle]) -> bool {
+    let Some(first) = triangles.first() else {
+        return false;
+    };
+    if triangles.len() > 128 {
+        return false;
+    }
+    let first_vertex = first.vertices[0];
+    let (pos, normal) = (first_vertex.pos, first_vertex.normal);
+    let (low, high) = triangles
+        .iter()
+        .flat_map(|triangle| triangle.vertices)
+        .fold((0_f32, 0_f32), |(low, high), vertex| {
+            let distance = vertex
+                .pos
+                .into_iter()
+                .zip(pos)
+                .zip(normal)
+                .map(|((point, origin), axis)| (point - origin) * axis)
+                .sum::<f32>();
+            (low.min(distance), high.max(distance))
+        });
+    high - low >= 1.
+}
+
 /// Write static scenery assets and a single convex blocking proxy when applicable.
 #[allow(
     clippy::too_many_arguments,
@@ -368,60 +400,74 @@ pub(super) fn write_scenery(
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     if solid {
-        let mut mins = [f32::INFINITY; 3];
-        let mut maxs = [f32::NEG_INFINITY; 3];
-        for point in triangles.iter().flat_map(|triangle| triangle.vertices) {
-            for ((min, max), value) in mins.iter_mut().zip(&mut maxs).zip(point.pos) {
-                *min = min.min(value);
-                *max = max.max(value);
+        if use_scenery_hull(triangles) {
+            // StudioMDL builds one convex hull around the model's own points.
+            let vertices = triangles.len().saturating_mul(3);
+            super::collision::CollisionCounts {
+                vertices,
+                triangles: triangles.len(),
             }
-        }
-        for (lo, hi) in mins.iter_mut().zip(&mut maxs) {
-            if *hi - *lo < 2. {
-                *lo -= 1.;
-                *hi += 1.;
+            .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(
+                source.join("collision.dmx"),
+                named_body(triangles, 0, &[], true),
+            )?;
+        } else {
+            let mut mins = [f32::INFINITY; 3];
+            let mut maxs = [f32::NEG_INFINITY; 3];
+            for point in triangles.iter().flat_map(|triangle| triangle.vertices) {
+                for ((min, max), value) in mins.iter_mut().zip(&mut maxs).zip(point.pos) {
+                    *min = min.min(value);
+                    *max = max.max(value);
+                }
             }
+            for (lo, hi) in mins.iter_mut().zip(&mut maxs) {
+                if *hi - *lo < 2. {
+                    *lo -= 1.;
+                    *hi += 1.;
+                }
+            }
+            let [min_x, min_y, min_z] = mins;
+            let [max_x, max_y, max_z] = maxs;
+            let vertices = [
+                [min_x, min_y, min_z],
+                [max_x, min_y, min_z],
+                [max_x, max_y, min_z],
+                [min_x, max_y, min_z],
+                [min_x, min_y, max_z],
+                [max_x, min_y, max_z],
+                [max_x, max_y, max_z],
+                [min_x, max_y, max_z],
+            ]
+            .map(|pos| Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0., 0.],
+            });
+            let faces = vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ];
+            super::collision::CollisionCounts {
+                vertices: vertices.len(),
+                triangles: faces.len(),
+            }
+            .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(
+                source.join("collision.dmx"),
+                mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+            )?;
         }
-        let [min_x, min_y, min_z] = mins;
-        let [max_x, max_y, max_z] = maxs;
-        let vertices = [
-            [min_x, min_y, min_z],
-            [max_x, min_y, min_z],
-            [max_x, max_y, min_z],
-            [min_x, max_y, min_z],
-            [min_x, min_y, max_z],
-            [max_x, min_y, max_z],
-            [max_x, max_y, max_z],
-            [min_x, max_y, max_z],
-        ]
-        .map(|pos| Vertex {
-            pos,
-            normal: [0., 0., 1.],
-            uv: [0., 0.],
-        });
-        let faces = vec![
-            [0, 2, 1],
-            [0, 3, 2],
-            [4, 5, 6],
-            [4, 6, 7],
-            [0, 1, 5],
-            [0, 5, 4],
-            [1, 2, 6],
-            [1, 6, 5],
-            [2, 3, 7],
-            [2, 7, 6],
-            [3, 0, 4],
-            [3, 4, 7],
-        ];
-        super::collision::CollisionCounts {
-            vertices: vertices.len(),
-            triangles: faces.len(),
-        }
-        .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-        fs::write(
-            source.join("collision.dmx"),
-            mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-        )?;
         qc.push_str("$collisionmodel \"collision.dmx\" { }\n");
     }
     fs::write(source.join("model.qc"), qc)?;
