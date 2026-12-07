@@ -2,7 +2,9 @@
 //! Source export and placement manifest for offline scenery.
 use super::{
     dmx::{self, EffectMotion},
-    export_texture, vtf,
+    export_texture,
+    scenery_batch::Batch,
+    vtf,
 };
 use crate::{
     cache::Cache,
@@ -17,7 +19,7 @@ use core::{array, num::NonZeroUsize};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     path::Path,
 };
 
@@ -495,6 +497,7 @@ pub(crate) fn write(
     cache: &mut Cache,
     root: &Path,
     namespace: &str,
+    region_id: &str,
     shared: &Path,
     fingerprint: u32,
 
@@ -540,6 +543,7 @@ pub(crate) fn write(
         ..Export::default()
     };
     let mut unavailable = BTreeSet::new();
+    let mut batch = Batch::default();
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
         let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
@@ -560,7 +564,9 @@ pub(crate) fn write(
                 let source = format!("{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
-                if let Some(asset) = read_asset(&metadata, &source_dir, &game, &images)? {
+                if let Some(asset) =
+                    read_asset(&metadata, &source_dir, &game, &images)?.filter(|asset| asset.solid)
+                {
                     add_asset(&mut result, asset, &instances);
                     continue;
                 }
@@ -819,8 +825,54 @@ pub(crate) fn write(
                     textures: asset_textures,
                 };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
+                if !part_solid {
+                    let material_contents = asset
+                        .materials
+                        .iter()
+                        .map(|material| fs::read_to_string(game.join(material)))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    batch.add(
+                        &triangles,
+                        &instances,
+                        &material_contents,
+                        effect
+                            .filter(|_| !animated_materials.is_empty())
+                            .map(|motion| (motion, animated_materials.as_slice())),
+                    );
+                }
                 add_asset(&mut result, asset, &instances);
             }
+        }
+    }
+    let batches = batch.partitions(max_triangles);
+    if !batches.is_empty() {
+        result.placements.retain(|placement| placement.solid);
+    }
+    for (index, partition) in batches.into_iter().enumerate() {
+        let path = format!("{namespace}/models/region_{region_id}_{index}");
+        let source = format!("{cache_key}/region_{region_id}_{index}");
+        if let Some(materials) =
+            partition.write(&root.join(&source), &game, &path, max_triangles)?
+        {
+            let model = format!("models/garryscape/{path}/nonsolid.mdl");
+            result.placements.push(Instance {
+                model: model.clone(),
+                position: [0.; 3],
+                yaw: 0,
+                slope: [0.; 2],
+                solid: false,
+                render_alpha: None,
+            });
+            result.materials.extend(materials.iter().cloned());
+            result.models.push(Asset {
+                model,
+                surface_prop: "none".to_owned(),
+                solid: false,
+                render_alpha: None,
+                source,
+                materials,
+                textures: BTreeSet::new(),
+            });
         }
     }
     Ok(result)

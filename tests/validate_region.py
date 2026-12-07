@@ -434,8 +434,8 @@ def validate(root: str | Path) -> None:
             config = collision_models.get(path.parent.name, {})
             if config.get("complexity") == "profile":
                 budget = config["maxPieces"]
-                assert len(vertices) <= 8 * budget
-                assert len(faces) <= 12 * budget
+                assert len(vertices) <= 16 * budget
+                assert len(faces) <= 28 * budget
         if compiled:
             assert (model_game / path).is_file()
             phy = model_game / path.with_suffix(".phy")
@@ -449,7 +449,13 @@ def validate(root: str | Path) -> None:
     if region == "50_50":
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
-        assert any(not placement["solid"] for placement in scenery["placements"])
+        nonsolid = [placement for placement in scenery["placements"] if not placement["solid"]]
+        assert nonsolid
+        for placement in nonsolid:
+            batch = scenery_models[placement["model"]]
+            assert f"/models/region_{region}_" in batch["model"]
+            assert len(batch["materials"]) <= 64
+            assert placement["position"] == [0, 0, 0]
     assert "atlasImages" not in manifest
     assert "groundBlending" not in manifest
     folder = root / "preview"

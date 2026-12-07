@@ -714,44 +714,54 @@ fn profile_collision(
             let low_start = bottom_start.min(high_start - minimum_depth);
             let low_finish = bottom_finish.min(high_finish - minimum_depth);
             let base = vertices.len();
-            vertices.extend(
-                [
-                    [start, front, low_start],
-                    [finish, front, low_finish],
-                    [finish, back, low_finish],
-                    [start, back, low_start],
-                    [start, front, high_start],
-                    [finish, front, high_finish],
-                    [finish, back, high_finish],
-                    [start, back, high_start],
+            let bevel = profile
+                .bevel
+                .unwrap_or_default()
+                .min((finish - start) * 0.25)
+                .min((back - front) * 0.25);
+            let ring = if bevel > 0. {
+                vec![
+                    [start + bevel, front],
+                    [finish - bevel, front],
+                    [finish, front + bevel],
+                    [finish, back - bevel],
+                    [finish - bevel, back],
+                    [start + bevel, back],
+                    [start, back - bevel],
+                    [start, front + bevel],
                 ]
-                .map(|[x, y, z]| Vertex {
-                    pos: if vertical {
-                        [y, z, x]
-                    } else {
-                        [x.mul_add(cos, -y * sin), y.mul_add(cos, x * sin), z]
-                    },
-                    normal: [0., 0., 1.],
-                    uv: [0.; 2],
-                }),
-            );
-            faces.extend(
-                [
-                    [0, 2, 1],
-                    [0, 3, 2],
-                    [4, 5, 6],
-                    [4, 6, 7],
-                    [0, 1, 5],
-                    [0, 5, 4],
-                    [1, 2, 6],
-                    [1, 6, 5],
-                    [2, 3, 7],
-                    [2, 7, 6],
-                    [3, 0, 4],
-                    [3, 4, 7],
+            } else {
+                vec![
+                    [start, front],
+                    [finish, front],
+                    [finish, back],
+                    [start, back],
                 ]
-                .map(|face| face.map(|corner| base + corner)),
-            );
+            };
+            let ring_size = ring.len();
+            for [low, high] in [[low_start, low_finish], [high_start, high_finish]] {
+                vertices.extend(ring.iter().map(|&[x, y]| {
+                    let z = ((x - start) / (finish - start)).mul_add(high - low, low);
+                    Vertex {
+                        pos: if vertical {
+                            [y, z, x]
+                        } else {
+                            [x.mul_add(cos, -y * sin), y.mul_add(cos, x * sin), z]
+                        },
+                        normal: [0., 0., 1.],
+                        uv: [0.; 2],
+                    }
+                }));
+            }
+            let upper = base + ring_size;
+            for index in 1..ring_size - 1 {
+                faces.push([base, base + index + 1, base + index]);
+                faces.push([upper, upper + index, upper + index + 1]);
+            }
+            for (index, next) in (0..ring_size).zip((0..ring_size).cycle().skip(1)) {
+                faces.push([base + index, base + next, upper + next]);
+                faces.push([base + index, upper + next, upper + index]);
+            }
             pieces = pieces.saturating_add(1);
         }
     }
@@ -779,6 +789,35 @@ pub(super) enum EffectMotion {
     Spray,
     /// A candle or torch flame attached to a stationary frame.
     Flame,
+}
+
+impl EffectMotion {
+    /// Sample the native-axis displacement and heading in one animation frame.
+    #[allow(clippy::float_arithmetic, reason = "sample the effect trajectory")]
+    pub(super) fn sample(self, frame: u8) -> (f32, f32, f32, f32) {
+        let cycle = f32::from(frame) / 24.;
+        let phase = cycle * TAU;
+        match self {
+            Self::Jet => (
+                0.45 * phase.sin(),
+                0.45 * phase.cos(),
+                2.2 * phase.sin(),
+                0.1 * phase.sin(),
+            ),
+            Self::Spray => (
+                2. * phase.sin(),
+                1.6 * phase.sin(),
+                (48. * cycle).mul_add(1. - cycle, 65.),
+                0.5 * phase.sin(),
+            ),
+            Self::Flame => (
+                1.4 * (phase * 3.).sin(),
+                1.2 * (phase * 2.).sin(),
+                2.4 * (phase * 4.).sin(),
+                0.,
+            ),
+        }
+    }
 }
 
 /// Bake a looping two-bone Source animation for the moving part of an effect.
@@ -820,28 +859,7 @@ fn write_effect_animation(
     fs::write(source.join("reference_0.smd"), reference)?;
     let mut motion = HEADER.to_owned();
     for frame in 0_u8..=24 {
-        let cycle = f32::from(frame) / 24.;
-        let phase = cycle * TAU;
-        let (east, north, height, heading) = match effect {
-            EffectMotion::Jet => (
-                0.45 * phase.sin(),
-                0.45 * phase.cos(),
-                2.2 * phase.sin(),
-                0.1 * phase.sin(),
-            ),
-            EffectMotion::Spray => (
-                2. * phase.sin(),
-                1.6 * phase.sin(),
-                65. + 48. * cycle * (1. - cycle),
-                0.5 * phase.sin(),
-            ),
-            EffectMotion::Flame => (
-                1.4 * (phase * 3.).sin(),
-                1.2 * (phase * 2.).sin(),
-                2.4 * (phase * 4.).sin(),
-                0.,
-            ),
-        };
+        let (east, north, height, heading) = effect.sample(frame);
         writeln!(
             motion,
             "time {frame}\n0 0 0 0 0 0 0\n1 {} {east} {height} 0 0 {heading}",

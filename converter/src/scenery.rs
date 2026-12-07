@@ -73,6 +73,8 @@ pub(crate) struct CollisionProfile {
     /// Fit one smooth slope through the visible treads.
     #[serde(default)]
     pub ramp: bool,
+    /// Corner bevel in Source units.
+    pub bevel: Option<f32>,
 }
 
 /// Optional collision and surface overrides for one cache model.

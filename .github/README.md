@@ -192,6 +192,11 @@ subdivision, `axis` to follow a diagonal wall, or `splitFacade` to fit the
 front and back of a support independently. The optional `maxPieces` limits
 the hull count. The global DMX and PHY limits still apply.
 
+Region previews batch nonsolid scenery into shared compiled models. A batch
+preserves the original materials and baked animation loops, with no physics
+mesh. Regions that exceed StudioMDL's 64-material limit use multiple batches.
+Single-model preview still uses the original model IDs.
+
 The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately and selects the HD tan, black, or disabled skybox. Right-clicking either prints its model path to the
 client console.

@@ -214,6 +214,7 @@ fn run() -> Result<()> {
         &mut cache,
         &models,
         &name,
+        &id,
         &shared_images,
         model_fingerprint,
         scale,
