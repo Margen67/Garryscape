@@ -33,7 +33,7 @@ impl TerrainModel {
 #[allow(clippy::print_stderr, reason = "report missing cache texture mappings")]
 pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
     let mapping: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../../collision/textures.json"))?;
+        serde_json::from_str(include_str!("../../../collision/2009scape/textures.json"))?;
     let mut missing = BTreeSet::new();
     let mut props = Vec::with_capacity(baked.materials.len());
     for surface in &baked.materials {

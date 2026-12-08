@@ -20,6 +20,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field position number[]
 ---@field yaw number
 ---@field slope? number[]
+---@field passableToPlayers? boolean
 ---@field solid boolean
 ---@field renderAlpha? integer
 ---@class GarryscapeSceneryConfig
@@ -170,6 +171,7 @@ local function spawnTerrain()
                     ent:SetKeyValue("solid", entry.solid and "6" or "0");
                     ent:SetKeyValue("DefaultAnim", "idle");
                     ent:Spawn();
+                    if entry.passableToPlayers then ent:SetCollisionGroup(COLLISION_GROUP_PASSABLE_DOOR); end
                     applyPaneAlpha(ent, entry.renderAlpha);
                 end
             else

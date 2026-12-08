@@ -98,9 +98,27 @@ impl<'data> Reader<'data> {
             .context("Invalid signed smart")
     }
 
-    /// Read a zero-terminated cache string without decoding its legacy codepage.
+    /// Read the bytes of a zero-terminated cache string.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the terminator is within the input slice"
+    )]
+    pub(crate) fn string_bytes(&mut self) -> Result<&'data [u8]> {
+        let tail = self
+            .data
+            .get(self.position..)
+            .context("Missing cache string")?;
+        let end = tail
+            .iter()
+            .position(|&byte| byte == 0)
+            .context("Unterminated cache string")?;
+        self.position += end + 1;
+        tail.get(..end).context("Invalid cache string")
+    }
+
+    /// Skip a cache string whose contents are unused.
     pub(crate) fn skip_string(&mut self) -> Result<()> {
-        while self.u8()? != 0 {}
+        let _: &[u8] = self.string_bytes()?;
         Ok(())
     }
 

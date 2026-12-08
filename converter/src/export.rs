@@ -6,6 +6,7 @@ pub(crate) mod gltf;
 mod physics;
 pub(crate) mod scenery;
 mod scenery_batch;
+mod scenery_caps;
 pub(crate) mod vtf;
 mod water;
 use crate::region::RegionMesh;
@@ -24,7 +25,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 39;
+pub(crate) const OUTPUT_SCHEMA: u64 = 40;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {

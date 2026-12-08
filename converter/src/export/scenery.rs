@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{dmx, export_texture, scenery_batch::Batch, vtf};
+use super::{dmx, export_texture, scenery_batch::Batch, scenery_caps, vtf};
 use crate::{
     animation::Sequence,
     cache::Cache,
@@ -62,6 +62,7 @@ struct Asset {
 
 #[derive(Serialize)]
 /// An instance of a compiled Source model.
+#[serde(rename_all = "camelCase")]
 struct Instance {
     /// Path to the model in the installed addon.
     model: String,
@@ -73,6 +74,8 @@ struct Instance {
     slope: [f32; 2],
     /// Whether compiled physics or placement collision is required.
     solid: bool,
+    /// Whether players can move through the physics mesh.
+    passable_to_players: bool,
     /// Optional alpha applied when spawning this pane.
     #[serde(rename = "renderAlpha", skip_serializing_if = "Option::is_none")]
     render_alpha: Option<u8>,
@@ -346,6 +349,7 @@ fn geometry(
     let mut bindings = Vec::new();
     let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
+    let mut pane_triangles = BTreeSet::new();
     for face in &mesh.faces {
         if face.transparency == u8::MAX
             || glass.is_some_and(|pane| pane != (face.transparency != 0))
@@ -371,6 +375,27 @@ fn geometry(
             continue;
         }
         if let Some((axis, center, depth)) = pane_layout {
+            if depth < 1. {
+                // Thin cache panes often have the same triangles on both faces.
+                // Draw each projected triangle once and keep both view sides visible.
+                let mut projected = positions.map(|mut point| {
+                    point[axis] = 0.;
+                    point.map(|coordinate| {
+                        if coordinate.abs() > 0. {
+                            coordinate.to_bits()
+                        } else {
+                            0
+                        }
+                    })
+                });
+                projected.sort_unstable();
+                if !pane_triangles.insert(projected) {
+                    continue;
+                }
+                for pos in &mut positions {
+                    pos[axis] = center + 0.15;
+                }
+            }
             // Move opposite pane faces outward and clear coplanar trim.
             for pos in &mut positions {
                 let bias = if depth >= 1. && pos[axis] < center {
@@ -378,7 +403,9 @@ fn geometry(
                 } else {
                     0.15
                 };
-                pos[axis] += bias;
+                if depth >= 1. {
+                    pos[axis] += bias;
+                }
             }
         }
         let cross = face_normal(positions);
@@ -386,13 +413,13 @@ fn geometry(
             continue;
         }
         let normal = terrain::normalize(cross);
-        let stool_seat = model == 10089 && positions.iter().all(|position| position[2] >= 55. * sy);
+        let stool_seat = model == 10089 && face.texture == Some(245);
         let cabinet_pane = glass == Some(true) && face.texture.is_none();
         let texture = if cabinet_pane {
             Some(158)
         } else if stool_seat {
-            Some(73)
-        } else if (model == 25171 && face.texture == Some(132))
+            Some(245)
+        } else if (model == 25171 && face.texture == Some(225))
             || (model == 41755 && face.texture == Some(225))
             || face
                 .texture
@@ -477,7 +504,52 @@ fn geometry(
             overhead: false,
         });
     }
+    if !config.smooth_textures.is_empty() {
+        smooth_normals(&mut triangles, &bindings, &config.smooth_textures);
+    }
     (triangles, bindings, colors)
+}
+
+/// Average normals across welded cloth vertices and preserve material boundaries.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "sum weighted face normals for the native cloth mesh"
+)]
+fn smooth_normals(triangles: &mut [Triangle], bindings: &[Binding], textures: &[u16]) {
+    let selected = |triangle: &Triangle| {
+        bindings
+            .get(triangle.material)
+            .and_then(|binding| binding.texture)
+            .filter(|texture| textures.contains(texture))
+    };
+    let position = |vertex: Vertex| {
+        vertex
+            .pos
+            .map(|coord| if coord.abs() > 0. { coord.to_bits() } else { 0 })
+    };
+    let mut normals = BTreeMap::<_, [f32; 3]>::new();
+    for triangle in triangles.iter() {
+        if let Some(texture) = selected(triangle) {
+            let weight = face_normal(triangle.vertices.map(|vertex| vertex.pos));
+            for vertex in triangle.vertices {
+                let sum = normals.entry((texture, position(vertex))).or_default();
+                for (component, area) in sum.iter_mut().zip(weight) {
+                    *component += area;
+                }
+            }
+        }
+    }
+    for triangle in triangles {
+        if let Some(texture) = selected(triangle) {
+            for vertex in &mut triangle.vertices {
+                if let Some(&normal) = normals.get(&(texture, position(*vertex))) {
+                    if normal.iter().any(|value| value.abs() > 0.0001) {
+                        vertex.normal = terrain::normalize(normal);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Unify the material IDs used across native poses of one model.
@@ -537,7 +609,7 @@ pub(crate) fn write(
     let model_surfaces = model_collision()?;
     let default_collision = ModelCollision::default();
     let texture_surfaces: BTreeMap<u16, String> =
-        serde_json::from_str(include_str!("../../../collision/textures.json"))?;
+        serde_json::from_str(include_str!("../../../collision/2009scape/textures.json"))?;
     let cache_key = format!("{fingerprint:08x}");
     let images = root.join("materials/garryscape").join(namespace);
     fs::create_dir_all(&images)?;
@@ -610,8 +682,9 @@ pub(crate) fn write(
             };
             for (part_index, &part) in parts.iter().enumerate() {
                 let glass = matches!(part, Part::Glass(true));
-                let collision_enabled =
-                    solid && !config.surfaceprop.iter().any(|prop| prop == "water");
+                let collision_enabled = solid
+                    && !config.surfaceprop.iter().any(|prop| prop == "water")
+                    && !(part_index == 1 && config.nonsolid_secondary == Some(true));
                 let variant_key = crc32fast::hash(&serde_json::to_vec(&(
                     &variant,
                     collision_enabled,
@@ -730,7 +803,8 @@ pub(crate) fn write(
                         .flat_map(|frame| &mut frame.1)
                         .for_each(turn);
                 }
-                let collision_geometry = config.collision_textures.as_ref().map(|textures| {
+                let cap = config.visual_caps.filter(|_| !glass);
+                let filtered_collision = config.collision_textures.as_ref().map(|textures| {
                     triangles
                         .iter()
                         .filter(|triangle| {
@@ -742,6 +816,20 @@ pub(crate) fn write(
                         .cloned()
                         .collect::<Vec<_>>()
                 });
+                let collision_geometry = filtered_collision
+                    .filter(|faces| !faces.is_empty())
+                    .or_else(|| cap.map(|_| triangles.clone()));
+                if let Some(mode) = cap {
+                    let palette = |material: usize| {
+                        bindings
+                            .get(material)
+                            .is_some_and(|binding| binding.texture.is_none())
+                    };
+                    scenery_caps::close(&mut triangles, mode, palette);
+                    for frame in &mut frames {
+                        scenery_caps::close(&mut frame.1, mode, palette);
+                    }
+                }
                 for (binding, face_colors) in bindings.into_iter().zip(colors) {
                     let texture = binding.texture;
                     let luminous = matches!(
@@ -858,24 +946,45 @@ pub(crate) fn write(
                 }
                 let unit = scale * 0.5 / 128.;
                 let [east, height, north] = variant.scale.map(|value| unit * f32::from(value));
-                let mut prisms = Vec::new();
+                let point = |[x, y, z]: [f32; 3]| {
+                    let northing = if variant.mirror {
+                        -y * north
+                    } else {
+                        y * north
+                    };
+                    if frames.is_empty() {
+                        [x * east, northing, z * height]
+                    } else {
+                        [-northing, x * east, z * height]
+                    }
+                };
+                let authored = if part_index == 0 {
+                    &config.collision_prisms
+                } else {
+                    &config.secondary_collision_prisms
+                };
+                let mut prisms: Vec<_> = authored
+                    .iter()
+                    .map(|sections| {
+                        dmx::Prism(sections.map(|[z, lo_x, hi_x, lo_y, hi_y]| {
+                            [[lo_x, lo_y], [hi_x, lo_y], [hi_x, hi_y], [lo_x, hi_y]]
+                                .map(|[x, y]| point([x, y, z]))
+                        }))
+                    })
+                    .collect();
                 if part_index == 0 {
-                    for sections in &config.collision_prisms {
-                        let hull = sections.map(|[z, lo_x, hi_x, lo_y, hi_y]| {
-                            let (low, high) = if variant.mirror {
-                                (-hi_y, -lo_y)
-                            } else {
-                                (lo_y, hi_y)
-                            };
-                            [[lo_x, low], [hi_x, low], [hi_x, high], [lo_x, high]].map(|[x, y]| {
-                                if frames.is_empty() {
-                                    [x * east, y * north, z * height]
-                                } else {
-                                    [-y * north, x * east, z * height]
-                                }
-                            })
-                        });
-                        prisms.push(dmx::Prism(hull));
+                    prisms.extend(
+                        config
+                            .collision_wedges
+                            .iter()
+                            .map(|wedge| dmx::Prism(wedge.map(|section| section.map(point)))),
+                    );
+                }
+                if variant.mirror {
+                    for prism in &mut prisms {
+                        for section in &mut prism.0 {
+                            section.reverse();
+                        }
                     }
                 }
                 dmx::write_scenery(
@@ -961,6 +1070,7 @@ pub(crate) fn write(
                 yaw: 0,
                 slope: [0.; 2],
                 solid: false,
+                passable_to_players: false,
                 render_alpha: None,
             });
             result.materials.extend(materials.iter().cloned());
@@ -1017,6 +1127,7 @@ fn add_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
             yaw: instance.yaw,
             slope: instance.slope,
             solid: asset.solid,
+            passable_to_players: asset.solid && instance.passable_to_players,
             render_alpha: asset.render_alpha,
         });
     }

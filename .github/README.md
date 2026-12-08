@@ -103,7 +103,7 @@ Each surface property compiles into its own model. Its QC splits render geometry
 into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
 
-Edit the region texture-to-surface mapping in [collision/textures.json](../collision/textures.json).
+Edit the region texture-to-surface mapping in [collision/2009scape/textures.json](../collision/2009scape/textures.json).
 
 Collision for each model is capped at 20,000 DMX vertices, 10,000 DMX triangles,
 and 800,000 bytes in its compiled `.phy` file. These limits also apply to all
@@ -178,9 +178,9 @@ Bank booth glass and frames export as separate models with their own materials
 and baked collision. Staircase treads use separate baked convex hulls.
 Models share cache-ID VTFs with the terrain wherever they use the same texture.
 
-Edit [collision/models.json](../collision/models.json) to control baked scenery
+Edit [collision/2009scape/models.json](../collision/2009scape/models.json) to control baked scenery
 collision. Each entry has a `surfaceprop` array. An empty array falls back to
-the model's single native texture in [collision/textures.json](../collision/textures.json)
+the model's single native texture in [collision/2009scape/textures.json](../collision/2009scape/textures.json)
 or to concrete. A two-part glass asset lists its frame surface first and glass
 second. A `water` surface or `"solid": false` disables collision.
 Omit `solid` to use the cache's clipping flag.

@@ -250,7 +250,7 @@ impl Textures {
                         v
                     }
                     (1, 0) => vec![r.u24()? as i32],
-                    (12, 2) => Vec::new(),
+                    (12, 2 | 4..=6) => Vec::new(),
                     (17, 0) => vec![i32::from(r.u16()?.cast_signed())],
                     (17, 1..=2) => vec![i32::from(r.u8()?.cast_signed())],
                     (12, 0..=1 | 3)

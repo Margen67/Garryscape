@@ -13,7 +13,10 @@ use crate::{
 use anyhow::{bail, ensure, Context as _, Result};
 use core::num::NonZeroUsize;
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Shape used to generate baked scenery collision.
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -81,6 +84,20 @@ pub(crate) struct CollisionProfile {
     pub bevel: Option<f32>,
 }
 
+/// Which horizontal openings can be sealed for a scenery model.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum VisualCaps {
+    /// Fill open undersides at any elevation.
+    Bottom,
+    /// Keep the model's grounded underside open.
+    Raised,
+    /// Fill underside seams in the upper half of the model.
+    Upper,
+    /// Fill upward-facing openings in the upper half of the model.
+    Top,
+}
+
 /// Optional collision and surface overrides for one cache model.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -89,6 +106,8 @@ pub(crate) struct ModelCollision {
     pub surfaceprop: Vec<String>,
     /// Override the cache location clipping flag.
     pub solid: Option<bool>,
+    /// Keep `VPhysics` for other objects while letting players through.
+    pub passable_to_players: Option<bool>,
     /// Override the automatic collision shape.
     #[serde(default)]
     pub complexity: CollisionComplexity,
@@ -104,6 +123,17 @@ pub(crate) struct ModelCollision {
     /// Dedicated hulls defined by lower and upper reference sections in native units.
     #[serde(default)]
     pub collision_prisms: Vec<[[f32; 5]; 2]>,
+    /// Compound collision for the second material group.
+    #[serde(default)]
+    pub secondary_collision_prisms: Vec<[[f32; 5]; 2]>,
+    /// Nonhorizontal convex prisms given in native east, north and height coordinates.
+    #[serde(default)]
+    pub collision_wedges: Vec<[[[f32; 3]; 4]; 2]>,
+    /// Suppress the second material group's physics mesh.
+    pub nonsolid_secondary: Option<bool>,
+    /// Smooth shared normals on these deforming or curved native surfaces.
+    #[serde(default)]
+    pub smooth_textures: Vec<u16>,
     /// Textures that select the second collision surface on a mixed-material model.
     pub separate_textures: Option<Vec<u16>>,
     /// Native face colors carry the picture on these texture bindings.
@@ -120,12 +150,14 @@ pub(crate) struct ModelCollision {
     pub two_sided: bool,
     /// Optional Source entity alpha for the model’s separate glass pane.
     pub glass_alpha: Option<u8>,
+    /// Level boundaries of the visible mesh to close.
+    pub visual_caps: Option<VisualCaps>,
 }
 
 /// Read the shared model collision configuration.
 pub(crate) fn model_collision() -> Result<BTreeMap<u16, ModelCollision>> {
     Ok(serde_json::from_str(include_str!(
-        "../../collision/models.json"
+        "../../collision/2009scape/models.json"
     ))?)
 }
 
@@ -147,6 +179,8 @@ pub(crate) struct Placement {
     pub contour: Option<([i32; 4], i32)>,
     /// Whether this instance blocks movement in the game.
     pub solid: bool,
+    /// Whether players pass through this instance.
+    pub passable_to_players: bool,
     /// Per-axis native scaling factors, where 128 is unchanged.
     pub scale: [u16; 3],
     /// Whether the model is mirrored.
@@ -158,7 +192,13 @@ pub(crate) struct Placement {
 }
 
 /// Static model and clipping parameters for a cache location.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent native location flags"
+)]
 struct Definition {
+    /// Whether the named location is a door, absent for unnamed locations.
+    door: Option<bool>,
     /// Cache sequence used while the location is idle.
     animation: Option<u16>,
     /// Model archive indices and placement shapes.
@@ -190,6 +230,7 @@ struct Definition {
 impl Default for Definition {
     fn default() -> Self {
         Self {
+            door: None,
             animation: None,
             models: Vec::new(),
             size: [1; 2],
@@ -233,7 +274,17 @@ fn definition(data: &[u8]) -> Result<Definition> {
                     result.models = models;
                 }
             }
-            2 | 30..=34 => reader.skip_string()?,
+            2 => {
+                let name = reader.string_bytes()?;
+                if !name.is_empty() && !name.eq_ignore_ascii_case(b"null") {
+                    result.door =
+                        Some(name.split(|byte| !byte.is_ascii_alphabetic()).any(|word| {
+                            word.eq_ignore_ascii_case(b"door")
+                                || word.eq_ignore_ascii_case(b"doors")
+                        }));
+                }
+            }
+            30..=34 => reader.skip_string()?,
             14 | 15 => result.size[usize::from(code - 14)] = i32::from(reader.u8()?),
             17 => result.clip = 0,
             27 => result.clip = 1,
@@ -460,6 +511,11 @@ pub(crate) fn load(
         .iter()
         .map(|location| load_definition(cache, location.id))
         .collect::<Result<Vec<_>>>()?;
+    let door_models: BTreeSet<_> = definitions
+        .iter()
+        .filter(|definition| definition.door == Some(true))
+        .flat_map(|definition| definition.models.iter().map(|entry| entry.0))
+        .collect();
     let mut wall_displacements = BTreeMap::new();
     for (location, def) in map.iter().zip(&definitions) {
         for &(tile, code) in &location.tiles {
@@ -598,6 +654,11 @@ pub(crate) fn load(
                             .get(&model)
                             .and_then(|config| config.solid)
                             .unwrap_or(solid),
+                        passable_to_players: collision
+                            .get(&model)
+                            .and_then(|config| config.passable_to_players)
+                            .or(def.door)
+                            .unwrap_or_else(|| shape <= 3 && door_models.contains(&model)),
                         scale: model_scale,
                         mirror,
                         colors: def.colors.clone(),

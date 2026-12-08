@@ -232,7 +232,7 @@ def validate(root: str | Path) -> None:
     max_triangles = manifest.get("maxTriangles", 2400)
     model_root = f"models/garryscape/{namespace}/regions/{region}"
     mapping = json.loads(
-        (Path(__file__).resolve().parents[1] / "collision/textures.json").read_text()
+        (Path(__file__).resolve().parents[1] / "collision/2009scape/textures.json").read_text()
     )
     assert {entry["surfaceProp"] for entry in manifest["models"]} == {
         mapping.get(str(surface["texture"]), "concrete") for surface in manifest["materials"]
@@ -406,7 +406,7 @@ def validate(root: str | Path) -> None:
     scenery = manifest["scenery"]
     scenery_models = {model["model"]: model for model in scenery["models"]}
     collision_models = json.loads(
-        (Path(__file__).resolve().parents[1] / "collision/models.json").read_text()
+        (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
     )
     assert len(scenery_models) == len(scenery["models"])
     for placement in scenery["placements"]:
@@ -488,6 +488,39 @@ def validate(root: str | Path) -> None:
             ]
             for point in landmarks:
                 assert any(math.dist(point, vertex) < 0.05 for vertex in batch_vertices), point
+        passable_models = {
+            int(path.parent.name)
+            for placement in scenery["placements"]
+            if placement.get("passableToPlayers")
+            and (path := Path(placement["model"])).parent.name.isdecimal()
+        }
+        assert {9504, 9476, 36451} <= passable_models
+        for placement in scenery["placements"]:
+            model_id = Path(placement["model"]).parent.name
+            if model_id in {"9504", "9476", "36451"}:
+                assert placement.get("passableToPlayers"), placement
+        if compiled:
+            hull_counts = {
+                (34358, "wood"): 2,
+                (3531, "solidmetal"): 2,
+                (25061, "wood"): 3,
+                (25063, "wood"): 3,
+                (36474, "wood"): 2,
+                (36525, "wood"): 2,
+                (36620, "concrete"): 4,
+                (36620, "glass"): 2,
+                (36780, "wood"): 1,
+            }
+            checked: set[tuple[int, str]] = set()
+            for model in scenery_models.values():
+                path = Path(model["model"])
+                if path.parent.name.isdecimal():
+                    key = int(path.parent.name), model["surfaceProp"]
+                    if key in hull_counts:
+                        phy = namespace_root / path.with_suffix(".phy")
+                        assert len(compiled_hulls(phy.read_bytes())) == hull_counts[key], key
+                        checked.add(key)
+            assert set(hull_counts) <= checked
         native_sequences = {
             (int(path.parent.name), model.get("animation"))
             for model in scenery_models.values()
@@ -496,9 +529,9 @@ def validate(root: str | Path) -> None:
         assert {(3453, 1017), (35878, 477), (36492, None)} <= native_sequences
         assert all(model_id != 36492 or seq is None for model_id, seq in native_sequences)
         split_surfaces = {
-            "glass": (11208, 36620, 36637, 36644, 36732),
+            "glass": (11208, 36597, 36620, 36626, 36637, 36644, 36732),
             "solidmetal": (36464, 36573),
-            "wood": (36543, 36544, 36556, 36565, 36665),
+            "wood": (36544, 36549, 36556, 36565, 36665),
         }
         solid_materials = {
             (int(path.parent.name), model["surfaceProp"])
