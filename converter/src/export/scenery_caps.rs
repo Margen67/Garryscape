@@ -3,7 +3,9 @@
 use crate::{
     region::{Triangle, Vertex},
     scenery::VisualCaps,
+    terrain::normalize,
 };
+use core::array::from_fn;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A position-welded endpoint and its original rendering data.
@@ -43,10 +45,10 @@ fn cross([ax, ay, _]: [f32; 3], [bx, by, _]: [f32; 3], [cx, cy, _]: [f32; 3]) ->
     clippy::arithmetic_side_effects,
     reason = "cyclic indices and signed polygon areas are bounded by the input mesh"
 )]
-fn triangulate(outline: &[Endpoint], sign: f32) -> Vec<[usize; 3]> {
-    let mut remaining: Vec<_> = (0..outline.len()).collect();
+fn triangulate(points: &[[f32; 3]], sign: f32) -> Vec<[usize; 3]> {
+    let mut remaining: Vec<_> = (0..points.len()).collect();
     let mut result = Vec::new();
-    let point = |index: usize| outline[index].vertex.pos;
+    let point = |index: usize| points[index];
     let previous = |index: usize, count: usize| index.checked_sub(1).unwrap_or(count - 1);
     let next = |index: usize, count: usize| if index + 1 == count { 0 } else { index + 1 };
     while remaining.len() > 2 {
@@ -84,6 +86,85 @@ fn triangulate(outline: &[Endpoint], sign: f32) -> Vec<[usize; 3]> {
     result
 }
 
+/// Directed open edge and the adjacent material.
+#[rustc_unchecked_type_alias]
+type Edge = (Endpoint, Endpoint, usize);
+/// Boundary vertices, first endpoint and its material.
+#[rustc_unchecked_type_alias]
+type Loop = (Vec<Endpoint>, Endpoint, usize);
+
+/// At junctions, prefer the shortest perimeter through each directed boundary edge.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::type_complexity,
+    reason = "trace mesh edges by index and geometric length"
+)]
+fn junction_loops(edges: &[Edge]) -> Vec<Loop> {
+    let mut outgoing = BTreeMap::<_, Vec<usize>>::new();
+    for (index, edge) in edges.iter().enumerate() {
+        outgoing.entry(edge.0.key).or_default().push(index);
+    }
+    let distance = |(from, to, _): Edge| {
+        from.vertex
+            .pos
+            .into_iter()
+            .zip(to.vertex.pos)
+            .map(|(start, end)| (end - start) * (end - start))
+            .sum::<f32>()
+            .sqrt()
+    };
+    let mut candidates = Vec::new();
+    for (first_index, &(first, next, _)) in edges.iter().enumerate() {
+        let mut queue = Vec::from([(0., next.key)]);
+        let mut paths = BTreeMap::from([(next.key, (0., first_index))]);
+        while let Some((cost, at)) = queue.pop() {
+            if at == first.key {
+                let mut cycle = vec![first_index];
+                let mut vertex = at;
+                while vertex != next.key {
+                    let index = paths[&vertex].1;
+                    cycle.push(index);
+                    vertex = edges[index].0.key;
+                }
+                if cycle.len() >= 3 {
+                    cycle[1..].reverse();
+                    candidates.push((cost + distance(edges[first_index]), cycle));
+                }
+                break;
+            }
+            if let Some(next_edges) = outgoing.get(&at) {
+                for &index in next_edges {
+                    let end = edges[index].1.key;
+                    let total = cost + distance(edges[index]);
+                    if paths.get(&end).is_none_or(|previous| total < previous.0) {
+                        let _previous = paths.insert(end, (total, index));
+                        queue.push((total, end));
+                    }
+                }
+                queue.sort_unstable_by(|left, right| right.0.total_cmp(&left.0));
+            }
+        }
+    }
+    candidates.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+    let mut used = BTreeSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(_, cycle)| {
+            if cycle.iter().any(|index| used.contains(index)) {
+                return None;
+            }
+            used.extend(cycle.iter().copied());
+            let (start, _, material) = edges[*cycle.first()?];
+            Some((
+                cycle.into_iter().map(|index| edges[index].0).collect(),
+                start,
+                material,
+            ))
+        })
+        .collect()
+}
+
 /// Append shallow planar caps with outward winding and a neighboring material.
 #[allow(
     clippy::float_arithmetic,
@@ -99,6 +180,10 @@ pub(super) fn close(
 ) {
     let mut edges = BTreeMap::<[[u32; 3]; 2], Option<(Endpoint, Endpoint, usize)>>::new();
     let (mut bottom, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
+    let planar = matches!(
+        mode,
+        VisualCaps::AboveBase | VisualCaps::Nonvertical | VisualCaps::All
+    );
     let original_count = triangles.len();
     let mut sides = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
     for triangle in triangles.iter() {
@@ -110,7 +195,7 @@ pub(super) fn close(
             }
             bottom = bottom.min(from.vertex.pos[2]);
             top = top.max(from.vertex.pos[2]);
-            if (from.vertex.pos[2] - to.vertex.pos[2]).abs() > 1. {
+            if !planar && (from.vertex.pos[2] - to.vertex.pos[2]).abs() > 1. {
                 continue;
             }
             let mut key = [from.key, to.key];
@@ -123,7 +208,12 @@ pub(super) fn close(
     }
     let mut boundary = BTreeMap::<[u32; 3], Option<(Endpoint, Endpoint, usize)>>::new();
     let mut incoming = BTreeSet::new();
-    for edge in edges.into_values().flatten() {
+    let open_edges: Vec<_> = edges
+        .into_values()
+        .flatten()
+        .filter(|edge| edge.0.key != edge.1.key)
+        .collect();
+    for &edge in &open_edges {
         let _end = incoming.insert(edge.1.key);
         let _edge = boundary
             .entry(edge.0.key)
@@ -142,7 +232,9 @@ pub(super) fn close(
                 .filter(|key| incoming.contains(key)),
         )
         .collect();
-    for start in starts {
+    let mut outlines = Vec::new();
+    let junctions = planar && boundary.values().any(Option::is_none);
+    for start in starts.into_iter().filter(|_| !junctions) {
         let edge = boundary.remove(&start).flatten();
         let Some((first, mut next, material)) = edge else {
             continue;
@@ -161,36 +253,90 @@ pub(super) fn close(
                     && (next.vertex.pos[axis] - side).abs() < 0.1
             })
         });
-        if outline.len() < 3 || (next.key != start && !on_module_edge) {
+        if outline.len() < 3 || (next.key != start && (planar || !on_module_edge)) {
             continue;
         }
+        outlines.push((outline, first, material));
+    }
+    if junctions {
+        outlines = junction_loops(&open_edges);
+    }
+    for (outline, first, material) in outlines {
         let height = first.vertex.pos[2];
-        if outline
-            .iter()
-            .any(|corner| (corner.vertex.pos[2] - height).abs() > 1.)
-            || (mode == VisualCaps::Raised && height < bottom + 3.5)
-            || (matches!(mode, VisualCaps::Upper | VisualCaps::Top)
-                && height < bottom.midpoint(top))
+        if !planar
+            && (outline
+                .iter()
+                .any(|corner| (corner.vertex.pos[2] - height).abs() > 1.)
+                || (mode == VisualCaps::Raised && height < bottom + 3.5)
+                || (matches!(mode, VisualCaps::Upper | VisualCaps::Top)
+                    && height < bottom.midpoint(top)))
         {
             continue;
         }
-        let area: f32 = outline[1..]
-            .array_windows::<2>()
-            .map(|&[left, right]| cross(first.vertex.pos, left.vertex.pos, right.vertex.pos))
-            .sum();
-        let up = mode == VisualCaps::Top;
-        if (up && area <= 1.) || (!up && area >= -1.) {
+        if mode == VisualCaps::AboveBase
+            && outline
+                .iter()
+                .all(|corner| corner.vertex.pos[2] <= bottom + 0.25)
+        {
             continue;
         }
-        let normal = [0., 0., area.signum()];
-        for indices in triangulate(&outline, area.signum()) {
+        let project = |point: [f32; 3], axis: usize| match axis {
+            0 => [point[1], point[2], point[0]],
+            1 => [point[2], point[0], point[1]],
+            _ => point,
+        };
+        let areas: [f32; 3] = from_fn(|axis| {
+            outline[1..]
+                .array_windows::<2>()
+                .map(|&[left, right]| {
+                    cross(
+                        project(first.vertex.pos, axis),
+                        project(left.vertex.pos, axis),
+                        project(right.vertex.pos, axis),
+                    )
+                })
+                .sum()
+        });
+        let axis = if planar {
+            [0, 1, 2]
+                .into_iter()
+                .max_by(|&left, &right| areas[left].abs().total_cmp(&areas[right].abs()))
+                .unwrap_or(2)
+        } else {
+            2
+        };
+        let area = areas[axis];
+        if area.abs() <= 1. || (!planar && (mode == VisualCaps::Top) != (area > 0.)) {
+            continue;
+        }
+        let normal = if planar {
+            normalize(areas)
+        } else {
+            [0., 0., area.signum()]
+        };
+        if planar
+            && ((mode == VisualCaps::Nonvertical && normal[2].abs() <= 0.017_452_4)
+                || outline.iter().any(|corner| {
+                    let distance: f32 = (0..3)
+                        .map(|i| (corner.vertex.pos[i] - first.vertex.pos[i]) * normal[i])
+                        .sum();
+                    distance.abs() > 0.5
+                }))
+        {
+            continue;
+        }
+        let points: Vec<_> = outline
+            .iter()
+            .map(|corner| project(corner.vertex.pos, axis))
+            .collect();
+        for indices in triangulate(&points, area.signum()) {
             let vertices = indices.map(|index| {
                 let mut vertex = outline[index].vertex;
                 vertex.normal = normal;
                 vertex.uv = if palette(material) {
                     first.vertex.uv
                 } else {
-                    [vertex.pos[0] / 43.52, -vertex.pos[1] / 43.52]
+                    [points[index][0] / 43.52, -points[index][1] / 43.52]
                 };
                 vertex
             });
@@ -203,7 +349,7 @@ pub(super) fn close(
             });
         }
     }
-    if triangles.len() == original_count {
+    if !planar && triangles.len() == original_count {
         back_horizontal_faces(triangles, mode, bottom, top);
     }
 }
@@ -243,6 +389,7 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
                     VisualCaps::Bottom => true,
                     VisualCaps::Raised => vertex.pos[2] > bottom + 3.5,
                     VisualCaps::Upper | VisualCaps::Top => vertex.pos[2] >= bottom.midpoint(top),
+                    VisualCaps::AboveBase | VisualCaps::Nonvertical | VisualCaps::All => false,
                 })
         })
         .map(|face| {

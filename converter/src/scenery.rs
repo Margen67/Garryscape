@@ -96,6 +96,12 @@ pub(crate) enum VisualCaps {
     Upper,
     /// Fill upward-facing openings in the upper half of the model.
     Top,
+    /// Preserve the grounded underside.
+    AboveBase,
+    /// Preserve vertical side seams.
+    Nonvertical,
+    /// Close planar seams in any orientation.
+    All,
 }
 
 /// Optional collision and surface overrides for one cache model.
@@ -108,6 +114,10 @@ pub(crate) struct ModelCollision {
     pub solid: Option<bool>,
     /// Keep `VPhysics` for other objects while letting players through.
     pub passable_to_players: Option<bool>,
+    /// Omit this asset from the installed scene.
+    pub skip: Option<bool>,
+    /// Lowest and highest usable ladder rung in native height units.
+    pub ladder: Option<[f32; 2]>,
     /// Override the automatic collision shape.
     #[serde(default)]
     pub complexity: CollisionComplexity,
@@ -142,9 +152,6 @@ pub(crate) struct ModelCollision {
     /// Preserve distinct per-face modulations on these textured surfaces.
     #[serde(default)]
     pub tint_textures: Vec<u16>,
-    /// Sample intermediate poses while preserving the cache's keyframe timing.
-    #[serde(default)]
-    pub smooth_animation: bool,
     /// Preserve both sides of an authored decorative sheet.
     #[serde(default)]
     pub two_sided: bool,
@@ -181,6 +188,8 @@ pub(crate) struct Placement {
     pub solid: bool,
     /// Whether players pass through this instance.
     pub passable_to_players: bool,
+    /// Usable ladder endpoints relative to the placed model origin.
+    pub ladder: Option<[f32; 2]>,
     /// Per-axis native scaling factors, where 128 is unchanged.
     pub scale: [u16; 3],
     /// Whether the model is mirrored.
@@ -565,7 +574,10 @@ pub(crate) fn load(
                     _ => false,
                 };
             for &(model, model_shape) in &def.models {
-                if model_shape != lookup {
+                let model_config = collision.get(&model);
+                if model_shape != lookup
+                    || model_config.and_then(|config| config.skip) == Some(true)
+                {
                     continue;
                 }
                 let orientations = match shape {
@@ -659,6 +671,12 @@ pub(crate) fn load(
                             .and_then(|config| config.passable_to_players)
                             .or(def.door)
                             .unwrap_or_else(|| shape <= 3 && door_models.contains(&model)),
+                        ladder: model_config
+                            .and_then(|config| config.ladder)
+                            .map(|endpoints| {
+                                endpoints
+                                    .map(|height| height * unit * f32::from(model_scale[1]) / 128.)
+                            }),
                         scale: model_scale,
                         mirror,
                         colors: def.colors.clone(),

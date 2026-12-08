@@ -441,6 +441,9 @@ def validate(root: str | Path) -> None:
             qc = (source / "model.qc").read_text()
             assert str(model["animation"]).isdigit()
             assert "AE_CL_BODYGROUP_SET_VALUE" in qc
+            expected_native_poses = {1017: 9, 1726: 16, 477: 32, 9642: 32}
+            if (expected := expected_native_poses.get(model["animation"])) is not None:
+                assert qc.count("AE_CL_BODYGROUP_SET_VALUE") == expected, source
             assert (source / "sequence.smd").is_file()
         if compiled:
             model_path = namespace_root / path
@@ -494,15 +497,31 @@ def validate(root: str | Path) -> None:
             if placement.get("passableToPlayers")
             and (path := Path(placement["model"])).parent.name.isdecimal()
         }
-        assert {9504, 9476, 36451} <= passable_models
+        assert {5187, 9504, 9476, 36451, 36477, 36502} <= passable_models
+        assert {25109, 36746}.isdisjoint(scenery["modelIds"])
         for placement in scenery["placements"]:
             model_id = Path(placement["model"]).parent.name
-            if model_id in {"9504", "9476", "36451"}:
+            if model_id in {"5187", "9504", "9476", "36451", "36477", "36502"}:
                 assert placement.get("passableToPlayers"), placement
+            if model_id in {"5187", "9504"}:
+                bottom, top = placement["ladder"]
+                native_height = 240 if model_id == "5187" else 120
+                assert math.isclose(bottom, 0)
+                assert math.isclose(top, scale * 0.5 * native_height, rel_tol=1e-6)
         if compiled:
             hull_counts = {
                 (34358, "wood"): 2,
                 (3531, "solidmetal"): 2,
+                (3532, "solidmetal"): 2,
+                (36509, "solidmetal"): 2,
+                (36464, "solidmetal"): 1,
+                (36554, "concrete"): 1,
+                (36660, "concrete"): 1,
+                (36792, "wood"): 2,
+                (36662, "concrete"): 2,
+                (36728, "concrete"): 4,
+                (36728, "glass"): 1,
+                (36731, "concrete"): 2,
                 (25061, "wood"): 3,
                 (25063, "wood"): 3,
                 (36474, "wood"): 2,
@@ -529,8 +548,8 @@ def validate(root: str | Path) -> None:
         assert {(3453, 1017), (35878, 477), (36492, None)} <= native_sequences
         assert all(model_id != 36492 or seq is None for model_id, seq in native_sequences)
         split_surfaces = {
-            "glass": (11208, 36597, 36620, 36626, 36637, 36644, 36732),
-            "solidmetal": (36464, 36573),
+            "glass": (11208, 36597, 36620, 36626, 36637, 36644, 36728, 36732),
+            "solidmetal": (36573,),
             "wood": (36544, 36549, 36556, 36565, 36665),
         }
         solid_materials = {

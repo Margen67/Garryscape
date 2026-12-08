@@ -21,6 +21,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field yaw number
 ---@field slope? number[]
 ---@field passableToPlayers? boolean
+---@field ladder? number[]
 ---@field solid boolean
 ---@field renderAlpha? integer
 ---@class GarryscapeSceneryConfig
@@ -116,6 +117,72 @@ local function spawnSingleModel(assets, selection)
     ErrorNoHalt("[Garryscape] Model is unavailable in this addon: " .. selection .. "\n");
 end
 
+local playerHullMins, playerHullMaxs = Vector(-16, -16, 0), Vector(16, 16, 72);
+
+---@param from Vector
+---@param to Vector
+---@return TraceResult
+local function tracePlayerHull(from, to)
+    return util.TraceHull({
+        start = from,
+        endpos = to,
+        mins = playerHullMins,
+        maxs = playerHullMaxs,
+        mask = MASK_PLAYERSOLID,
+        collisiongroup = COLLISION_GROUP_PLAYER_MOVEMENT,
+    });
+end
+
+---@param ent Entity
+---@param heights number[]
+local function spawnLadder(ent, heights)
+    local center = ent:GetPos();
+    local outward = ent:GetForward();
+    outward.z = 0;
+    outward:Normalize();
+    local base = center + Vector(0, 0, heights[1]);
+    local top = center + Vector(0, 0, heights[2]);
+    local offset = outward * 22;
+    local clearance = -1;
+    local step = Vector(0, 0, 2);
+    -- A ladder beside a floor opening can need a smaller offset than one against a wall.
+    for _, units in ipairs({22, -22, 16, -16, 12, -12, 9, -9, 6, -6, 5.25, -5.25}) do
+        local candidate = outward * units;
+        local sweep = tracePlayerHull(base + candidate + step, top + candidate + step);
+        if not sweep.StartSolid and sweep.Fraction > clearance then
+            offset = candidate;
+            clearance = sweep.Fraction;
+            if clearance == 1 then break; end
+        end
+    end
+    base = base + offset + step;
+    top = top + offset + step;
+    local ladder = ents.Create("func_useableladder");
+    if not IsValid(ladder) then return; end
+    ladder:SetName("garryscape_terrain_preview");
+    ladder:SetPos(base);
+    ladder:SetKeyValue("point0", string.format("%f %f %f", top.x, top.y, top.z));
+    ladder:SetKeyValue("point1", string.format("%f %f %f", base.x, base.y, base.z));
+    ladder:Spawn();
+    local sideways = Vector(-outward.y, outward.x, 0) * 30;
+    local ahead = (offset:Dot(outward) < 0 and -outward or outward) * 32;
+    for _, point in ipairs({base, top}) do
+        for _, shift in ipairs({ahead, -ahead, sideways, -sideways}) do
+            local candidate = point + shift;
+            local ground = tracePlayerHull(candidate + Vector(0, 0, 18), candidate - Vector(0, 0, 24));
+            if ground.Hit and not ground.StartSolid and ground.HitNormal.z >= 0.7 then
+                local exit = ents.Create("info_ladder_dismount");
+                if IsValid(exit) then
+                    exit:SetName("garryscape_terrain_preview");
+                    exit:SetPos(ground.HitPos + Vector(0, 0, 1));
+                    exit:Spawn();
+                end
+            end
+        end
+    end
+    ladder:Activate();
+end
+
 local function spawnTerrain()
     isolatedModel = nil;
     if waterApi and waterId then
@@ -157,6 +224,8 @@ local function spawnTerrain()
     end
     if config.waterBounds then spawnWater(config.waterBounds); end
     if spawnScenery:GetBool() and config.scenery then
+        ---@type {ent: Entity, heights: number[]}[]
+        local ladders = {};
         for _, entry in ipairs(config.scenery.placements) do
             if util.IsValidModel(entry.model) then
                 local ent = ents.Create("prop_dynamic_override");
@@ -173,11 +242,13 @@ local function spawnTerrain()
                     ent:Spawn();
                     if entry.passableToPlayers then ent:SetCollisionGroup(COLLISION_GROUP_PASSABLE_DOOR); end
                     applyPaneAlpha(ent, entry.renderAlpha);
+                    if entry.ladder then ladders[#ladders + 1] = {ent = ent, heights = entry.ladder}; end
                 end
             else
                 ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");
             end
         end
+        for _, entry in ipairs(ladders) do spawnLadder(entry.ent, entry.heights); end
     end
 end
 

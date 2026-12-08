@@ -76,6 +76,9 @@ struct Instance {
     solid: bool,
     /// Whether players can move through the physics mesh.
     passable_to_players: bool,
+    /// Usable ladder endpoints in local Source units.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ladder: Option<[f32; 2]>,
     /// Optional alpha applied when spawning this pane.
     #[serde(rename = "renderAlpha", skip_serializing_if = "Option::is_none")]
     render_alpha: Option<u8>,
@@ -273,6 +276,46 @@ enum Part {
     Textures(bool),
 }
 
+/// Detect illustrations whose native face colors carry the image on a planar sheet.
+#[allow(
+    clippy::type_complexity,
+    reason = "bounds and native color buckets tracked for each candidate texture"
+)]
+fn illustration_textures(mesh: &Mesh) -> BTreeSet<u16> {
+    let mut candidates = BTreeMap::<u16, ([[i32; 2]; 3], BTreeSet<u16>, usize)>::new();
+    for face in &mesh.faces {
+        let Some(texture) = face.texture.filter(|_| face.transparency == 0) else {
+            continue;
+        };
+        let &mut (ref mut bounds, ref mut colors, ref mut count) = candidates
+            .entry(texture)
+            .or_insert_with(|| ([[i32::MAX, i32::MIN]; 3], BTreeSet::new(), 0));
+        for point in face
+            .indices
+            .iter()
+            .filter_map(|&index| mesh.vertices.get(index))
+        {
+            for (&mut [ref mut low, ref mut high], &coord) in bounds.iter_mut().zip(point) {
+                *low = (*low).min(coord);
+                *high = (*high).max(coord);
+            }
+        }
+        let _new_color = colors.insert(face.color >> 7_i32);
+        *count = count.saturating_add(1);
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(texture, (bounds, colors, count))| {
+            let [width, height, depth] = bounds.map(|[lo, hi]| hi.saturating_sub(lo));
+            let mut dimensions = [width, height, depth];
+            dimensions.sort_unstable();
+            let [thickness, span, _] = dimensions;
+            (count >= 64 && colors.len() >= 3 && thickness <= 1_i32 && span >= 16_i32)
+                .then_some(texture)
+        })
+        .collect()
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -350,6 +393,8 @@ fn geometry(
     let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
     let mut pane_triangles = BTreeSet::new();
+    let mut two_sided_faces = BTreeSet::new();
+    let illustrations = illustration_textures(mesh);
     for face in &mesh.faces {
         if face.transparency == u8::MAX
             || glass.is_some_and(|pane| pane != (face.transparency != 0))
@@ -408,6 +453,18 @@ fn geometry(
                 }
             }
         }
+        if config.two_sided
+            && face
+                .texture
+                .is_some_and(|id| config.smooth_textures.contains(&id))
+        {
+            let mut key = positions
+                .map(|point| point.map(|coord| if coord.abs() > 0. { coord.to_bits() } else { 0 }));
+            key.sort_unstable();
+            if !two_sided_faces.insert((face.texture, key)) {
+                continue;
+            }
+        }
         let cross = face_normal(positions);
         if cross.iter().all(|value| value.abs() < 0.0001) {
             continue;
@@ -421,9 +478,9 @@ fn geometry(
             Some(245)
         } else if (model == 25171 && face.texture == Some(225))
             || (model == 41755 && face.texture == Some(225))
-            || face
-                .texture
-                .is_some_and(|id| config.flat_color_textures.contains(&id))
+            || face.texture.is_some_and(|id| {
+                config.flat_color_textures.contains(&id) || illustrations.contains(&id)
+            })
         {
             // This plane uses the native face colors to draw the picture over a wood texture.
             None
@@ -734,7 +791,7 @@ pub(crate) fn write(
                         ),
                     };
                     let poses;
-                    (looping, poses) = sequence.poses(mesh, config.smooth_animation);
+                    (looping, poses) = sequence.poses(mesh);
                     if poses.iter().any(|pose| &pose.1 != mesh) {
                         for (duration, pose) in poses {
                             let (mut posed_triangles, pose_bindings, pose_colors) =
@@ -1071,6 +1128,7 @@ pub(crate) fn write(
                 slope: [0.; 2],
                 solid: false,
                 passable_to_players: false,
+                ladder: None,
                 render_alpha: None,
             });
             result.materials.extend(materials.iter().cloned());
@@ -1128,6 +1186,7 @@ fn add_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
             slope: instance.slope,
             solid: asset.solid,
             passable_to_players: asset.solid && instance.passable_to_players,
+            ladder: instance.ladder,
             render_alpha: asset.render_alpha,
         });
     }
