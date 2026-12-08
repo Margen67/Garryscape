@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{
-    dmx::{self, EffectMotion},
-    export_texture,
-    scenery_batch::Batch,
-    vtf,
-};
+use super::{dmx, export_texture, scenery_batch::Batch, vtf};
 use crate::{
+    animation::Sequence,
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
@@ -15,7 +11,7 @@ use crate::{
     textures::{Texture, Textures},
 };
 use anyhow::{ensure, Context as _, Result};
-use core::{array, num::NonZeroUsize};
+use core::{array, num::NonZeroUsize, slice::from_ref};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -26,6 +22,8 @@ use std::{
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 /// Definition-driven modifications to a shared raw model.
 struct Variant {
+    /// Cache-defined idle sequence for this placement.
+    animation: Option<u16>,
     /// Native per-axis scale.
     scale: [u16; 3],
     /// Local bridge terrain offsets and heading.
@@ -53,6 +51,9 @@ struct Asset {
     render_alpha: Option<u8>,
     /// Compilation input directory relative to the namespace output root.
     source: String,
+    /// Cache sequence compiled into this model, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<u16>,
     /// Material paths relative to the namespace output root.
     materials: Vec<String>,
     /// Texture file stems used by this model.
@@ -170,36 +171,6 @@ fn subtract([ax, ay, az]: [f32; 3], [bx, by, bz]: [f32; 3]) -> [f32; 3] {
     [ax - bx, ay - by, az - bz]
 }
 
-#[allow(
-    clippy::float_arithmetic,
-    clippy::suboptimal_flops,
-    reason = "native model texture coordinate projection"
-)]
-/// Project one model vertex onto a texture triangle.
-fn project(point: [f32; 3], [origin, end_u, end_v]: [[f32; 3]; 3]) -> Option<[f32; 2]> {
-    let u_axis = subtract(end_u, origin);
-    let v_axis = subtract(end_v, origin);
-    let delta = subtract(point, origin);
-    let dot = |left: [f32; 3], right: [f32; 3]| {
-        left.into_iter()
-            .zip(right)
-            .map(|(first, second)| first * second)
-            .sum::<f32>()
-    };
-    let uu = dot(u_axis, u_axis);
-    let uv = dot(u_axis, v_axis);
-    let vv = dot(v_axis, v_axis);
-    let du = dot(delta, u_axis);
-    let dv = dot(delta, v_axis);
-    let determinant = uu * vv - uv.powi(2);
-    (determinant.abs() > 0.001).then_some({
-        [
-            (du * vv - dv * uv) / determinant,
-            (dv * uu - du * uv) / determinant,
-        ]
-    })
-}
-
 /// Return the unnormalized face normal so collapsed triangles can be discarded.
 #[allow(
     clippy::float_arithmetic,
@@ -288,6 +259,17 @@ fn pane_depth(points: impl Iterator<Item = [f32; 3]>) -> (usize, f32, f32) {
     (axis, f32::midpoint(extent[0], extent[1]), thickness(extent))
 }
 
+/// Render and collide with one material group of a mesh.
+#[derive(Clone, Copy)]
+enum Part {
+    /// A model with one surface.
+    Whole,
+    /// The frame or the translucent panes.
+    Glass(bool),
+    /// The primary or secondary texture group.
+    Textures(bool),
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -304,8 +286,14 @@ fn geometry(
     variant: &Variant,
     scale: f32,
     model: u16,
-    glass: Option<bool>,
+    part: Part,
+    config: &ModelCollision,
 ) -> (Vec<Triangle>, Vec<Binding>, Vec<Vec<u16>>) {
+    let glass = if let Part::Glass(pane) = part {
+        Some(pane)
+    } else {
+        None
+    };
     let unit = scale * 0.5 / 128.;
     let [sx, sy, sz] = variant.scale.map(|value| unit * f32::from(value));
     let points: Vec<_> = mesh
@@ -359,7 +347,13 @@ fn geometry(
     let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
     for face in &mesh.faces {
-        if glass.is_some_and(|pane| pane != (face.transparency != 0)) {
+        if face.transparency == u8::MAX
+            || (config.omit_untextured && face.texture.is_none())
+            || glass.is_some_and(|pane| pane != (face.transparency != 0))
+            || matches!(part, Part::Textures(secondary) if face.texture.is_some_and(|id| {
+                config.separate_textures.as_ref().is_some_and(|textures| textures.contains(&id))
+            }) != secondary)
+        {
             continue;
         }
         let mut order = face.indices;
@@ -401,6 +395,9 @@ fn geometry(
             Some(73)
         } else if (model == 25171 && face.texture == Some(132))
             || (model == 41755 && face.texture == Some(225))
+            || face
+                .texture
+                .is_some_and(|id| config.flat_color_textures.contains(&id))
         {
             // This plane uses the native face colors to draw the picture over a wood texture.
             None
@@ -420,7 +417,13 @@ fn geometry(
         let material = Binding {
             texture,
             transparency: face.transparency,
-            color: (model == 1699 && texture.is_some()).then_some(color),
+            color: (model == 1699 && texture.is_some())
+                .then_some(color)
+                .or_else(|| {
+                    texture
+                        .filter(|id| config.tint_textures.contains(id))
+                        .map(|_| (color & !7) | 4)
+                }),
         };
         let binding = bindings
             .iter()
@@ -437,10 +440,6 @@ fn geometry(
             (f32::from(color >> 8_i32) + 0.5) / 256.,
         ];
         let native_point = |index: usize| mesh.vertices[index].map(|coordinate| coordinate as f32);
-        let anchor = face
-            .anchor
-            .filter(|indices| indices.iter().all(|&index| index < points.len()))
-            .map(|indices| indices.map(native_point));
         let native_normal = face_normal(face.indices.map(native_point));
         let vertices = array::from_fn(|index| {
             let native_index = order[index];
@@ -456,10 +455,12 @@ fn geometry(
                     (east - min_east) / (max_east - min_east).max(1.),
                     (max_north - north) / (max_north - min_north).max(1.),
                 ]
-            } else if let Some(basis) = anchor {
-                project(point, basis).unwrap_or([0.; 2])
-            } else if face.projected {
-                planar_uv(point, native_normal)
+            } else if let Some(uv) = face.uv {
+                uv[if variant.mirror && index != 0 {
+                    3_usize - index
+                } else {
+                    index
+                }]
             } else if native_index == face.indices[0] {
                 [0., 1.]
             } else if native_index == face.indices[1] {
@@ -482,6 +483,38 @@ fn geometry(
         });
     }
     (triangles, bindings, colors)
+}
+
+/// Unify the material IDs used across native poses of one model.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "the geometry generator supplies matching faces and bindings"
+)]
+fn merge_pose_materials(
+    triangles: &mut [Triangle],
+    pose_bindings: Vec<Binding>,
+    pose_colors: Vec<Vec<u16>>,
+    bindings: &mut Vec<Binding>,
+    colors: &mut Vec<Vec<u16>>,
+) {
+    let ids: Vec<_> = pose_bindings
+        .into_iter()
+        .zip(pose_colors)
+        .map(|(binding, mut face_colors)| {
+            if let Some(index) = bindings.iter().position(|entry| *entry == binding) {
+                colors[index].append(&mut face_colors);
+                index
+            } else {
+                let index = bindings.len();
+                bindings.push(binding);
+                colors.push(face_colors);
+                index
+            }
+        })
+        .collect();
+    for triangle in triangles {
+        triangle.material = ids[triangle.material];
+    }
 }
 
 #[allow(
@@ -524,6 +557,7 @@ pub(crate) fn write(
     let mut groups = BTreeMap::new();
     for placement in placements {
         let key = Variant {
+            animation: placement.animation,
             scale: placement.scale,
             contour: placement.contour,
             mirror: placement.mirror,
@@ -544,6 +578,7 @@ pub(crate) fn write(
     let mut unavailable = BTreeSet::new();
     let mut batch_textures = BTreeSet::new();
     let mut batch = Batch::default();
+    let mut sequences = BTreeMap::new();
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
         let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
@@ -566,18 +601,27 @@ pub(crate) fn write(
             }
         }
         for ((variant, solid), instances) in variants {
-            let parts: &[Option<bool>] = if config.surfaceprop.iter().any(|prop| prop == "glass")
-                && config.surfaceprop.len() == 2
+            let parts: &[Part] = if config.separate_textures.is_some() {
+                &[Part::Textures(false), Part::Textures(true)]
+            } else if config.surfaceprop.len() == 2
+                && config
+                    .surfaceprop
+                    .get(1)
+                    .is_some_and(|prop| prop == "glass")
             {
-                &[Some(false), Some(true)]
+                &[Part::Glass(false), Part::Glass(true)]
             } else {
-                &[None]
+                &[Part::Whole]
             };
-            for &glass in parts {
+            for (part_index, &part) in parts.iter().enumerate() {
+                let glass = matches!(part, Part::Glass(true));
                 let collision_enabled =
                     solid && !config.surfaceprop.iter().any(|prop| prop == "water");
-                let variant_key =
-                    crc32fast::hash(&serde_json::to_vec(&(&variant, collision_enabled, glass))?);
+                let variant_key = crc32fast::hash(&serde_json::to_vec(&(
+                    &variant,
+                    collision_enabled,
+                    part_index,
+                ))?);
                 let source = format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
@@ -606,10 +650,37 @@ pub(crate) fn write(
                     .as_mut()
                     .context("Missing scenery texture decoder")?;
 
-                let (triangles, bindings, colors) =
-                    geometry(mesh, &variant, scale, model_id, glass);
+                let (triangles, mut bindings, mut colors) =
+                    geometry(mesh, &variant, scale, model_id, part, config);
                 if triangles.is_empty() {
                     continue;
+                }
+                let mut frames = Vec::new();
+                let mut looping = false;
+                if let Some(id) = variant.animation {
+                    let sequence = match sequences.entry(id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(
+                            Sequence::read(cache, id)
+                                .with_context(|| format!("Loading scenery animation {id}"))?,
+                        ),
+                    };
+                    let poses;
+                    (looping, poses) = sequence.poses(mesh);
+                    if poses.iter().any(|pose| &pose.1 != mesh) {
+                        for (duration, pose) in poses {
+                            let (mut posed_triangles, pose_bindings, pose_colors) =
+                                geometry(&pose, &variant, scale, model_id, part, config);
+                            merge_pose_materials(
+                                &mut posed_triangles,
+                                pose_bindings,
+                                pose_colors,
+                                &mut bindings,
+                                &mut colors,
+                            );
+                            frames.push((duration, posed_triangles));
+                        }
+                    }
                 }
                 let single_texture = bindings
                     .iter()
@@ -621,17 +692,11 @@ pub(crate) fn write(
                     .and_then(|id| texture_surfaces.get(id));
                 let native_surface = config
                     .surfaceprop
-                    .first()
+                    .get(part_index)
                     .or(fallback)
                     .map_or("concrete", String::as_str);
                 let part_solid = collision_enabled && native_surface != "water";
-                let surface = if !part_solid {
-                    "none"
-                } else if glass == Some(true) {
-                    "glass"
-                } else {
-                    native_surface
-                };
+                let surface = if part_solid { native_surface } else { "none" };
                 ensure!(
                     !surface.is_empty()
                         && surface
@@ -639,7 +704,8 @@ pub(crate) fn write(
                             .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
                     "Invalid scenery surface property {surface:?} for {model_id}"
                 );
-                let base_variant = variant.scale == [128; 3]
+                let base_variant = variant.animation.is_none()
+                    && variant.scale == [128; 3]
                     && variant.contour.is_none()
                     && !variant.mirror
                     && variant.colors.is_empty()
@@ -665,26 +731,12 @@ pub(crate) fn write(
                         .cloned()
                         .collect::<Vec<_>>()
                 });
-                let mut animated_materials = Vec::new();
-                let effect = match model_id {
-                    24520 => Some(EffectMotion::Jet),
-                    24521 => Some(EffectMotion::Spray),
-                    2255 | 36492 | 38150 => Some(EffectMotion::Flame),
-                    _ => None,
-                };
-                for (index, (binding, face_colors)) in bindings.into_iter().zip(colors).enumerate()
-                {
+                for (binding, face_colors) in bindings.into_iter().zip(colors) {
                     let texture = binding.texture;
-                    let animated = matches!(
+                    let luminous = matches!(
                         (model_id, texture),
-                        (24520, Some(451))
-                            | (24521, _)
-                            | (2255, Some(110))
-                            | (36492 | 38150, Some(111))
+                        (2255 | 3453 | 35878 | 38150, Some(110)) | (36492 | 38150, Some(111))
                     );
-                    if animated {
-                        animated_materials.push(index);
-                    }
                     let uses_palette = texture.is_none();
                     let available = texture.filter(|&id| {
                         if unavailable.contains(&id) {
@@ -734,39 +786,16 @@ pub(crate) fn write(
                         });
                     let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
                     let is_sunray = matches!(model_id, 36742 | 36743);
-                    let sunray_effect;
                     let effects = match (model_id, texture) {
-                        (36742 | 36743, _) => {
-                            let minimum = opacity * 0.65;
-                            sunray_effect = format!(
-                                r#"
-    "$nocull" "1"
-"Proxies"
-{{
-"Sine"
-{{
-"sinePeriod" "4.5"
-"sineMin" "{minimum}"
-"sineMax" "{opacity}"
-"resultVar" "$alpha"
-}}
-}}
-"#
-                            );
-                            &sunray_effect
-                        }
-                        (24521, _) => "\"$translucent\" \"1\"\n\"$alpha\" \"0.65\"\n",
+                        (24521, _) => "",
                         (25171 | 36462 | 41755, _) => "\"$nocull\" \"1\"\n",
-                        _ if glass == Some(true) => "\"$nocull\" \"1\"\n",
+                        _ if glass || config.two_sided || is_sunray => "\"$nocull\" \"1\"\n",
                         _ => "",
                     };
                     let cutout = if model_id == 11549 {
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
-                    } else if matches!((model_id, texture), (2255, Some(110))) {
-                        "\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"0.8\"\n"
-                            .to_owned()
-                    } else if model_id == 24521 {
-                        String::new()
+                    } else if luminous {
+                        format!("\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if binding.transparency != 0 {
                         format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if alpha {
@@ -775,15 +804,17 @@ pub(crate) fn write(
                         String::new()
                     };
                     let color = if texture.is_some() {
-                        model_tint(&face_colors, image)
+                        model_tint(
+                            binding
+                                .color
+                                .as_ref()
+                                .map_or(face_colors.as_slice(), from_ref),
+                            image,
+                        )
                     } else {
                         String::new()
                     };
-                    let shader = if model_id == 11549
-                        || model_id == 24521
-                        || (animated && matches!(model_id, 2255 | 36492 | 38150))
-                        || is_sunray
-                        || (model_id == 38150 && texture == Some(110))
+                    let shader = if model_id == 11549 || model_id == 24521 || luminous || is_sunray
                     {
                         "UnlitGeneric"
                     } else {
@@ -814,16 +845,36 @@ pub(crate) fn write(
                     asset_materials.push(format!("{material_root}/{name}.vmt"));
                     names.push(name);
                 }
+                let unit = scale * 0.5 / 128.;
+                let [east, height, north] = variant.scale.map(|value| unit * f32::from(value));
+                let mut prisms = Vec::new();
+                if part_index == 0 {
+                    for sections in &config.collision_prisms {
+                        let hull = sections.map(|[z, lo_x, hi_x, lo_y, hi_y]| {
+                            let (low, high) = if variant.mirror {
+                                (-hi_y, -lo_y)
+                            } else {
+                                (lo_y, hi_y)
+                            };
+                            [[lo_x, low], [hi_x, low], [hi_x, high], [lo_x, high]]
+                                .map(|[x, y]| [x * east, y * north, z * height])
+                        });
+                        prisms.push(dmx::Prism(hull));
+                    }
+                }
                 dmx::write_scenery(
                     &triangles,
-                    collision_geometry.as_deref().unwrap_or(&triangles),
+                    collision_geometry
+                        .as_deref()
+                        .filter(|geometry| !geometry.is_empty())
+                        .unwrap_or(&triangles),
                     &names,
                     &source_dir,
                     &path,
                     &stem,
                     if part_solid { surface } else { "default" },
                     part_solid,
-                    if glass == Some(true)
+                    if glass
                         && pane_depth(
                             triangles
                                 .iter()
@@ -836,41 +887,33 @@ pub(crate) fn write(
                         config.complexity
                     },
                     config.max_pieces,
-                    effect
-                        .filter(|_| !animated_materials.is_empty())
-                        .map(|motion| (motion, animated_materials.as_slice())),
+                    (!frames.is_empty()).then_some(dmx::AnimatedScenery {
+                        frames: &frames,
+                        looping,
+                    }),
                     config.profile.map(|profile| (profile, variant.mirror)),
+                    &prisms,
                     max_triangles,
                 )?;
                 let asset = Asset {
                     model: format!("models/garryscape/{path}/{stem}.mdl"),
                     surface_prop: surface.to_owned(),
                     solid: part_solid,
-                    render_alpha: if glass == Some(true) {
-                        config.glass_alpha
-                    } else {
-                        None
-                    },
+                    render_alpha: if glass { config.glass_alpha } else { None },
                     source,
+                    animation: variant.animation.filter(|_| !frames.is_empty()),
                     materials: asset_materials,
                     textures: asset_textures,
                 };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-                if !part_solid {
+                if !part_solid && asset.animation.is_none() {
                     batch_textures.extend(asset.textures.iter().cloned());
                     let material_contents = asset
                         .materials
                         .iter()
                         .map(|material| fs::read_to_string(root.join(material)))
                         .collect::<io::Result<Vec<_>>>()?;
-                    batch.add(
-                        &triangles,
-                        &instances,
-                        &material_contents,
-                        effect
-                            .filter(|_| !animated_materials.is_empty())
-                            .map(|motion| (motion, animated_materials.as_slice())),
-                    );
+                    batch.add(&triangles, &instances, &material_contents);
                 }
                 add_asset(&mut result, asset, &instances);
             }
@@ -878,7 +921,15 @@ pub(crate) fn write(
     }
     let batches = batch.partitions(max_triangles);
     if !batches.is_empty() {
-        result.placements.retain(|placement| placement.solid);
+        let animated: BTreeSet<_> = result
+            .models
+            .iter()
+            .filter(|asset| asset.animation.is_some())
+            .map(|asset| asset.model.as_str())
+            .collect();
+        result
+            .placements
+            .retain(|placement| placement.solid || animated.contains(placement.model.as_str()));
     }
     for (index, partition) in batches.into_iter().enumerate() {
         let path = format!("{namespace}/regions/{region_id}");
@@ -903,6 +954,7 @@ pub(crate) fn write(
                 solid: false,
                 render_alpha: None,
                 source,
+                animation: None,
                 materials,
                 textures: batch_textures.clone(),
             });
@@ -929,10 +981,9 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
     let Ok(qc) = fs::read_to_string(source.join("model.qc")) else {
         return Ok(None);
     };
-    for line in qc
-        .lines()
-        .filter(|line| line.starts_with("$body ") || line.starts_with("$sequence "))
-    {
+    for line in qc.lines().filter(|line| {
+        line.starts_with("$body ") || line.starts_with("$sequence ") || line.starts_with("studio ")
+    }) {
         let name = line.split('"').nth(1).context("Invalid shared model QC")?;
         if !source.join(name).is_file() {
             return Ok(None);

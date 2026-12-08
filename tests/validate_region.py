@@ -437,21 +437,14 @@ def validate(root: str | Path) -> None:
                 budget = config["maxPieces"]
                 assert len(vertices) <= 16 * budget
                 assert len(faces) <= 28 * budget
+        if model.get("animation") is not None:
+            qc = (source / "model.qc").read_text()
+            assert str(model["animation"]).isdigit()
+            assert "AE_CL_BODYGROUP_SET_VALUE" in qc
+            assert (source / "sequence.smd").is_file()
         if compiled:
             model_path = namespace_root / path
             assert model_path.is_file()
-            if (source / "effect.smd").is_file():
-                # The moving bones may animate, but the Source-space root must stay at rest.
-                data = model_path.read_bytes()
-                (animation,) = struct.unpack_from("<I", data, 184)
-                block, offset = struct.unpack_from("<II", data, animation + 52)
-                assert block == 0
-                assert offset > 0
-                record = animation + offset
-                while record:
-                    bone, flags, step = struct.unpack_from("<BBH", data, record)
-                    assert bone != 0 or flags == 0, f"{path} animates its scenery root"
-                    record = record + step if step else 0
             phy = namespace_root / path.with_suffix(".phy")
             assert phy.is_file() == model["solid"]
             if model["solid"]:
@@ -478,9 +471,44 @@ def validate(root: str | Path) -> None:
         assert nonsolid
         for placement in nonsolid:
             batch = scenery_models[placement["model"]]
+            if batch.get("animation") is not None:
+                continue
             assert batch["model"].startswith(f"{model_root}/nonsolid_")
             assert len(batch["materials"]) <= 64
             assert placement["position"] == [0, 0, 0]
+        scale = json.loads((root / "complete.json").read_text())["scale"]
+        if compiled and math.isclose(scale, 0.68):
+            # Off-axis vertices from the 50_50 scenery placements catch a rotated batch.
+            landmarks = [(1383.12, -1385.16, 85.34), (608.94, -1362.72, 183.94)]
+            region_models = namespace_root / model_root
+            batch_vertices = [
+                vertex
+                for path in region_models.glob("nonsolid_*.vvd")
+                for vertex in compiled_positions(path)
+            ]
+            for point in landmarks:
+                assert any(math.dist(point, vertex) < 0.05 for vertex in batch_vertices), point
+        native_sequences = {
+            (int(path.parent.name), model.get("animation"))
+            for model in scenery_models.values()
+            if (path := Path(model["model"])).parent.name.isdecimal()
+        }
+        assert {(3453, 1017), (35878, 477), (36492, None)} <= native_sequences
+        assert all(model_id != 36492 or seq is None for model_id, seq in native_sequences)
+        split_surfaces = {
+            "glass": (11208, 36620, 36637, 36644, 36732),
+            "solidmetal": (36464, 36573),
+            "wood": (36543, 36556, 36565, 36665),
+        }
+        solid_materials = {
+            (int(path.parent.name), model["surfaceProp"])
+            for model in scenery_models.values()
+            if model["solid"] and (path := Path(model["model"])).parent.name.isdecimal()
+        }
+        for surface, model_ids in split_surfaces.items():
+            for model_id in model_ids:
+                assert (model_id, surface) in solid_materials
+                assert (model_id, "wood" if model_id == 11208 else "concrete") in solid_materials
     assert "atlasImages" not in manifest
     assert "groundBlending" not in manifest
     folder = root / "preview"

@@ -19,6 +19,8 @@
     unqualified_local_imports
 )]
 /// Bounds-checked native cache primitive reader.
+mod animation;
+/// Bounds-checked native cache reads.
 mod binary;
 mod cache;
 /// Offline preview and Source asset serializers.
@@ -373,10 +375,9 @@ fn outputs_present(
             return Ok(false);
         }
         let qc = fs::read_to_string(qc_path)?;
-        for line in qc
-            .lines()
-            .filter(|l| l.starts_with("$body ") || l.starts_with("$sequence "))
-        {
+        for line in qc.lines().filter(|l| {
+            l.starts_with("$body ") || l.starts_with("$sequence ") || l.starts_with("studio ")
+        }) {
             let file = line.split('"').nth(1).context("Invalid cached QC")?;
             if !source.join(file).is_file() {
                 return Ok(false);

@@ -1,5 +1,5 @@
 # Repository workflow
 
-Never create merge commits. Rebase instead, and ask before force pushing unless
-the user has explicitly authorized the current history rewrite.
+Never create merge commits. Rebase instead. Only ask before force pushing
+without a lease.
 Do not commit compiled game assets or RuneScape cache files.

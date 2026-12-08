@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Static meshes from the revision 530 model archive.
+mod uv;
 use crate::binary::Reader;
 use anyhow::{bail, ensure, Context as _, Result};
-use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 // Layout reference: RT4 RawModel.decodeOld and RawModel.decodeNew.
+#[derive(Clone, PartialEq)]
 /// Decoded model face and its material bindings.
 pub(crate) struct Face {
     /// Zero-based face vertex indices.
     pub indices: [usize; 3],
     /// Packed cache HSL color.
     pub color: u16,
+    /// Skin group used by native face animations.
+    pub skin: Option<u8>,
     /// Native transparency (0 is opaque).
     pub transparency: u8,
     /// Optional cache texture identifier.
     pub texture: Option<u16>,
-    /// Optional vertex indices defining texture coordinates.
-    pub anchor: Option<[usize; 3]>,
-    /// Whether the texture uses a non-vertex projection.
-    pub projected: bool,
+    /// Index of the native texture projection, when present.
+    pub mapping: Option<u8>,
+    /// Cached texture coordinates in the original face winding.
+    pub uv: Option<[[f32; 2]; 3]>,
 }
 
+#[derive(Clone, PartialEq)]
 /// Decoded native model geometry.
 pub(crate) struct Mesh {
     /// Native XYZ vertex positions.
     pub vertices: Vec<[i32; 3]>,
+    /// Native skin group for each vertex when present.
+    pub vertex_groups: Vec<u8>,
     /// Visible model faces.
     pub faces: Vec<Face>,
 }
@@ -202,11 +208,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
     let mut types = optional(stream.take(if early_face_flags { face_count } else { 0 })?);
     let index_types = stream.take(face_count)?;
     let _: &[u8] = stream.take(if priority { face_count } else { 0 })?;
-    let _: &[u8] = stream.take(if face_skin { face_count } else { 0 })?;
+    let face_groups = stream.take(if face_skin { face_count } else { 0 })?;
     if !extended && face_flags {
         types = optional(stream.take(face_count)?);
     }
-    let _: &[u8] = stream.take(if vertex_skin { vertex_count } else { 0 })?;
+    let vertex_groups = stream
+        .take(if vertex_skin { vertex_count } else { 0 })?
+        .to_vec();
     let mut alphas = optional(stream.take(if alpha { face_count } else { 0 })?);
     let mut index_deltas = Reader::new(stream.take(index_width)?);
     let mut texture_ids =
@@ -223,31 +231,11 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
         Reader::new(stream.take(widths[1])?),
         Reader::new(stream.take(widths[2])?),
     ];
-    let mut anchor_stream = if extended {
+    let anchor_stream = if extended {
         stream
     } else {
         Reader::new(old_anchors)
     };
-    let mut anchors = Vec::with_capacity(anchor_count);
-    for mapping in map_types
-        .iter()
-        .copied()
-        .chain(iter::repeat(0))
-        .take(anchor_count)
-    {
-        anchors.push(if mapping == 0 {
-            Some(
-                [
-                    anchor_stream.u16()?,
-                    anchor_stream.u16()?,
-                    anchor_stream.u16()?,
-                ]
-                .map(usize::from),
-            )
-        } else {
-            None
-        });
-    }
 
     let mut vertices = Vec::with_capacity(vertex_count);
     let mut point = [0_i32; 3];
@@ -271,7 +259,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
             .context("Model index overflow")?;
         usize::try_from(last).context("Negative model index")
     };
-    for &kind in index_types {
+    for (face_index, &kind) in index_types.iter().enumerate() {
         indices = match kind {
             1 => [next_index()?, next_index()?, next_index()?],
             2 => [indices[0], indices[2], next_index()?],
@@ -307,10 +295,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
         } else {
             (None, None)
         };
-        let anchor = anchor_id.and_then(|id| anchors.get(usize::from(id)).copied().flatten());
         if opacity < 255 && (!extended || info != 2) {
             faces.push(Face {
                 indices,
+                skin: face_groups.get(face_index).copied(),
                 transparency: opacity,
                 color: if !extended && texture.is_some() {
                     127
@@ -318,14 +306,18 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
                     color
                 },
                 texture,
-                anchor,
-                projected: anchor_id
-                    .and_then(|id| map_types.get(usize::from(id)))
-                    .is_some_and(|&mapping| mapping != 0),
+                mapping: anchor_id,
+                uv: None,
             });
         }
     }
-    Ok(Mesh { vertices, faces })
+    let mut mesh = Mesh {
+        vertices,
+        vertex_groups,
+        faces,
+    };
+    uv::bake(&mut mesh, anchor_stream, map_types, anchor_count)?;
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -337,10 +329,11 @@ mod tests {
         let face = |indices| Face {
             indices,
             color: 5408,
+            skin: None,
             transparency: 0,
             texture: None,
-            anchor: None,
-            projected: false,
+            mapping: None,
+            uv: None,
         };
         let vertices: Vec<[i32; 3]> = vec![
             [64, 0, -64],
@@ -360,6 +353,7 @@ mod tests {
             ]
         };
         let mut open = Mesh {
+            vertex_groups: Vec::new(),
             vertices: vertices.clone(),
             faces: faces(),
         };
@@ -367,6 +361,7 @@ mod tests {
         assert_eq!(open.faces.len(), 2);
 
         let mut supported = Mesh {
+            vertex_groups: Vec::new(),
             vertices,
             faces: faces(),
         };

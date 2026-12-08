@@ -22,6 +22,10 @@ pub(crate) enum CollisionComplexity {
     /// Choose a box or single convex hull from the model geometry.
     #[default]
     Auto,
+    /// Fit one convex hull around the native surface vertices.
+    Hull,
+    /// Fit sloping convex wedges to the treads around an open center.
+    Spiral,
     /// Use an axis-aligned box in model space.
     Box,
     /// Use solid slabs for merged walkable treads.
@@ -81,7 +85,7 @@ pub(crate) struct CollisionProfile {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ModelCollision {
-    /// Surface properties for the model and any separate glass panes.
+    /// Surface properties for the model and optional second material group.
     pub surfaceprop: Vec<String>,
     /// Override the cache location clipping flag.
     pub solid: Option<bool>,
@@ -97,6 +101,23 @@ pub(crate) struct ModelCollision {
     pub ground_contour: bool,
     /// Restrict collision to faces using one of these native textures.
     pub collision_textures: Option<Vec<u16>>,
+    /// Dedicated hulls defined by lower and upper reference sections in native units.
+    #[serde(default)]
+    pub collision_prisms: Vec<[[f32; 5]; 2]>,
+    /// Textures that select the second collision surface on a mixed-material model.
+    pub separate_textures: Option<Vec<u16>>,
+    /// Native face colors carry the picture on these texture bindings.
+    #[serde(default)]
+    pub flat_color_textures: Vec<u16>,
+    /// Preserve distinct per-face modulations on these textured surfaces.
+    #[serde(default)]
+    pub tint_textures: Vec<u16>,
+    /// Omit untextured helper geometry on a model whose visible geometry is textured.
+    #[serde(default)]
+    pub omit_untextured: bool,
+    /// Preserve both sides of an authored decorative sheet.
+    #[serde(default)]
+    pub two_sided: bool,
     /// Optional Source entity alpha for the model’s separate glass pane.
     pub glass_alpha: Option<u8>,
 }
@@ -114,6 +135,8 @@ pub(crate) fn model_collision() -> Result<BTreeMap<u16, ModelCollision>> {
 pub(crate) struct Placement {
     /// Model archive identifier.
     pub model: u16,
+    /// Default native location sequence when one is defined.
+    pub animation: Option<u16>,
     /// Placement origin in compiled Source coordinates.
     pub position: [f32; 3],
     /// Source yaw in degrees.
@@ -136,6 +159,8 @@ pub(crate) struct Placement {
 
 /// Static model and clipping parameters for a cache location.
 struct Definition {
+    /// Cache sequence used while the location is idle.
+    animation: Option<u16>,
     /// Model archive indices and placement shapes.
     models: Vec<(u16, u8)>,
     /// Footprint width and length in cache tiles.
@@ -165,6 +190,7 @@ struct Definition {
 impl Default for Definition {
     fn default() -> Self {
         Self {
+            animation: None,
             models: Vec::new(),
             size: [1; 2],
             clip: 2,
@@ -217,7 +243,11 @@ fn definition(data: &[u8]) -> Result<Definition> {
             19 | 29 | 39 | 69 | 75 | 81 | 101 => {
                 let _: u8 = reader.u8()?;
             }
-            24 | 60 | 68 | 93 | 102 => {
+            24 => {
+                let sequence = reader.u16()?;
+                result.animation = (sequence != u16::MAX).then_some(sequence);
+            }
+            60 | 68 | 93 | 102 => {
                 let _: u16 = reader.u16()?;
             }
             40 | 41 => {
@@ -559,6 +589,7 @@ pub(crate) fn load(
                     }
                     result.push(Placement {
                         model,
+                        animation: def.animation,
                         position: model_position,
                         yaw,
                         slope,

@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use core::{
     array,
-    f32::consts::{FRAC_1_SQRT_2, TAU},
+    f32::consts::{FRAC_1_SQRT_2, PI, TAU},
     fmt::Write as _,
     iter,
     num::NonZeroUsize,
@@ -780,101 +780,208 @@ fn profile_collision(
     ))
 }
 
-/// Baked motion used by one scenery material group.
-#[derive(Clone, Copy)]
-pub(super) enum EffectMotion {
-    /// The fountain's central jet.
-    Jet,
-    /// Small water droplets at the top of the fountain.
-    Spray,
-    /// A candle or torch flame attached to a stationary frame.
-    Flame,
+/// Poses and repeat behavior of one native scenery sequence.
+pub(super) struct AnimatedScenery<'frames> {
+    /// Model geometry and duration for each pose.
+    pub frames: &'frames [(u16, Vec<Triangle>)],
+    /// Whether to replay the idle sequence.
+    pub looping: bool,
 }
 
-impl EffectMotion {
-    /// Sample the native-axis displacement and heading in one animation frame.
-    #[allow(clippy::float_arithmetic, reason = "sample the effect trajectory")]
-    pub(super) fn sample(self, frame: u8) -> (f32, f32, f32, f32) {
-        let cycle = f32::from(frame) / 24.;
-        let phase = cycle * TAU;
-        match self {
-            Self::Jet => (
-                0.45 * phase.sin(),
-                0.45 * phase.cos(),
-                2.2 * phase.sin(),
-                0.1 * phase.sin(),
-            ),
-            Self::Spray => (
-                2. * phase.sin(),
-                1.6 * phase.sin(),
-                (48. * cycle).mul_add(1. - cycle, 65.),
-                0.5 * phase.sin(),
-            ),
-            Self::Flame => (
-                1.4 * (phase * 3.).sin(),
-                1.2 * (phase * 2.).sin(),
-                2.4 * (phase * 4.).sin(),
-                0.,
-            ),
+/// Write cached vertex poses as model bodies selected by compiled sequence events.
+fn write_scenery_animation(
+    source: &Path,
+    qc: &mut String,
+    frames: &[(u16, Vec<Triangle>)],
+    names: &[String],
+    looping: bool,
+    cap: NonZeroUsize,
+) -> Result<()> {
+    let mut skeleton = String::from("version 1\nnodes\n0 \"terrain_root\" -1\nend\nskeleton\n");
+    let chunks = frames
+        .iter()
+        .map(|frame| frame.1.len().div_ceil(cap.get()))
+        .max()
+        .unwrap_or(1);
+    anyhow::ensure!(
+        chunks == 1,
+        "Animated scenery exceeds the triangle limit of {cap}"
+    );
+    qc.push_str("$bodygroup pose\n{\n");
+    let mut events = String::new();
+    let mut tick = 0_usize;
+    for (index, frame) in frames.iter().enumerate() {
+        let (delay, triangles) = (frame.0, &frame.1);
+        if triangles.is_empty() {
+            qc.push_str("blank\n");
+        } else {
+            let name = format!("pose_{index}.dmx");
+            fs::write(source.join(&name), named_body(triangles, 0, names, true))?;
+            writeln!(qc, "studio \"{name}\"")?;
+        }
+        writeln!(
+            events,
+            "{{ event AE_CL_BODYGROUP_SET_VALUE {tick} \"pose {index}\" }}"
+        )?;
+        tick = tick.saturating_add(usize::from(delay));
+    }
+    qc.push_str("}\n");
+    for time in 0..=tick {
+        writeln!(skeleton, "time {time}\n0 0 0 0 0 0 0")?;
+    }
+    skeleton.push_str("end\n");
+    fs::write(source.join("sequence.smd"), skeleton)?;
+    let repeat = if looping { "loop " } else { "" };
+    writeln!(
+        qc,
+        "$sequence idle \"sequence.smd\" {{\nrotate -90 fps 50 {repeat}ACT_IDLE 1\n{events}}}"
+    )?;
+    Ok(())
+}
+
+/// A convex piece between two four-corner profiles.
+pub(super) struct Prism(pub [[[f32; 3]; 4]; 2]);
+
+/// Serialize explicit convex pieces with independent, closed surfaces.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "triangle offsets are bounded by the collision budget"
+)]
+fn scenery_prisms(prisms: &[Prism]) -> (String, super::collision::CollisionCounts) {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for prism in prisms {
+        let start = vertices.len();
+        vertices.extend(prism.0.iter().flatten().map(|&pos| Vertex {
+            pos,
+            normal: [0., 0., 1.],
+            uv: [0.; 2],
+        }));
+        for face in [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ] {
+            faces.push(face.map(|index| start + index));
         }
     }
+    let counts = super::collision::CollisionCounts {
+        vertices: vertices.len(),
+        triangles: faces.len(),
+    };
+    (
+        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
+        counts,
+    )
 }
 
-/// Cancel the compiler's default root yaw for SMDs already in Source model space.
-pub(super) const EFFECT_SEQUENCE: &str =
-    "$sequence idle \"effect.smd\" rotate -90 fps 24 loop ACT_IDLE 1\n";
-
-/// Bake a looping two-bone Source animation for the moving part of an effect.
+/// Follow the ordered tread levels with convex ramps around a circular opening.
 #[allow(
     clippy::float_arithmetic,
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     clippy::suboptimal_flops,
-    reason = "sample the effect trajectory and write Source SMD vertices"
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::min_ident_chars,
+    reason = "fit a bounded polygonal spiral using model-space points"
 )]
-fn write_effect_animation(
-    source: &Path,
-    qc: &mut String,
-    triangles: &[Triangle],
-    names: &[String],
-    effect: EffectMotion,
-    materials: &[usize],
-) -> Result<()> {
-    const HEADER: &str = "version 1\nnodes\n0 \"terrain_root\" -1\n1 \"effect\" 0\nend\nskeleton\n";
-    const REST: &str = "0 0 0 0 0 0 0\n1 0 0 0 0 0 0\n";
-    let mut reference = format!("{HEADER}time 0\n{REST}end\ntriangles\n");
-    for triangle in triangles {
-        let bone = usize::from(materials.contains(&triangle.material));
-        writeln!(reference, "{}", names[triangle.material])?;
-        // StudioMDL rotates DMX into Source space. SMD is already in Source space.
-        for vertex in triangle.vertices {
-            let [east, north, height] = vertex.pos;
-            let [nx, ny, nz] = vertex.normal;
-            let [tex_u, tex_v] = vertex.uv;
-            writeln!(
-                reference,
-                "{bone} {} {east} {height} {} {nx} {nz} {tex_u} {}",
-                -north,
-                -ny,
-                1. - tex_v
-            )?;
+fn spiral_prisms(triangles: &[Triangle], limit: usize) -> Result<Vec<Prism>> {
+    let mut levels = BTreeMap::<i32, Vec<[f32; 3]>>::new();
+    for face in triangles {
+        let points = face.vertices.map(|vertex| vertex.pos);
+        let height = points[0][2];
+        if face.vertices[0].normal[2] > 0.99
+            && points.iter().all(|point| (point[2] - height).abs() < 0.001)
+        {
+            levels
+                .entry((height * 1000.) as i32)
+                .or_default()
+                .extend(points);
         }
     }
-    reference.push_str("end\n");
-    fs::write(source.join("reference_0.smd"), reference)?;
-    let mut motion = HEADER.to_owned();
-    for frame in 0_u8..=24 {
-        let (east, north, height, heading) = effect.sample(frame);
-        writeln!(
-            motion,
-            "time {frame}\n0 0 0 0 0 0 0\n1 {} {east} {height} 0 0 {heading}",
-            -north
-        )?;
+    let treads: Vec<_> = levels
+        .into_values()
+        .filter(|points| {
+            let [[min_x, max_x], [min_y, max_y], _] = profile_bounds(points.iter().copied());
+            (max_x - min_x) * (max_y - min_y) > 24.
+        })
+        .collect();
+    anyhow::ensure!(
+        treads.len() >= 3 && limit > 0,
+        "Spiral ramp requires at least three tread levels"
+    );
+    let mut curve = Vec::<(f32, f32)>::new();
+    let mut outer = 0_f32;
+    let mut inner = f32::INFINITY;
+    for (index, tread) in treads.iter().enumerate() {
+        let [sum_x, sum_y] = tread
+            .iter()
+            .fold([0., 0.], |[x, y], point| [x + point[0], y + point[1]]);
+        let angle = sum_y.atan2(sum_x);
+        let unwrapped = curve.last().map_or(angle, |point| {
+            point.0 + (angle - point.0 + PI).rem_euclid(TAU) - PI
+        });
+        curve.push((unwrapped, tread[0][2]));
+        // Terminal landings may extend beyond the circular tread footprint.
+        if index != 0 && index + 1 < treads.len() {
+            for &[x, y, _] in tread {
+                let radius = x.hypot(y);
+                outer = outer.max(radius);
+                if radius > 1. {
+                    inner = inner.min(radius);
+                }
+            }
+        }
     }
-    motion.push_str("end\n");
-    fs::write(source.join("effect.smd"), motion)?;
-    qc.push_str("$body scenery_0 \"reference_0.smd\"\n");
-    qc.push_str(EFFECT_SEQUENCE);
-    Ok(())
+    anyhow::ensure!(
+        outer.is_finite() && outer > 2.,
+        "Spiral ramp has no radial extent"
+    );
+    inner = inner.max(outer * 0.23).min(outer * 0.65);
+    let sections = limit.min(curve.len() - 1);
+    let mut pieces = Vec::with_capacity(sections);
+    for index in 0..sections {
+        let point_at = |step: usize| {
+            (step * (curve.len() - 1_usize))
+                .checked_div(sections)
+                .unwrap_or_default()
+        };
+        let (start, rise_start) = curve[point_at(index)];
+        let (end, rise_end) = curve[point_at(index + 1)];
+        if (end - start).abs() < 0.01 {
+            continue;
+        }
+        let half_angle = (end - start) * 0.5;
+        let direction = start.midpoint(end);
+        let (tangent_x, tangent_y) = (-direction.sin(), direction.cos());
+        let traversal = 2. * half_angle.sin() * inner.midpoint(outer);
+        let grade = ((rise_end - rise_start) / traversal).clamp(-1., 1.);
+        let height = rise_start.midpoint(rise_end);
+        let radius = inner / half_angle.cos().max(0.5);
+        let mut ring = [(start, radius), (start, outer), (end, outer), (end, radius)];
+        if end < start {
+            ring.reverse();
+        }
+        let top = ring.map(|(angle, distance)| {
+            let [x, y] = [angle.cos() * distance, angle.sin() * distance];
+            [x, y, height + grade * (x * tangent_x + y * tangent_y)]
+        });
+        let bottom = top.map(|[x, y, z]| [x, y, z - 2.]);
+        pieces.push(Prism([bottom, top]));
+    }
+    Ok(pieces)
 }
 
 /// Write static scenery assets and a single convex blocking proxy when applicable.
@@ -897,15 +1004,23 @@ pub(super) fn write_scenery(
     solid: bool,
     complexity: CollisionComplexity,
     max_pieces: Option<usize>,
-    animation: Option<(EffectMotion, &[usize])>,
+    animation: Option<AnimatedScenery<'_>>,
     profile: Option<(CollisionProfile, bool)>,
+    prisms: &[Prism],
     max_triangles: NonZeroUsize,
 ) -> Result<()> {
     let mut qc = format!(
         "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$surfaceprop {surface}\n"
     );
-    if let Some((effect, materials)) = animation {
-        write_effect_animation(source, &mut qc, triangles, names, effect, materials)?;
+    if let Some(motion) = animation {
+        write_scenery_animation(
+            source,
+            &mut qc,
+            motion.frames,
+            names,
+            motion.looping,
+            max_triangles,
+        )?;
     } else {
         qc.push_str("$staticprop\n");
         for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
@@ -951,7 +1066,25 @@ pub(super) fn write_scenery(
         );
         let stepped_collision = !treads.is_empty();
         let profiled = complexity == CollisionComplexity::Profile;
-        if profiled {
+        let spiral = if complexity == CollisionComplexity::Spiral {
+            spiral_prisms(collision_triangles, limit)?
+        } else {
+            Vec::new()
+        };
+        let custom = if spiral.is_empty() {
+            prisms
+        } else {
+            spiral.as_slice()
+        };
+        if !custom.is_empty() {
+            anyhow::ensure!(
+                custom.len() <= limit,
+                "Model {path}/{stem} exceeds its hull budget"
+            );
+            let (body, counts) = scenery_prisms(custom);
+            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            fs::write(source.join("collision.dmx"), body)?;
+        } else if profiled {
             let (settings, mirrored) = profile
                 .ok_or_else(|| anyhow::anyhow!("Missing collision profile for {path}/{stem}"))?;
             let (body, counts, pieces) =
@@ -971,7 +1104,9 @@ pub(super) fn write_scenery(
             let (body, counts) = collision_body(&[], &treads);
             counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
             fs::write(source.join("collision.dmx"), body)?;
-        } else if complexity == CollisionComplexity::Auto && use_scenery_hull(collision_triangles) {
+        } else if (complexity == CollisionComplexity::Auto && use_scenery_hull(collision_triangles))
+            || complexity == CollisionComplexity::Hull
+        {
             // StudioMDL builds one convex hull around the model's own points.
             let vertices = collision_triangles.len().saturating_mul(3);
             super::collision::CollisionCounts {
@@ -1042,7 +1177,7 @@ pub(super) fn write_scenery(
                 mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
             )?;
         }
-        if panels || stepped_collision || profiled {
+        if panels || stepped_collision || profiled || !custom.is_empty() {
             writeln!(
                 qc,
                 "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {limit} }}"
