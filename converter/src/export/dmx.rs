@@ -10,10 +10,11 @@ use core::{
     array,
     f32::consts::{FRAC_1_SQRT_2, PI, TAU},
     fmt::Write as _,
+    hash::{Hash as _, Hasher as _},
     iter,
     num::NonZeroUsize,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, hash::DefaultHasher, path::Path};
 /// Lowest allowed triangle count per DMX body.
 pub(crate) const MIN_TRIANGLES: usize = 2400;
 /// Highest allowed and default triangle count per DMX body.
@@ -810,15 +811,36 @@ fn write_scenery_animation(
     qc.push_str("$bodygroup pose\n{\n");
     let mut events = String::new();
     let mut tick = 0_usize;
-    for (index, frame) in frames.iter().enumerate() {
+    let mut bodies = BTreeMap::<u64, Vec<(usize, &[Triangle])>>::new();
+    let mut next_body = 0_usize;
+    for frame in frames {
         let (delay, triangles) = (frame.0, &frame.1);
-        if triangles.is_empty() {
-            qc.push_str("blank\n");
-        } else {
-            let name = format!("pose_{index}.dmx");
-            fs::write(source.join(&name), named_body(triangles, 0, names, true))?;
-            writeln!(qc, "studio \"{name}\"")?;
+        let mut hash = DefaultHasher::new();
+        for triangle in triangles {
+            triangle.material.hash(&mut hash);
+            for vertex in triangle.vertices {
+                for component in vertex.pos.into_iter().chain(vertex.normal).chain(vertex.uv) {
+                    component.to_bits().hash(&mut hash);
+                }
+            }
         }
+        let entries = bodies.entry(hash.finish()).or_default();
+        let existing = entries.iter().find(|entry| entry.1 == triangles.as_slice());
+        let index = if let Some(&(index, _)) = existing {
+            index
+        } else {
+            let index = next_body;
+            next_body = next_body.saturating_add(1);
+            entries.push((index, triangles));
+            if triangles.is_empty() {
+                qc.push_str("blank\n");
+            } else {
+                let name = format!("pose_{index}.dmx");
+                fs::write(source.join(&name), named_body(triangles, 0, names, true))?;
+                writeln!(qc, "studio \"{name}\"")?;
+            }
+            index
+        };
         writeln!(
             events,
             "{{ event AE_CL_BODYGROUP_SET_VALUE {tick} \"pose {index}\" }}"

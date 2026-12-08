@@ -13,9 +13,42 @@ if not manifest then return; end
 ---@field materials {water: boolean}[]
 ---@field models {model: string, surfaceProp: string}[]
 local region = util.JSONToTable(manifest) --[[@as GarryscapeWaterFogConfig?]];
-if not region or not region.waterBounds then return; end
+if not region then return; end
 
 local hookId = "Garryscape.WaterFog";
+local bounds = region.waterBounds;
+if not bounds then return; end
+local low, high = bounds[1], bounds[2];
+local center = Vector((low[1] + high[1]) / 2, (low[2] + high[2]) / 2, (low[3] + high[3]) / 2 - 12000);
+local half = Vector((high[1] - low[1]) / 2, (high[2] - low[2]) / 2, (high[3] - low[3]) / 2);
+
+---@param offset Vector
+---@param normal Vector
+---@return boolean
+local function outsidePlane(offset, normal)
+    local extent = math.abs(normal.x) * half.x + math.abs(normal.y) * half.y + math.abs(normal.z) * half.z;
+    return normal:Dot(offset) + extent < -1;
+end
+
+local function waterInView()
+    local view = render.GetViewSetup(true) --[[@as ViewSetup?]];
+    if not view or not view.origin or not view.angles or view.ortho or view.offcenter
+        or not view.fov or view.fov <= 0 or view.fov >= 180 or not view.aspect or view.aspect <= 0 then
+        return true;
+    end
+    local offset = center - view.origin;
+    local forward = view.angles:Forward();
+    if outsidePlane(offset, forward) then return false; end
+
+    local horizontal = math.tan(math.rad(view.fov / 2));
+    local vertical = horizontal / view.aspect;
+    local right, up = view.angles:Right(), view.angles:Up();
+    local width, height = forward * horizontal, forward * vertical;
+    return not (
+        outsidePlane(offset, width + right) or outsidePlane(offset, width - right)
+        or outsidePlane(offset, height + up) or outsidePlane(offset, height - up)
+    );
+end
 
 ---@type {material: IMaterial, density: number}[]
 local materials = {};
@@ -74,7 +107,7 @@ end, hookId);
 hook.Add("InitPostEntity", "Garryscape.WaterMaterial", updateWaterModels);
 hook.Add("NetworkEntityCreated", "Garryscape.WaterMaterial", updateWaterModel);
 hook.Add("NeedsDepthPass", hookId, function()
-    if not GetGlobalBool("GarryscapeModelPreview") and customShader:GetBool() and enabled:GetBool() then return true; end
+    if not GetGlobalBool("GarryscapeModelPreview") and customShader:GetBool() and enabled:GetBool() and waterInView() then return true; end
 end);
 updateWaterModels();
 updateFog();

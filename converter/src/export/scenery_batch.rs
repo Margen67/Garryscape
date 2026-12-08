@@ -105,15 +105,15 @@ impl Batch {
         let face_limit = cap.get().saturating_mul(24);
         let mut result = Vec::new();
         for faces in groups.into_values() {
-            for chunk in faces.chunks(face_limit) {
+            let mut remaining = faces.into_iter().peekable();
+            while remaining.peek().is_some() {
                 let mut batch = Self::default();
-                for face in chunk {
+                for mut face in remaining.by_ref().take(face_limit) {
                     let material = self
                         .materials
                         .get(face.material)
                         .expect("valid batch material");
-                    let mut triangle = face.clone();
-                    triangle.material =
+                    face.material =
                         *batch
                             .material_ids
                             .entry(material.clone())
@@ -122,7 +122,7 @@ impl Batch {
                                 batch.materials.push(material.clone());
                                 index
                             });
-                    batch.faces.push(triangle);
+                    batch.faces.push(face);
                 }
                 result.push(batch);
             }

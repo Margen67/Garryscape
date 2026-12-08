@@ -498,13 +498,14 @@ def validate(root: str | Path) -> None:
         split_surfaces = {
             "glass": (11208, 36620, 36637, 36644, 36732),
             "solidmetal": (36464, 36573),
-            "wood": (36543, 36556, 36565, 36665),
+            "wood": (36543, 36544, 36556, 36565, 36665),
         }
         solid_materials = {
             (int(path.parent.name), model["surfaceProp"])
             for model in scenery_models.values()
             if model["solid"] and (path := Path(model["model"])).parent.name.isdecimal()
         }
+        assert (3453, "wood") in solid_materials
         for surface, model_ids in split_surfaces.items():
             for model_id in model_ids:
                 assert (model_id, surface) in solid_materials

@@ -387,6 +387,13 @@ fn geometry(
             continue;
         }
         let normal = terrain::normalize(cross);
+        if normal[2] < -0.99
+            && face
+                .texture
+                .is_some_and(|id| config.omit_underside_textures.contains(&id))
+        {
+            continue;
+        }
         let stool_seat = model == 10089 && positions.iter().all(|position| position[2] >= 55. * sy);
         let cabinet_pane = glass == Some(true) && face.texture.is_none();
         let texture = if cabinet_pane {
@@ -650,7 +657,7 @@ pub(crate) fn write(
                     .as_mut()
                     .context("Missing scenery texture decoder")?;
 
-                let (triangles, mut bindings, mut colors) =
+                let (mut triangles, mut bindings, mut colors) =
                     geometry(mesh, &variant, scale, model_id, part, config);
                 if triangles.is_empty() {
                     continue;
@@ -666,7 +673,7 @@ pub(crate) fn write(
                         ),
                     };
                     let poses;
-                    (looping, poses) = sequence.poses(mesh);
+                    (looping, poses) = sequence.poses(mesh, config.smooth_animation);
                     if poses.iter().any(|pose| &pose.1 != mesh) {
                         for (duration, pose) in poses {
                             let (mut posed_triangles, pose_bindings, pose_colors) =
@@ -719,6 +726,22 @@ pub(crate) fn write(
                 let mut asset_textures = BTreeSet::new();
                 fs::create_dir_all(&source_dir)?;
                 let mut names = Vec::new();
+                if !frames.is_empty() {
+                    // Animated DMX keeps its input axes where static DMX receives a quarter turn.
+                    let turn = |triangle: &mut Triangle| {
+                        for vertex in &mut triangle.vertices {
+                            let [x, y, z] = vertex.pos;
+                            vertex.pos = [-y, x, z];
+                            let [nx, ny, nz] = vertex.normal;
+                            vertex.normal = [-ny, nx, nz];
+                        }
+                    };
+                    triangles.iter_mut().for_each(turn);
+                    frames
+                        .iter_mut()
+                        .flat_map(|frame| &mut frame.1)
+                        .for_each(turn);
+                }
                 let collision_geometry = config.collision_textures.as_ref().map(|textures| {
                     triangles
                         .iter()
@@ -856,8 +879,13 @@ pub(crate) fn write(
                             } else {
                                 (lo_y, hi_y)
                             };
-                            [[lo_x, low], [hi_x, low], [hi_x, high], [lo_x, high]]
-                                .map(|[x, y]| [x * east, y * north, z * height])
+                            [[lo_x, low], [hi_x, low], [hi_x, high], [lo_x, high]].map(|[x, y]| {
+                                if frames.is_empty() {
+                                    [x * east, y * north, z * height]
+                                } else {
+                                    [-y * north, x * east, z * height]
+                                }
+                            })
                         });
                         prisms.push(dmx::Prism(hull));
                     }

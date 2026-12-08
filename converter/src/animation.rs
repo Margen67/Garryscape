@@ -169,14 +169,45 @@ impl Sequence {
     }
 
     /// Bake the native sequence into timed poses of this model.
-    pub(crate) fn poses(&self, mesh: &Mesh) -> (bool, Vec<(u16, Mesh)>) {
-        (
-            self.looping,
-            self.frames
-                .iter()
-                .map(|frame| (frame.ticks, pose(mesh, frame)))
-                .collect(),
-        )
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "sample fixed-point model vertices on the native 50 Hz clock"
+    )]
+    pub(crate) fn poses(&self, mesh: &Mesh, smooth: bool) -> (bool, Vec<(u16, Mesh)>) {
+        let poses: Vec<_> = self
+            .frames
+            .iter()
+            .map(|frame| (frame.ticks, pose(mesh, frame)))
+            .collect();
+        if !smooth {
+            return (self.looping, poses);
+        }
+        let mut samples = Vec::new();
+        for (index, entry) in poses.iter().enumerate() {
+            let (ticks, current) = (entry.0, &entry.1);
+            let next = poses
+                .get(index.saturating_add(1))
+                .or_else(|| self.looping.then(|| poses.first()).flatten());
+            let Some(next_pose) = next.map(|sample| &sample.1) else {
+                samples.push((ticks, current.clone()));
+                break;
+            };
+            for tick in 0..ticks {
+                let mut sample = current.clone();
+                let fraction = f64::from(tick) / f64::from(ticks);
+                for (point, target) in sample.vertices.iter_mut().zip(&next_pose.vertices) {
+                    for (coord, &dest) in point.iter_mut().zip(target) {
+                        let start = f64::from(*coord);
+                        *coord = (f64::from(dest) - start).mul_add(fraction, start).round() as i32;
+                    }
+                }
+                samples.push((1, sample));
+            }
+        }
+        (self.looping, samples)
     }
 }
 
