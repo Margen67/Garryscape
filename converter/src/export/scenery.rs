@@ -348,7 +348,6 @@ fn geometry(
     let mut triangles = Vec::new();
     for face in &mesh.faces {
         if face.transparency == u8::MAX
-            || (config.omit_untextured && face.texture.is_none())
             || glass.is_some_and(|pane| pane != (face.transparency != 0))
             || matches!(part, Part::Textures(secondary) if face.texture.is_some_and(|id| {
                 config.separate_textures.as_ref().is_some_and(|textures| textures.contains(&id))
@@ -387,13 +386,6 @@ fn geometry(
             continue;
         }
         let normal = terrain::normalize(cross);
-        if normal[2] < -0.99
-            && face
-                .texture
-                .is_some_and(|id| config.omit_underside_textures.contains(&id))
-        {
-            continue;
-        }
         let stool_seat = model == 10089 && positions.iter().all(|position| position[2] >= 55. * sy);
         let cabinet_pane = glass == Some(true) && face.texture.is_none();
         let texture = if cabinet_pane {
@@ -412,10 +404,6 @@ fn geometry(
             face.texture
                 .map(|id| variant.textures.get(&id).copied().unwrap_or(id))
         };
-        // The named assets contain underside cards used by the cache renderer.
-        if matches!(model, 1570 | 1637 | 5528 | 8040 | 8157 | 36768) && normal[2] < -0.999 {
-            continue;
-        }
         let color = variant
             .colors
             .get(&face.color)

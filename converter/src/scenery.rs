@@ -82,10 +82,6 @@ pub(crate) struct CollisionProfile {
 }
 
 /// Optional collision and surface overrides for one cache model.
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "independent cache export overrides"
-)]
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ModelCollision {
@@ -116,12 +112,6 @@ pub(crate) struct ModelCollision {
     /// Preserve distinct per-face modulations on these textured surfaces.
     #[serde(default)]
     pub tint_textures: Vec<u16>,
-    /// Omit untextured helper geometry on a model whose visible geometry is textured.
-    #[serde(default)]
-    pub omit_untextured: bool,
-    /// Hide nearly horizontal underside cards on the specified native textures.
-    #[serde(default)]
-    pub omit_underside_textures: Vec<u16>,
     /// Sample intermediate poses while preserving the cache's keyframe timing.
     #[serde(default)]
     pub smooth_animation: bool,

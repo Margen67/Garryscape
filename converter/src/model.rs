@@ -44,109 +44,189 @@ fn edges([first, second, third]: [[i32; 3]; 3]) -> [[[i32; 3]; 2]; 3] {
     })
 }
 
-/// Whether a horizontal face has downward winding in model space.
+/// The plane of a nearly horizontal face with downward winding in native coordinates.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "wide integer arithmetic for native winding"
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "geometric comparisons use native coordinates and tolerate small cache rounding"
 )]
-fn faces_down([first, second, third]: [[i32; 3]; 3]) -> bool {
-    let [ax, ay, az] = first.map(i128::from);
-    let [bx, by, bz] = second.map(i128::from);
-    let [cx, cy, cz] = third.map(i128::from);
-    ay == by && ay == cy && (bx - ax) * (cz - az) < (bz - az) * (cx - ax)
-}
-
-/// Find inclusive bounds along native east and north axes.
-#[allow(
-    clippy::indexing_slicing,
-    reason = "native vertex indices and XZ axes are valid"
-)]
-fn horizontal_bounds(points: impl Iterator<Item = [i32; 3]>) -> [[i32; 2]; 2] {
-    points.fold([[i32::MAX, i32::MIN]; 2], |mut bounds, [east, _, north]| {
-        for (range, coordinate) in bounds.iter_mut().zip([east, north]) {
-            range[0] = range[0].min(coordinate);
-            range[1] = range[1].max(coordinate);
-        }
-        bounds
+fn underside([first, second, third]: [[i32; 3]; 3]) -> Option<[f64; 4]> {
+    let [ax, ay, az] = first.map(f64::from);
+    let [bx, by, bz] = second.map(f64::from);
+    let [cx, cy, cz] = third.map(f64::from);
+    let [ux, uy, uz] = [bx - ax, by - ay, bz - az];
+    let [vx, vy, vz] = [cx - ax, cy - ay, cz - az];
+    let [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    (ny > 0. && (nx * nx + nz * nz) * 49. < ny * ny).then(|| {
+        let east = nx / ny;
+        let north = nz / ny;
+        [east, 1.0_f64, north, -(east * ax + ay + north * az)]
     })
 }
 
+/// Signed height relative to an underside plane.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "measure native distance to the reference plane"
+)]
+fn distance([east, up, north, offset]: [f64; 4], [x, y, z]: [i32; 3]) -> f64 {
+    east * f64::from(x) + up * f64::from(y) + north * f64::from(z) + offset
+}
+
+/// Find inclusive XYZ bounds in native coordinates.
+#[allow(clippy::indexing_slicing, reason = "fixed-size coordinate bounds")]
+fn bounds(points: impl Iterator<Item = [i32; 3]>) -> [[i32; 2]; 3] {
+    points.fold([[i32::MAX, i32::MIN]; 3], |mut ranges, point| {
+        for (range, coordinate) in ranges.iter_mut().zip(point) {
+            range[0] = range[0].min(coordinate);
+            range[1] = range[1].max(coordinate);
+        }
+        ranges
+    })
+}
+
+/// Check whether a flat patch is a loose sheet or extends beyond its single support.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "inspect the support topology and bounds of validated native mesh faces"
+)]
+fn is_card(
+    patch: &BTreeSet<usize>,
+    points: &[[[i32; 3]; 3]],
+    links: &BTreeMap<[[i32; 3]; 2], Vec<usize>>,
+    plane: [f64; 4],
+    base: i32,
+) -> bool {
+    let corners = || patch.iter().flat_map(|&face| points[face]);
+    let [[west, east], _, [south, north]] = bounds(corners());
+    let span = |low, high| i64::from(high) - i64::from(low);
+    if span(west, east) < 32 || span(south, north) < 32 {
+        return false;
+    }
+    let mut open = 0_usize;
+    let mut attached = 0_usize;
+    let mut branch_edges = 0_usize;
+    let patch_edges: BTreeSet<_> = patch.iter().flat_map(|&face| edges(points[face])).collect();
+    for edge in patch_edges {
+        let Some(neighbors) = links.get(&edge) else {
+            continue;
+        };
+        let external = neighbors
+            .iter()
+            .copied()
+            .filter(|other| !patch.contains(other));
+        let mut outside = false;
+        let mut lower = false;
+        let mut upper = false;
+        for other in external {
+            outside = true;
+            for point in points[other] {
+                let gap = distance(plane, point);
+                lower |= gap > 4.0_f64;
+                upper |= gap < -4.0_f64;
+            }
+        }
+        if outside {
+            attached += 1;
+            branch_edges += usize::from(lower && upper);
+        } else {
+            open += usize::from(neighbors.len() == 1);
+        }
+    }
+    if open < 3 || attached > 2 {
+        return false;
+    }
+    // The sheet sprouts from an existing crease that already connects the
+    // surfaces above and below it, as in the underside of a tree canopy.
+    if attached != 0 && attached == branch_edges {
+        return true;
+    }
+    let body = || {
+        points
+            .iter()
+            .enumerate()
+            .filter(|entry| !patch.contains(&entry.0))
+            .flat_map(|(_, triangle)| triangle.iter().copied())
+    };
+    if attached == 0 {
+        // A detached card at the model base cuts through grounded geometry.
+        // A freestanding sheet above or below the rest of the mesh is retained.
+        return corners().all(|[_, y, _]| i64::from(base) - i64::from(y) <= 2)
+            && body().any(|[x, y, z]| {
+                y >= base.saturating_sub(2) && x > west && x < east && z > south && z < north
+            })
+            && body().any(|[_, y, _]| y <= base.saturating_sub(16));
+    }
+    let [[body_west, body_east], _, [body_south, body_north]] = bounds(body());
+    attached == 1
+        && [
+            (west, east, body_west, body_east),
+            (south, north, body_south, body_north),
+        ]
+        .into_iter()
+        .any(|(low, high, body_low, body_high)| {
+            let overhang =
+                span(body_low.min(low), body_low).max(span(body_high, body_high.max(high)));
+            overhang >= 16 && overhang * 4 >= span(low, high)
+        })
+}
+
 impl Mesh {
-    /// Remove untextured underside rectangles with one attached edge and a large overhang.
+    /// Remove nearly planar downward sheets with open edges and little structural support.
     #[allow(
-        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
         clippy::indexing_slicing,
-        clippy::min_ident_chars,
-        reason = "compare native bounds and use validated face indices"
+        reason = "grow patches from validated native face indices"
     )]
     pub(crate) fn remove_underside_cards(&mut self) {
-        let positions = |face: &Face| face.indices.map(|index| self.vertices[index]);
-        let mut candidates = BTreeMap::<[[i32; 3]; 2], Vec<usize>>::new();
-        for (index, face) in self.faces.iter().enumerate() {
-            if face.texture.is_none() && face.transparency == 0 && faces_down(positions(face)) {
-                for edge in edges(positions(face)) {
-                    candidates.entry(edge).or_default().push(index);
-                }
-            }
-        }
-        if candidates.values().all(|faces| faces.len() < 2) {
+        let points: Vec<_> = self
+            .faces
+            .iter()
+            .map(|face| face.indices.map(|index| self.vertices[index]))
+            .collect();
+        let planes: Vec<_> = points.iter().copied().map(underside).collect();
+        if planes.iter().flatten().count() < 2 {
             return;
         }
-        let mut attachments = BTreeMap::<[[i32; 3]; 2], usize>::new();
-        for face in &self.faces {
-            for edge in edges(positions(face)) {
-                let count = attachments.entry(edge).or_default();
-                *count = count.saturating_add(1);
+        let [_, [_, base], _] = bounds(points.iter().flatten().copied());
+        let mut links = BTreeMap::<[[i32; 3]; 2], Vec<usize>>::new();
+        for (face, &triangle) in points.iter().enumerate() {
+            for edge in edges(triangle) {
+                links.entry(edge).or_default().push(face);
             }
         }
-
+        let mut visited = BTreeSet::new();
         let mut removed = BTreeSet::new();
-        for (diagonal, faces) in candidates {
-            let &[first, second] = faces.as_slice() else {
-                continue;
-            };
-            let pair = [&self.faces[first], &self.faces[second]];
-            if pair[0].color != pair[1].color || attachments.get(&diagonal) != Some(&2) {
+        for (seed, candidate) in planes.iter().copied().enumerate() {
+            let Some(plane) = candidate else { continue };
+            if !visited.insert(seed) {
                 continue;
             }
-            let corners: BTreeSet<_> = pair.into_iter().flat_map(positions).collect();
-            let [east, north] = horizontal_bounds(corners.iter().copied());
-            if corners.len() != 4
-                || !corners
-                    .iter()
-                    .all(|&[x, _, z]| east.contains(&x) && north.contains(&z))
-            {
-                continue;
+            let mut patch = BTreeSet::from([seed]);
+            let mut pending = vec![seed];
+            while let Some(face) = pending.pop() {
+                for edge in edges(points[face]) {
+                    for &other in &links[&edge] {
+                        if !visited.contains(&other)
+                            && planes[other].is_some()
+                            && points[other]
+                                .iter()
+                                .all(|&point| distance(plane, point).abs() <= 2.5_f64)
+                        {
+                            let _newly_visited = visited.insert(other);
+                            let _newly_joined = patch.insert(other);
+                            pending.push(other);
+                        }
+                    }
+                }
             }
-            let joined = pair
-                .into_iter()
-                .flat_map(|face| edges(positions(face)))
-                .filter(|edge| {
-                    *edge != diagonal && attachments.get(edge).is_some_and(|count| *count > 1)
-                })
-                .count();
-            if joined != 1 {
-                continue;
-            }
-            let body = horizontal_bounds(
-                self.faces
-                    .iter()
-                    .enumerate()
-                    .filter(|entry| entry.0 != first && entry.0 != second)
-                    .flat_map(|(_, face)| positions(face)),
-            );
-            if [east, north]
-                .into_iter()
-                .zip(body)
-                .any(|([low, high], [body_low, body_high])| {
-                    let span = i64::from(high) - i64::from(low);
-                    let overhang = (i64::from(body_low) - i64::from(low))
-                        .max(i64::from(high) - i64::from(body_high));
-                    span >= 32 && overhang >= 16 && overhang * 4 >= span
-                })
-            {
-                let _: bool = removed.insert(first);
-                let _: bool = removed.insert(second);
+            if patch.len() >= 2 && is_card(&patch, &points, &links, plane, base) {
+                removed.extend(patch);
             }
         }
         let mut index = 0_usize;
@@ -323,6 +403,48 @@ pub(crate) fn decode(data: &[u8]) -> Result<Mesh> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_tilted_textured_card_but_keeps_a_supported_plane() {
+        let face = |indices| Face {
+            indices,
+            color: 20287,
+            skin: None,
+            transparency: 0,
+            texture: Some(8),
+            mapping: None,
+            uv: None,
+        };
+        let vertices: Vec<[i32; 3]> = vec![
+            [64, -100, -32],
+            [-64, -106, -32],
+            [-64, -106, 32],
+            [64, -100, 32],
+            [-80, -160, 0],
+            [-80, -40, 0],
+            [80, 0, 0],
+        ];
+        let mut mesh = Mesh {
+            vertices,
+            vertex_groups: Vec::new(),
+            faces: vec![
+                face([0, 1, 2]),
+                face([0, 2, 3]),
+                face([2, 1, 4]),
+                face([2, 1, 5]),
+                face([4, 5, 6]),
+            ],
+        };
+        let mut supported = mesh.clone();
+        supported.faces.push(face([1, 0, 4]));
+        supported.faces.push(face([3, 2, 5]));
+
+        mesh.remove_underside_cards();
+        supported.remove_underside_cards();
+
+        assert_eq!(mesh.faces.len(), 3);
+        assert_eq!(supported.faces.len(), 7);
+    }
 
     #[test]
     fn underside_card_requires_overhang_and_an_open_boundary() {
