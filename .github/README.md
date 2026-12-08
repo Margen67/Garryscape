@@ -194,9 +194,9 @@ the hull count. The global DMX and PHY limits still apply.
 Region previews batch static scenery into shared compiled models. Collidable
 batches are grouped by surface property, player clipping, and location within
 the region. The collision model keeps independent convex hulls and stays within
-the per-model limits. Other static placements use render-only batches. Panes
-with entity-level opacity share a batch with the same alpha, and ladders retain
-their native climb entities independently of their visuals. Scenery with a cache animation sequence uses a separate model
+the per-model limits. Ladders, panes with entity-level opacity, and convex
+proxies that require StudioMDL to join disconnected geometry keep their own
+placements. Scenery with a cache animation sequence uses a separate model
 with native poses and timing compiled into its idle sequence. Single-model
 preview uses the original cache model IDs.
 

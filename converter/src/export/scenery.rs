@@ -11,7 +11,7 @@ use crate::{
     textures::{Texture, Textures},
 };
 use anyhow::{ensure, Context as _, Result};
-use core::{array, iter::empty, num::NonZeroUsize, slice::from_ref};
+use core::{array, num::NonZeroUsize, slice::from_ref};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -60,13 +60,13 @@ struct Asset {
     textures: BTreeSet<String>,
 }
 
-/// Cached local geometry used to assemble static batches across multiple regions.
+/// Cached local geometry used to assemble solid batches across multiple regions.
 #[derive(Deserialize, Serialize)]
 struct BatchGeometry {
     /// Render triangles with indices into the asset's materials.
     triangles: Vec<Triangle>,
     /// Collision geometry matching the standalone asset.
-    collision: Option<dmx::CollisionMesh>,
+    collision: dmx::CollisionMesh,
 }
 
 /// Solid batches share one surface, player clipping behavior, and visibility cell.
@@ -87,56 +87,38 @@ struct Batches {
     nonsolid: Batch,
     /// Textures used by the render-only batches.
     nonsolid_textures: BTreeSet<String>,
-    /// Render-only batches for formerly standalone solid geometry, grouped by entity alpha.
-    fallback: BTreeMap<Option<u8>, RenderBatch>,
     /// Solid batches split by physics material, player clipping, cell, and compiler budgets.
     solid: BTreeMap<SolidGroup, Vec<Batch>>,
 }
 
-/// A render-only batch and its shared texture dependencies.
-#[derive(Default)]
-struct RenderBatch {
-    /// Geometry and materials.
-    batch: Batch,
-    /// Texture file stems referenced by the geometry.
-    textures: BTreeSet<String>,
-}
-
 impl Batches {
-    /// Preserve eligible collision; batch other static placements as render-only geometry.
+    /// Add eligible placements without dropping a standalone on budget or interaction constraints.
     #[allow(
         clippy::float_arithmetic,
         clippy::as_conversions,
         clippy::cast_possible_truncation,
         reason = "finite region coordinates are quantized into visibility cells"
     )]
-    fn add_static(
+    fn add_solid<'placement>(
         &mut self,
         asset: &Asset,
         geometry: &BatchGeometry,
-        instances: &[Placement],
+        instances: &'placement [Placement],
         root: &Path,
         cap: NonZeroUsize,
-    ) -> Result<()> {
+    ) -> Result<Vec<&'placement Placement>> {
         let materials = material_contents(root, asset)?;
         let triangles = &geometry.triangles;
-        if !asset.solid && asset.render_alpha.is_none() {
-            self.nonsolid_textures
-                .extend(asset.textures.iter().cloned());
-            self.nonsolid.add(triangles, instances, &materials);
-            return Ok(());
+        let collision = &geometry.collision;
+        if collision.pieces == 0 || !Batch::default().fits(triangles, &materials, collision, cap) {
+            return Ok(instances.iter().collect());
         }
-        let collision = geometry.collision.as_ref().filter(|mesh| {
-            asset.render_alpha.is_none()
-                && mesh.pieces != 0
-                && Batch::default().fits(triangles, &materials, mesh, cap)
-        });
         let mut remaining = Vec::new();
         for place in instances {
-            let Some(collision_mesh) = collision.filter(|_| place.ladder.is_none()) else {
+            if place.ladder.is_some() {
                 remaining.push(place);
                 continue;
-            };
+            }
             let [east, north, _] = place.position;
             let cell = [east, north].map(|coord| (coord / 512.).floor() as i32);
             let batches = self
@@ -149,36 +131,16 @@ impl Batches {
                 .or_default();
             if batches
                 .last()
-                .is_none_or(|batch| !batch.fits(triangles, &materials, collision_mesh, cap))
+                .is_none_or(|batch| !batch.fits(triangles, &materials, collision, cap))
             {
                 batches.push(Batch::default());
             }
             batches
                 .last_mut()
                 .context("Missing solid scenery batch")?
-                .add_solid(
-                    triangles,
-                    place,
-                    &materials,
-                    &asset.textures,
-                    collision_mesh,
-                );
+                .add_solid(triangles, place, &materials, &asset.textures, collision);
         }
-        if !remaining.is_empty() {
-            let render = self.fallback.entry(asset.render_alpha).or_default();
-            render.textures.extend(asset.textures.iter().cloned());
-            let nonsolid_materials = materials
-                .iter()
-                .map(|material| {
-                    material
-                        .split_inclusive('\n')
-                        .filter(|line| !line.trim_start().starts_with("\"$surfaceprop\""))
-                        .collect()
-                })
-                .collect::<Vec<String>>();
-            render.batch.add(triangles, remaining, &nonsolid_materials);
-        }
-        Ok(())
+        Ok(remaining)
     }
 }
 
@@ -215,17 +177,6 @@ struct Instance {
     render_alpha: Option<u8>,
 }
 
-/// Native ladder origin and climb range when the visual mesh belongs to a batch.
-#[derive(Serialize)]
-struct Ladder {
-    /// Origin relative to the region.
-    position: [f32; 3],
-    /// Horizontal model direction.
-    yaw: i32,
-    /// Climb range relative to the origin.
-    heights: [f32; 2],
-}
-
 #[derive(Default, Serialize)]
 /// Compiled assets and placement information for a region.
 pub(crate) struct Export {
@@ -235,8 +186,6 @@ pub(crate) struct Export {
     models: Vec<Asset>,
     /// Scenery placements in the region.
     placements: Vec<Instance>,
-    /// Ladders whose visual geometry belongs to a regional batch.
-    ladders: Vec<Ladder>,
     /// Paths of Source materials required by the scene.
     materials: Vec<String>,
     /// Shared texture names or native texture replacements.
@@ -893,18 +842,21 @@ pub(crate) fn write(
                 let source = format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
-                let batch_geometry = source_dir.join("batch.json");
-                if let Some(asset) = read_asset(&metadata, &source_dir, root, &images)? {
-                    if asset.animation.is_none() && batch_geometry.is_file() {
-                        let geometry = serde_json::from_slice(&fs::read(&batch_geometry)?)?;
-                        batches.add_static(&asset, &geometry, &instances, root, max_triangles)?;
-                        add_static_asset(&mut result, asset, &instances);
-                        continue;
-                    }
-                    if asset.animation.is_some() && asset.solid {
-                        add_asset(&mut result, asset, &instances);
-                        continue;
-                    }
+                if let Some(asset) =
+                    read_asset(&metadata, &source_dir, root, &images)?.filter(|asset| asset.solid)
+                {
+                    let batch_geometry = source_dir.join("batch.json");
+                    let remaining = if asset.render_alpha.is_none()
+                        && variant.animation.is_none()
+                        && batch_geometry.is_file()
+                    {
+                        let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
+                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                    } else {
+                        instances.iter().collect()
+                    };
+                    add_asset(&mut result, asset, remaining);
+                    continue;
                 }
                 if mesh_cache.is_none() {
                     let data = cache
@@ -1237,58 +1189,57 @@ pub(crate) fn write(
                     materials: asset_materials,
                     textures: asset_textures,
                 };
-                if asset.animation.is_none() {
-                    let geometry = BatchGeometry {
-                        triangles,
-                        // A cache sequence that has no effect used to keep its own placement.
-                        collision: if variant.animation.is_none() {
-                            collision
-                        } else {
-                            None
-                        },
-                    };
-                    super::publish_texture_file(&batch_geometry, &serde_json::to_vec(&geometry)?)?;
-                    batches.add_static(&asset, &geometry, &instances, root, max_triangles)?;
-                    super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-                    add_static_asset(&mut result, asset, &instances);
+                let remaining = if variant.animation.is_none() && asset.render_alpha.is_none() {
+                    if let Some(collision_mesh) = collision {
+                        let geometry = BatchGeometry {
+                            triangles,
+                            collision: collision_mesh,
+                        };
+                        super::publish_texture_file(
+                            &source_dir.join("batch.json"),
+                            &serde_json::to_vec(&geometry)?,
+                        )?;
+                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                    } else if !asset.solid {
+                        batches
+                            .nonsolid_textures
+                            .extend(asset.textures.iter().cloned());
+                        batches.nonsolid.add(
+                            &triangles,
+                            &instances,
+                            &material_contents(root, &asset)?,
+                        );
+                        Vec::new()
+                    } else {
+                        instances.iter().collect()
+                    }
                 } else {
-                    super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-                    add_asset(&mut result, asset, &instances);
-                }
+                    instances.iter().collect()
+                };
+                super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
+                add_asset(&mut result, asset, remaining);
             }
         }
     }
     let path = format!("{namespace}/regions/{region_id}");
-    let mut nonsolid_index = 0_usize;
-    let original = batches
+    for (index, partition) in batches
         .nonsolid
-        .partitions(max_triangles, 24)
+        .partitions(max_triangles)
         .into_iter()
-        .map(|part| (part, None, batches.nonsolid_textures.clone(), false));
-    let fallback = batches.fallback.into_iter().flat_map(|(alpha, batch)| {
-        batch
-            .batch
-            .partitions(max_triangles, 8)
-            .into_iter()
-            .map(move |part| (part, alpha, batch.textures.clone(), true))
-    });
-    for (partition, alpha, textures, dmx_render) in original.chain(fallback) {
-        let stem = format!("nonsolid_{nonsolid_index}");
+        .enumerate()
+    {
         add_batch(
             &mut result,
             partition,
             &path,
-            &stem,
-            &format!("regions/{region_id}/source/{stem}"),
+            &format!("nonsolid_{index}"),
+            &format!("regions/{region_id}/source/nonsolid_{index}"),
             "none",
             false,
-            alpha,
-            textures,
+            batches.nonsolid_textures.clone(),
             root,
             max_triangles,
-            dmx_render,
         )?;
-        nonsolid_index = nonsolid_index.saturating_add(1);
     }
     for (group, partitions) in batches.solid {
         let [east, north] = group.cell;
@@ -1305,11 +1256,9 @@ pub(crate) fn write(
                 &format!("regions/{region_id}/source/{stem}"),
                 surface,
                 group.passable,
-                None,
                 textures,
                 root,
                 max_triangles,
-                true,
             )?;
         }
     }
@@ -1329,21 +1278,11 @@ fn add_batch(
     source: &str,
     surface: &str,
     passable: bool,
-    render_alpha: Option<u8>,
     textures: BTreeSet<String>,
     root: &Path,
     cap: NonZeroUsize,
-    dmx_render: bool,
 ) -> Result<()> {
-    if let Some(materials) = partition.write(
-        &root.join(source),
-        root,
-        path,
-        stem,
-        surface,
-        cap,
-        dmx_render,
-    )? {
+    if let Some(materials) = partition.write(&root.join(source), root, path, stem, surface, cap)? {
         let model = format!("models/garryscape/{path}/{stem}.mdl");
         let solid = surface != "none";
         result.placements.push(Instance {
@@ -1354,14 +1293,14 @@ fn add_batch(
             solid,
             passable_to_players: passable,
             ladder: None,
-            render_alpha,
+            render_alpha: None,
         });
         result.materials.extend(materials.iter().cloned());
         result.models.push(Asset {
             model,
             surface_prop: surface.to_owned(),
             solid,
-            render_alpha,
+            render_alpha: None,
             source: source.to_owned(),
             animation: None,
             materials,
@@ -1398,20 +1337,6 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
         }
     }
     Ok(Some(asset))
-}
-
-/// Preserve native ladder behavior independently of the batched visual model.
-fn add_static_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
-    export
-        .ladders
-        .extend(instances.iter().filter_map(|placement| {
-            placement.ladder.map(|heights| Ladder {
-                position: placement.position,
-                yaw: placement.yaw,
-                heights,
-            })
-        }));
-    add_asset(export, asset, empty());
 }
 
 /// Add one shared model and its region-specific spawn positions to the manifest.
