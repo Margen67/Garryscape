@@ -60,6 +60,99 @@ struct Asset {
     textures: BTreeSet<String>,
 }
 
+/// Cached local geometry used to assemble solid batches across multiple regions.
+#[derive(Deserialize, Serialize)]
+struct BatchGeometry {
+    /// Render triangles with indices into the asset's materials.
+    triangles: Vec<Triangle>,
+    /// Collision geometry matching the standalone asset.
+    collision: dmx::CollisionMesh,
+}
+
+/// Solid batches share one surface, player clipping behavior, and visibility cell.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SolidGroup {
+    /// Source collision material.
+    surface: String,
+    /// Whether players can pass through this batch.
+    passable: bool,
+    /// Region-space grid coordinates for visibility culling.
+    cell: [i32; 2],
+}
+
+#[derive(Default)]
+/// Geometry for the static render and collision batches in one region.
+struct Batches {
+    /// Existing render-only scenery batches.
+    nonsolid: Batch,
+    /// Textures used by the render-only batches.
+    nonsolid_textures: BTreeSet<String>,
+    /// Solid batches split by physics material, player clipping, cell, and compiler budgets.
+    solid: BTreeMap<SolidGroup, Vec<Batch>>,
+}
+
+impl Batches {
+    /// Add eligible placements without dropping a standalone on budget or interaction constraints.
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "finite region coordinates are quantized into visibility cells"
+    )]
+    fn add_solid<'placement>(
+        &mut self,
+        asset: &Asset,
+        geometry: &BatchGeometry,
+        instances: &'placement [Placement],
+        root: &Path,
+        cap: NonZeroUsize,
+    ) -> Result<Vec<&'placement Placement>> {
+        let materials = material_contents(root, asset)?;
+        let triangles = &geometry.triangles;
+        let collision = &geometry.collision;
+        if collision.pieces == 0 || !Batch::default().fits(triangles, &materials, collision, cap) {
+            return Ok(instances.iter().collect());
+        }
+        let mut remaining = Vec::new();
+        for place in instances {
+            if place.ladder.is_some() {
+                remaining.push(place);
+                continue;
+            }
+            let [east, north, _] = place.position;
+            let cell = [east, north].map(|coord| (coord / 512.).floor() as i32);
+            let batches = self
+                .solid
+                .entry(SolidGroup {
+                    surface: asset.surface_prop.clone(),
+                    passable: place.passable_to_players,
+                    cell,
+                })
+                .or_default();
+            if batches
+                .last()
+                .is_none_or(|batch| !batch.fits(triangles, &materials, collision, cap))
+            {
+                batches.push(Batch::default());
+            }
+            batches
+                .last_mut()
+                .context("Missing solid scenery batch")?
+                .add_solid(triangles, place, &materials, &asset.textures, collision);
+        }
+        Ok(remaining)
+    }
+}
+
+/// Load material definitions already shared with the standalone model.
+fn material_contents(root: &Path, asset: &Asset) -> io::Result<Vec<String>> {
+    asset
+        .materials
+        .iter()
+        .map(|material| fs::read_to_string(root.join(material)))
+        .collect()
+}
+
 #[derive(Serialize)]
 /// An instance of a compiled Source model.
 #[serde(rename_all = "camelCase")]
@@ -700,8 +793,7 @@ pub(crate) fn write(
         ..Export::default()
     };
     let mut unavailable = BTreeSet::new();
-    let mut batch_textures = BTreeSet::new();
-    let mut batch = Batch::default();
+    let mut batches = Batches::default();
     let mut sequences = BTreeMap::new();
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
@@ -753,7 +845,17 @@ pub(crate) fn write(
                 if let Some(asset) =
                     read_asset(&metadata, &source_dir, root, &images)?.filter(|asset| asset.solid)
                 {
-                    add_asset(&mut result, asset, &instances);
+                    let batch_geometry = source_dir.join("batch.json");
+                    let remaining = if asset.render_alpha.is_none()
+                        && variant.animation.is_none()
+                        && batch_geometry.is_file()
+                    {
+                        let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
+                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                    } else {
+                        instances.iter().collect()
+                    };
+                    add_asset(&mut result, asset, remaining);
                     continue;
                 }
                 if mesh_cache.is_none() {
@@ -1044,7 +1146,7 @@ pub(crate) fn write(
                         }
                     }
                 }
-                dmx::write_scenery(
+                let collision = dmx::write_scenery(
                     &triangles,
                     collision_geometry
                         .as_deref()
@@ -1087,64 +1189,125 @@ pub(crate) fn write(
                     materials: asset_materials,
                     textures: asset_textures,
                 };
+                let remaining = if variant.animation.is_none() && asset.render_alpha.is_none() {
+                    if let Some(collision_mesh) = collision {
+                        let geometry = BatchGeometry {
+                            triangles,
+                            collision: collision_mesh,
+                        };
+                        super::publish_texture_file(
+                            &source_dir.join("batch.json"),
+                            &serde_json::to_vec(&geometry)?,
+                        )?;
+                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                    } else if !asset.solid {
+                        batches
+                            .nonsolid_textures
+                            .extend(asset.textures.iter().cloned());
+                        batches.nonsolid.add(
+                            &triangles,
+                            &instances,
+                            &material_contents(root, &asset)?,
+                        );
+                        Vec::new()
+                    } else {
+                        instances.iter().collect()
+                    }
+                } else {
+                    instances.iter().collect()
+                };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-                if !part_solid && asset.animation.is_none() {
-                    batch_textures.extend(asset.textures.iter().cloned());
-                    let material_contents = asset
-                        .materials
-                        .iter()
-                        .map(|material| fs::read_to_string(root.join(material)))
-                        .collect::<io::Result<Vec<_>>>()?;
-                    batch.add(&triangles, &instances, &material_contents);
-                }
-                add_asset(&mut result, asset, &instances);
+                add_asset(&mut result, asset, remaining);
             }
         }
     }
-    let batches = batch.partitions(max_triangles);
-    if !batches.is_empty() {
-        let animated: BTreeSet<_> = result
-            .models
-            .iter()
-            .filter(|asset| asset.animation.is_some())
-            .map(|asset| asset.model.as_str())
-            .collect();
-        result
-            .placements
-            .retain(|placement| placement.solid || animated.contains(placement.model.as_str()));
+    let path = format!("{namespace}/regions/{region_id}");
+    for (index, partition) in batches
+        .nonsolid
+        .partitions(max_triangles)
+        .into_iter()
+        .enumerate()
+    {
+        add_batch(
+            &mut result,
+            partition,
+            &path,
+            &format!("nonsolid_{index}"),
+            &format!("regions/{region_id}/source/nonsolid_{index}"),
+            "none",
+            false,
+            batches.nonsolid_textures.clone(),
+            root,
+            max_triangles,
+        )?;
     }
-    for (index, partition) in batches.into_iter().enumerate() {
-        let path = format!("{namespace}/regions/{region_id}");
-        let stem = format!("nonsolid_{index}");
-        let source = format!("regions/{region_id}/source/{stem}");
-        if let Some(materials) =
-            partition.write(&root.join(&source), root, &path, &stem, max_triangles)?
-        {
-            let model = format!("models/garryscape/{path}/{stem}.mdl");
-            result.placements.push(Instance {
-                model: model.clone(),
-                position: [0.; 3],
-                yaw: 0,
-                slope: [0.; 2],
-                solid: false,
-                passable_to_players: false,
-                ladder: None,
-                render_alpha: None,
-            });
-            result.materials.extend(materials.iter().cloned());
-            result.models.push(Asset {
-                model,
-                surface_prop: "none".to_owned(),
-                solid: false,
-                render_alpha: None,
-                source,
-                animation: None,
-                materials,
-                textures: batch_textures.clone(),
-            });
+    for (group, partitions) in batches.solid {
+        let [east, north] = group.cell;
+        let kind = if group.passable { "passable" } else { "solid" };
+        let surface = &group.surface;
+        for (index, partition) in partitions.into_iter().enumerate() {
+            let stem = format!("{kind}_{surface}_{east}_{north}_{index}");
+            let textures = partition.textures().clone();
+            add_batch(
+                &mut result,
+                partition,
+                &path,
+                &stem,
+                &format!("regions/{region_id}/source/{stem}"),
+                surface,
+                group.passable,
+                textures,
+                root,
+                max_triangles,
+            )?;
         }
     }
     Ok(result)
+}
+
+/// Publish one static regional model and its origin-relative spawn.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "asset paths and physics behavior are explicit"
+)]
+fn add_batch(
+    result: &mut Export,
+    partition: Batch,
+    path: &str,
+    stem: &str,
+    source: &str,
+    surface: &str,
+    passable: bool,
+    textures: BTreeSet<String>,
+    root: &Path,
+    cap: NonZeroUsize,
+) -> Result<()> {
+    if let Some(materials) = partition.write(&root.join(source), root, path, stem, surface, cap)? {
+        let model = format!("models/garryscape/{path}/{stem}.mdl");
+        let solid = surface != "none";
+        result.placements.push(Instance {
+            model: model.clone(),
+            position: [0.; 3],
+            yaw: 0,
+            slope: [0.; 2],
+            solid,
+            passable_to_players: passable,
+            ladder: None,
+            render_alpha: None,
+        });
+        result.materials.extend(materials.iter().cloned());
+        result.models.push(Asset {
+            model,
+            surface_prop: surface.to_owned(),
+            solid,
+            render_alpha: None,
+            source: source.to_owned(),
+            animation: None,
+            materials,
+            textures,
+        });
+    }
+    Ok(())
 }
 
 /// Check references before reusing an already exported scenery variant.
@@ -1177,7 +1340,11 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
 }
 
 /// Add one shared model and its region-specific spawn positions to the manifest.
-fn add_asset(export: &mut Export, asset: Asset, instances: &[Placement]) {
+fn add_asset<'placement>(
+    export: &mut Export,
+    asset: Asset,
+    instances: impl IntoIterator<Item = &'placement Placement>,
+) {
     for instance in instances {
         export.placements.push(Instance {
             model: asset.model.clone(),

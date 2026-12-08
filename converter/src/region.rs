@@ -97,7 +97,7 @@ impl Floor {
     }
 }
 /// One terrain vertex with position, normal and native UV coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Vertex {
     /// Scaled Source-space position.
     pub pos: [f32; 3],
@@ -107,7 +107,7 @@ pub(crate) struct Vertex {
     pub uv: [f32; 2],
 }
 /// One native terrain triangle and its material/control bindings.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Triangle {
     /// Original triangle vertices in export winding order.
     pub vertices: [Vertex; 3],

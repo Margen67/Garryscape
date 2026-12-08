@@ -152,8 +152,7 @@ The region export reads scenery placements and model definitions from the cache.
 Scenery source files in `output/<namespace>/modelsrc/` are shared across regions
 for the same cache and build options. Compiled models and materials live in the
 namespace's `models/` and `materials/` folders. Variants of a model share
-identical materials. Placements and the sources for each non-solid scenery
-batch belong to their region. Use `-PreviewModel ID` to install a standalone
+identical materials. Placements and the sources for each static scenery batch belong to their region. Use `-PreviewModel ID` to install a standalone
 model for scenery that normally appears only in a batch.
 The addon spawns scenery by default using the cache's movement clipping flags.
 Set `garryscape_spawn_scenery 0` before loading the map to disable it.
@@ -192,11 +191,14 @@ subdivision, `axis` to follow a diagonal wall, or `splitFacade` to fit the
 front and back of a support independently. The optional `maxPieces` limits
 the hull count. The global DMX and PHY limits still apply.
 
-Region previews batch static nonsolid scenery into shared compiled models without
-physics meshes. Regions that exceed StudioMDL's 64-material limit use multiple
-batches. Scenery with an animation sequence in the cache uses a separate model
-with poses and timing compiled into its idle sequence.
-Single-model preview still uses the original model IDs.
+Region previews batch static scenery into shared compiled models. Collidable
+batches are grouped by surface property, player clipping, and location within
+the region. The collision model keeps independent convex hulls and stays within
+the per-model limits. Ladders, panes with entity-level opacity, and convex
+proxies that require StudioMDL to join disconnected geometry keep their own
+placements. Scenery with a cache animation sequence uses a separate model
+with native poses and timing compiled into its idle sequence. Single-model
+preview uses the original cache model IDs.
 
 The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately and selects the HD tan, black, or disabled skybox. Right-clicking either prints its model path to the

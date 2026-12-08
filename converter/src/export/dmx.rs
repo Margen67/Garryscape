@@ -107,7 +107,12 @@ pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
 }
 
 /// Write a DMX body with explicit material names.
-fn named_body(triangles: &[Triangle], number: usize, names: &[String], weld: bool) -> String {
+pub(super) fn named_body(
+    triangles: &[Triangle],
+    number: usize,
+    names: &[String],
+    weld: bool,
+) -> String {
     let mut faces = BTreeMap::<usize, Vec<_>>::new();
     let mut vertices = Vec::new();
     let mut vertex_indices = BTreeMap::new();
@@ -273,16 +278,100 @@ fn mesh_body(
     }
     d.text
 }
+/// Indexed geometry for convex pieces whose boundaries must survive batching.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct CollisionMesh {
+    /// Positions in the standalone collision file's coordinate system.
+    pub vertices: Vec<[f32; 3]>,
+    /// Indexed triangles. Each explicit hull has independent vertices.
+    pub faces: Vec<[usize; 3]>,
+    /// Number of independent convex hulls requested from `StudioMDL`.
+    pub pieces: usize,
+}
+
+impl CollisionMesh {
+    /// Encode the same hull boundaries as a standalone collision DMX.
+    pub(super) fn write(&self, path: &Path) -> Result<()> {
+        let vertices: Vec<_> = self
+            .vertices
+            .iter()
+            .map(|&pos| Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            })
+            .collect();
+        fs::write(
+            path,
+            mesh_body(
+                &vertices,
+                &BTreeMap::from([(0, self.faces.clone())]),
+                0,
+                &[],
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Count the indexed geometry against the `StudioMDL` limits.
+    pub(super) const fn counts(&self) -> super::collision::CollisionCounts {
+        super::collision::CollisionCounts {
+            vertices: self.vertices.len(),
+            triangles: self.faces.len(),
+        }
+    }
+}
+
+/// Use a single native hull in a batch only when position welding yields one component.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "connectivity walks the mesh's own indices"
+)]
+fn connected_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
+    let mut mesh = CollisionMesh {
+        pieces: 1,
+        ..CollisionMesh::default()
+    };
+    let mut ids = BTreeMap::new();
+    for triangle in triangles {
+        mesh.faces.push(triangle.vertices.map(|vertex| {
+            let position = vertex
+                .pos
+                .map(|value| if value.abs() > 0. { value } else { 0. });
+            *ids.entry(position.map(f32::to_bits)).or_insert_with(|| {
+                let index = mesh.vertices.len();
+                mesh.vertices.push(position);
+                index
+            })
+        }));
+    }
+    if mesh.vertices.is_empty() {
+        return None;
+    }
+    let mut neighbors = vec![Vec::new(); mesh.vertices.len()];
+    for &[first, second, third] in &mesh.faces {
+        neighbors[first].extend([second, third]);
+        neighbors[second].push(first);
+        neighbors[third].push(first);
+    }
+    let mut visited = vec![false; mesh.vertices.len()];
+    let mut work = vec![0_usize];
+    while let Some(index) = work.pop() {
+        if !visited[index] {
+            visited[index] = true;
+            work.extend(neighbors[index].iter().copied());
+        }
+    }
+    visited.into_iter().all(|seen| seen).then_some(mesh)
+}
+
 /// Bake ground patches with one support vertex and overhead patches with a flat underside.
 #[allow(
     clippy::float_arithmetic,
     clippy::arithmetic_side_effects,
     reason = "construct convex hull support points in Source units"
 )]
-fn collision_body(
-    ground: &[Vec<[f32; 3]>],
-    overhead: &[Vec<[f32; 3]>],
-) -> (String, super::collision::CollisionCounts) {
+fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> CollisionMesh {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     let vertex = |pos| Vertex {
@@ -340,14 +429,11 @@ fn collision_body(
             }
         }
     }
-    let counts = super::collision::CollisionCounts {
-        vertices: vertices.len(),
-        triangles: faces.len(),
-    };
-    (
-        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-        counts,
-    )
+    CollisionMesh {
+        vertices: vertices.into_iter().map(|point| point.pos).collect(),
+        faces,
+        pieces: ground.len().saturating_add(overhead.len()),
+    }
 }
 
 /// Use the actual silhouette for small, adequately thick scenery pieces.
@@ -409,10 +495,7 @@ fn projected_area(polygon: &[[f32; 3]]) -> f32 {
     clippy::indexing_slicing,
     reason = "project and extrude collision facets along coordinate axes"
 )]
-fn panel_collision(
-    triangles: &[Triangle],
-    merge: bool,
-) -> (String, super::collision::CollisionCounts, usize) {
+fn panel_collision(triangles: &[Triangle], merge: bool) -> CollisionMesh {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for triangle in triangles {
         let normal = triangle.vertices.first().map_or([0.; 3], |v| v.normal);
@@ -500,15 +583,11 @@ fn panel_collision(
             pieces = pieces.saturating_add(1);
         }
     }
-    let counts = super::collision::CollisionCounts {
-        vertices: vertices.len(),
-        triangles: faces.len(),
-    };
-    (
-        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-        counts,
+    CollisionMesh {
+        vertices: vertices.into_iter().map(|point| point.pos).collect(),
+        faces,
         pieces,
-    )
+    }
 }
 
 /// Clip a polygon to the requested half of an axis-aligned plane.
@@ -574,7 +653,7 @@ fn profile_collision(
     profile: CollisionProfile,
     mirrored: bool,
     budget: usize,
-) -> Result<(String, super::collision::CollisionCounts, usize)> {
+) -> Result<CollisionMesh> {
     let sections = profile.sections.get();
     if let Some(cut) = profile.first_cut {
         anyhow::ensure!(sections == 2 && (0. .. 1.).contains(&cut),
@@ -770,15 +849,11 @@ fn profile_collision(
         pieces <= budget,
         "Collision profile needs {pieces} hulls, over budget {budget}"
     );
-    let counts = super::collision::CollisionCounts {
-        vertices: vertices.len(),
-        triangles: faces.len(),
-    };
-    Ok((
-        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-        counts,
+    Ok(CollisionMesh {
+        vertices: vertices.into_iter().map(|point| point.pos).collect(),
+        faces,
         pieces,
-    ))
+    })
 }
 
 /// Poses and repeat behavior of one native scenery sequence.
@@ -869,7 +944,7 @@ pub(super) struct Prism(pub [[[f32; 3]; 4]; 2]);
     clippy::arithmetic_side_effects,
     reason = "triangle offsets are bounded by the collision budget"
 )]
-fn scenery_prisms(prisms: &[Prism]) -> (String, super::collision::CollisionCounts) {
+fn scenery_prisms(prisms: &[Prism]) -> CollisionMesh {
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     for prism in prisms {
@@ -896,14 +971,11 @@ fn scenery_prisms(prisms: &[Prism]) -> (String, super::collision::CollisionCount
             faces.push(face.map(|index| start + index));
         }
     }
-    let counts = super::collision::CollisionCounts {
-        vertices: vertices.len(),
-        triangles: faces.len(),
-    };
-    (
-        mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-        counts,
-    )
+    CollisionMesh {
+        vertices: vertices.into_iter().map(|point| point.pos).collect(),
+        faces,
+        pieces: prisms.len(),
+    }
 }
 
 /// Follow the ordered tread levels with convex ramps around a circular opening.
@@ -1030,7 +1102,7 @@ pub(super) fn write_scenery(
     profile: Option<(CollisionProfile, bool)>,
     prisms: &[Prism],
     max_triangles: NonZeroUsize,
-) -> Result<()> {
+) -> Result<Option<CollisionMesh>> {
     let mut qc = format!(
         "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$surfaceprop {surface}\n"
     );
@@ -1054,6 +1126,7 @@ pub(super) fn write_scenery(
         }
         qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
     }
+    let mut batch_collision = None;
     if solid {
         let shell = complexity == CollisionComplexity::Shell;
         let panels = complexity == CollisionComplexity::Panels || shell;
@@ -1098,41 +1171,37 @@ pub(super) fn write_scenery(
         } else {
             spiral.as_slice()
         };
-        if !custom.is_empty() {
+        let collision = if !custom.is_empty() {
             anyhow::ensure!(
                 custom.len() <= limit,
                 "Model {path}/{stem} exceeds its hull budget"
             );
-            let (body, counts) = scenery_prisms(custom);
-            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-            fs::write(source.join("collision.dmx"), body)?;
+            Some(scenery_prisms(custom))
         } else if profiled {
             let (settings, mirrored) = profile
                 .ok_or_else(|| anyhow::anyhow!("Missing collision profile for {path}/{stem}"))?;
-            let (body, counts, pieces) =
-                profile_collision(collision_triangles, settings, mirrored, limit)?;
-            anyhow::ensure!(pieces != 0, "Empty collision profile for {path}/{stem}");
-            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-            fs::write(source.join("collision.dmx"), body)?;
+            let mesh = profile_collision(collision_triangles, settings, mirrored, limit)?;
+            anyhow::ensure!(
+                mesh.pieces != 0,
+                "Empty collision profile for {path}/{stem}"
+            );
+            Some(mesh)
         } else if panels {
-            let (body, counts, pieces) = panel_collision(collision_triangles, shell);
+            let mesh = panel_collision(collision_triangles, shell);
+            let pieces = mesh.pieces;
             anyhow::ensure!(
                 pieces <= limit,
                 "Model {path}/{stem} needs {pieces} collision pieces, over its budget of {limit}"
             );
-            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-            fs::write(source.join("collision.dmx"), body)?;
+            Some(mesh)
         } else if stepped_collision {
-            let (body, counts) = collision_body(&[], &treads);
-            counts.check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-            fs::write(source.join("collision.dmx"), body)?;
+            Some(collision_body(&[], &treads))
         } else if (complexity == CollisionComplexity::Auto && use_scenery_hull(collision_triangles))
             || complexity == CollisionComplexity::Hull
         {
-            // StudioMDL builds one convex hull around the model's own points.
-            let vertices = collision_triangles.len().saturating_mul(3);
+            // Keep the standalone compiler's single hull even for disconnected render meshes.
             super::collision::CollisionCounts {
-                vertices,
+                vertices: collision_triangles.len().saturating_mul(3),
                 triangles: collision_triangles.len(),
             }
             .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
@@ -1140,6 +1209,8 @@ pub(super) fn write_scenery(
                 source.join("collision.dmx"),
                 named_body(collision_triangles, 0, &[], true),
             )?;
+            batch_collision = connected_hull(collision_triangles);
+            None
         } else {
             let mut mins = [f32::INFINITY; 3];
             let mut maxs = [f32::NEG_INFINITY; 3];
@@ -1189,15 +1260,17 @@ pub(super) fn write_scenery(
                 [3, 0, 4],
                 [3, 4, 7],
             ];
-            super::collision::CollisionCounts {
-                vertices: vertices.len(),
-                triangles: faces.len(),
-            }
-            .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
-            fs::write(
-                source.join("collision.dmx"),
-                mesh_body(&vertices, &BTreeMap::from([(0, faces)]), 0, &[]),
-            )?;
+            Some(CollisionMesh {
+                vertices: vertices.into_iter().map(|point| point.pos).collect(),
+                faces,
+                pieces: 1,
+            })
+        };
+        if let Some(mesh) = collision {
+            mesh.counts()
+                .check(&format!("Model garryscape/{path}/{stem}.mdl"))?;
+            mesh.write(&source.join("collision.dmx"))?;
+            batch_collision = Some(mesh);
         }
         if panels || stepped_collision || profiled || !custom.is_empty() {
             writeln!(
@@ -1209,7 +1282,7 @@ pub(super) fn write_scenery(
         }
     }
     fs::write(source.join("model.qc"), qc)?;
-    Ok(())
+    Ok(batch_collision)
 }
 
 /// Write DMX mesh bodies and the QC that compiles them into one model.
@@ -1265,12 +1338,12 @@ pub(super) fn write(
             .partition(|triangle| triangle.overhead);
         let ground_patches = super::physics::patches(&ground);
         let overhead_patches = super::physics::patches(&overhead);
-        let (collision, collision_counts) = collision_body(&ground_patches, &overhead_patches);
-        counts = collision_counts;
+        let collision = collision_body(&ground_patches, &overhead_patches);
+        counts = collision.counts();
         counts.check(&format!(
             "Model garryscape/{region_path}/{surface_prop}.mdl"
         ))?;
-        fs::write(source.join("collision.dmx"), collision)?;
+        collision.write(&source.join("collision.dmx"))?;
         writeln!(qc, "$collisionmodel \"collision.dmx\"\n{{\n    $concave\n    $weldposition -1\n    $maxconvexpieces {}\n}}",
             ground_patches.len().saturating_add(overhead_patches.len()))?;
     }

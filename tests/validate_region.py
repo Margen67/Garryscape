@@ -409,13 +409,25 @@ def validate(root: str | Path) -> None:
         (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
     )
     assert len(scenery_models) == len(scenery["models"])
+    solid_batches: list[tuple[Path, Path]] = []
     for placement in scenery["placements"]:
-        assert placement["model"] in scenery_models
-        if placement["solid"]:
-            assert scenery_models[placement["model"]]["solid"]
+        model = scenery_models[placement["model"]]
+        assert placement["solid"] == model["solid"]
+        path = Path(model["model"])
+        if path.parent.as_posix() == model_root:
+            assert placement["position"] == [0, 0, 0]
+            assert placement["yaw"] == 0
+            assert placement["slope"] == [0, 0]
+            assert model.get("animation") is None
+            assert placement.get("ladder") is None
+            assert len(model["materials"]) <= 64
+            if placement["solid"]:
+                kind = "passable" if placement["passableToPlayers"] else "solid"
+                assert path.name.startswith(f"{kind}_{model['surfaceProp']}_")
+                solid_batches.append((namespace_root / model["source"], path))
     for model in scenery_models.values():
         path = Path(model["model"])
-        if path.name.startswith("nonsolid_"):
+        if path.name.startswith(("nonsolid_", "solid_", "passable_")):
             assert path.parent.as_posix() == model_root
         else:
             assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
@@ -467,7 +479,15 @@ def validate(root: str | Path) -> None:
             if line.strip() == "{":
                 depth += 1
         assert depth == 0
+    if compiled:
+        for source, path in solid_batches:
+            qc = (source / "model.qc").read_text()
+            expected = int(qc.split("$maxconvexpieces ")[1].split()[0])
+            assert 1 <= expected <= 64
+            actual = len(compiled_hulls((namespace_root / path.with_suffix(".phy")).read_bytes()))
+            assert actual == expected, (path, actual, expected)
     if region == "50_50":
+        assert solid_batches
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
         nonsolid = [placement for placement in scenery["placements"] if not placement["solid"]]
@@ -497,7 +517,8 @@ def validate(root: str | Path) -> None:
             if placement.get("passableToPlayers")
             and (path := Path(placement["model"])).parent.name.isdecimal()
         }
-        assert {5187, 9504, 9476, 36451, 36477, 36502} <= passable_models
+        assert {5187, 9504} <= passable_models
+        assert any(path.name.startswith("passable_") for _, path in solid_batches)
         assert {25109, 36746}.isdisjoint(scenery["modelIds"])
         for placement in scenery["placements"]:
             model_id = Path(placement["model"]).parent.name
