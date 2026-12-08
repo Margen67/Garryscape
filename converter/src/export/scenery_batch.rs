@@ -77,10 +77,10 @@ impl Batch {
         clippy::shadow_unrelated,
         reason = "transform the compiled scenery axes and use validated material indices"
     )]
-    pub(super) fn add(
+    pub(super) fn add<'placement>(
         &mut self,
         triangles: &[Triangle],
-        places: &[Placement],
+        places: impl IntoIterator<Item = &'placement Placement>,
         materials: &[String],
     ) {
         let ids: Vec<_> = materials
@@ -176,7 +176,7 @@ impl Batch {
         clippy::expect_used,
         reason = "partition validated materials by the compiler limit"
     )]
-    pub(super) fn partitions(self, cap: NonZeroUsize) -> Vec<Self> {
+    pub(super) fn partitions(self, cap: NonZeroUsize, bodies: usize) -> Vec<Self> {
         let mut groups = BTreeMap::<usize, Vec<_>>::new();
         for face in self.faces {
             let material_group = face
@@ -185,7 +185,7 @@ impl Batch {
                 .unwrap_or_default();
             groups.entry(material_group).or_default().push(face);
         }
-        let face_limit = cap.get().saturating_mul(24);
+        let face_limit = cap.get().saturating_mul(bodies);
         let mut result = Vec::new();
         for faces in groups.into_values() {
             let mut remaining = faces.into_iter().peekable();
@@ -228,6 +228,7 @@ impl Batch {
         stem: &str,
         surface: &str,
         cap: NonZeroUsize,
+        dmx_render: bool,
     ) -> Result<Option<Vec<String>>> {
         if self.faces.is_empty() {
             return Ok(None);
@@ -243,7 +244,21 @@ impl Batch {
         }
         let mut qc = format!("$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n");
         qc.push_str("$staticprop\n");
-        if self.collision.pieces == 0 {
+        if dmx_render {
+            for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
+                let mut part = faces.to_vec();
+                for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
+                    let [east, north, height] = vertex.pos;
+                    vertex.pos = [north, -east, height];
+                    let [normal_east, normal_north, normal_up] = vertex.normal;
+                    vertex.normal = [normal_north, -normal_east, normal_up];
+                }
+                let name = format!("reference_{index}.dmx");
+                fs::write(source.join(&name), dmx::named_body(&part, index, &[], true))?;
+                writeln!(qc, "$body scenery_{index} \"{name}\"")?;
+            }
+            qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+        } else {
             let header = "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\ntriangles\n";
             for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
                 let mut body = header.to_owned();
@@ -269,20 +284,8 @@ impl Batch {
                 writeln!(qc, "$body scenery_{index} \"{name}\"")?;
             }
             qc.push_str("$sequence idle \"reference_0.smd\" fps 1\n");
-        } else {
-            for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
-                let mut part = faces.to_vec();
-                for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
-                    let [east, north, height] = vertex.pos;
-                    vertex.pos = [north, -east, height];
-                    let [normal_east, normal_north, normal_up] = vertex.normal;
-                    vertex.normal = [normal_north, -normal_east, normal_up];
-                }
-                let name = format!("reference_{index}.dmx");
-                fs::write(source.join(&name), dmx::named_body(&part, index, &[], true))?;
-                writeln!(qc, "$body scenery_{index} \"{name}\"")?;
-            }
-            qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+        }
+        if self.collision.pieces != 0 {
             self.collision.counts().check(stem)?;
             self.collision.write(&source.join("collision.dmx"))?;
             writeln!(qc, "$surfaceprop {surface}")?;

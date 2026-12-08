@@ -24,8 +24,13 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field ladder? number[]
 ---@field solid boolean
 ---@field renderAlpha? integer
+---@class GarryscapeLadder
+---@field position number[]
+---@field yaw number
+---@field heights number[]
 ---@class GarryscapeSceneryConfig
 ---@field placements GarryscapeSceneryPlacement[]
+---@field ladders? GarryscapeLadder[]
 ---@field models? GarryscapeTerrainModel[]
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
@@ -133,11 +138,10 @@ local function tracePlayerHull(from, to)
     });
 end
 
----@param ent Entity
+---@param center Vector
+---@param outward Vector
 ---@param heights number[]
-local function spawnLadder(ent, heights)
-    local center = ent:GetPos();
-    local outward = ent:GetForward();
+local function spawnLadder(center, outward, heights)
     outward.z = 0;
     outward:Normalize();
     local base = center + Vector(0, 0, heights[1]);
@@ -248,7 +252,14 @@ local function spawnTerrain()
                 ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");
             end
         end
-        for _, entry in ipairs(ladders) do spawnLadder(entry.ent, entry.heights); end
+        for _, entry in ipairs(ladders) do
+            spawnLadder(entry.ent:GetPos(), entry.ent:GetForward(), entry.heights);
+        end
+        for _, entry in ipairs(config.scenery.ladders or {}) do
+            local pos = entry.position;
+            local center = Vector(origin.x + pos[1], origin.y + pos[2], origin.z + pos[3]);
+            spawnLadder(center, Angle(0, entry.yaw, 0):Forward(), entry.heights);
+        end
     end
 end
 
