@@ -117,6 +117,24 @@ fn edges(points: &[[f64; 3]]) -> impl Iterator<Item = ([f64; 3], [f64; 3])> + '_
         .zip(points.iter().copied().cycle().skip(1))
 }
 
+/// Axis-aligned bounds of the water at a single elevation.
+fn rectangle(triangles: &[Triangle], top: f32) -> [[f32; 3]; 4] {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for vertex in triangles.iter().flat_map(|face| face.vertices) {
+        for (axis, value) in vertex.pos.into_iter().take(2).enumerate() {
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    [
+        [min[0], min[1], top],
+        [max[0], min[1], top],
+        [max[0], max[1], top],
+        [min[0], max[1], top],
+    ]
+}
+
 /// Find the smallest convex footprint enclosing a pool at one elevation.
 fn outline(triangles: &[Triangle]) -> Vec<[f32; 3]> {
     let mut points: Vec<_> = triangles
@@ -219,8 +237,8 @@ fn covers_dry_floor(outline: &[[f32; 3]], bottom: f32, top: f32, baked: &RegionM
         })
 }
 
-/// Build one hull per level when it can extend under land without flooding
-/// dry floors. Otherwise partition the exact water footprint into convex pieces.
+/// Use a rectangle wherever the water can extend under land without flooding
+/// dry floors. Try the shoreline's convex hull before partitioning it.
 #[allow(
     clippy::float_arithmetic,
     reason = "derive local depths and whole-unit bottoms from scaled terrain heights"
@@ -267,6 +285,17 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
                 .min(top)
         };
         let bottom = (pool_faces.iter().map(lowest).fold(top, f32::min) - 1.).floor();
+        let bounds = rectangle(&pool_faces, top);
+        if bounds[0][0] < bounds[2][0]
+            && bounds[0][1] < bounds[2][1]
+            && !covers_dry_floor(&bounds, bottom, top, baked)
+        {
+            volumes.push(Volume {
+                surface: bounds.into_iter().map(compiled_position).collect(),
+                bottom,
+            });
+            continue;
+        }
         let hull = outline(&pool_faces);
         if (3..=126).contains(&hull.len()) && !covers_dry_floor(&hull, bottom, top, baked) {
             volumes.push(Volume {
@@ -396,4 +425,51 @@ pub(super) fn texture() -> Result<Vec<u8>> {
     let mut texture = super::vtf::volume_header();
     texture.extend_from_slice(&pixels()?);
     Ok(texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::region::Vertex;
+
+    #[test]
+    fn prefers_a_rectangle_unless_it_floods_dry_ground() {
+        let face = |points: [[f32; 3]; 3], water| Triangle {
+            vertices: points.map(|pos| Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0., 0.],
+            }),
+            material: 0,
+            water,
+            underwater: false,
+            overhead: false,
+        };
+        let dry = |height| {
+            face(
+                [[8., 8., height], [10., 8., height], [8., 10., height]],
+                false,
+            )
+        };
+        let mut mesh = RegionMesh {
+            triangles: vec![
+                face([[0., 0., 2.], [10., 0., 2.], [0., 10., 2.]], true),
+                dry(2.),
+            ],
+            scale: 1.,
+            images: BTreeMap::new(),
+            tiles: 0,
+            bounds: [[0.; 3]; 2],
+            plane_triangles: [0; 4],
+            underwater_triangles: 0,
+            materials: Vec::new(),
+        };
+        let rectangle = volumes(&mesh);
+        assert_eq!(rectangle.len(), 1);
+        assert_eq!(rectangle[0].surface.len(), 4);
+        mesh.triangles.push(dry(1.5));
+        let triangle = volumes(&mesh);
+        assert_eq!(triangle.len(), 1);
+        assert_eq!(triangle[0].surface.len(), 3);
+    }
 }
