@@ -14,7 +14,7 @@ Point = tuple[float, float, float]
 Face = tuple[int, int, int]
 
 
-def parse_dmx(path: Path, max_triangles: int) -> tuple[set[str], list[Point], list[Face]]:
+def parse_dmx(path: Path, max_triangles: int | None) -> tuple[set[str], list[Point], list[Face]]:
     """Validate DMX element references and return their IDs.
 
     Returns:
@@ -65,7 +65,9 @@ def parse_dmx(path: Path, max_triangles: int) -> tuple[set[str], list[Point], li
                 x, y, z = map(float, point.split())
                 positions.append((x, y, z))
             count = len(coords)
-            assert 0 < count <= 3 * max_triangles
+            assert count > 0
+            if max_triangles is not None:
+                assert count <= 3 * max_triangles
             for name in ("normals", "textureCoordinates", "jointWeights", "jointIndices"):
                 assert len(fields[name][1]) == count
             for name in ("positionsIndices", "normalsIndices", "textureCoordinatesIndices"):
@@ -427,7 +429,8 @@ def validate(root: str | Path) -> None:
                 solid_batches.append((namespace_root / model["source"], path))
     for model in scenery_models.values():
         path = Path(model["model"])
-        if path.name.startswith(("nonsolid_", "solid_", "passable_")):
+        batched = path.name.startswith(("nonsolid_", "solid_", "passable_"))
+        if batched:
             assert path.parent.as_posix() == model_root
         else:
             assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
@@ -441,9 +444,10 @@ def validate(root: str | Path) -> None:
             else:
                 assert '"$surfaceprop"' not in material
         if model["solid"]:
-            _, vertices, faces = parse_dmx(source / "collision.dmx", 10_000)
-            assert len(vertices) <= 20_000
-            assert len(faces) <= 10_000
+            _, vertices, faces = parse_dmx(source / "collision.dmx", None if batched else 10_000)
+            if not batched:
+                assert len(vertices) <= 20_000
+                assert len(faces) <= 10_000
             config = collision_models.get(path.parent.name, {})
             if config.get("complexity") == "profile":
                 budget = config["maxPieces"]
@@ -462,7 +466,7 @@ def validate(root: str | Path) -> None:
             assert model_path.is_file()
             phy = namespace_root / path.with_suffix(".phy")
             assert phy.is_file() == model["solid"]
-            if model["solid"]:
+            if model["solid"] and not batched:
                 assert phy.stat().st_size <= 800_000
     for name in scenery["textures"]:
         assert (textures / f"{name}.vtf").is_file()
@@ -483,7 +487,7 @@ def validate(root: str | Path) -> None:
         for source, path in solid_batches:
             qc = (source / "model.qc").read_text()
             expected = int(qc.split("$maxconvexpieces ")[1].split()[0])
-            assert 1 <= expected <= 320
+            assert expected > 0
             actual = len(compiled_hulls((namespace_root / path.with_suffix(".phy")).read_bytes()))
             assert actual == expected, (path, actual, expected)
     if region == "50_50":

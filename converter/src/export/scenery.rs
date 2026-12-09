@@ -89,12 +89,12 @@ struct Batches {
     nonsolid: Batch,
     /// Textures used by the render-only batches.
     nonsolid_textures: BTreeSet<String>,
-    /// Solid batches split by physics material, player clipping, cell, and compiler budgets.
+    /// Solid batches grouped by physics material, player clipping, cell, and opacity.
     solid: BTreeMap<SolidGroup, Vec<Batch>>,
 }
 
 impl Batches {
-    /// Add eligible placements without dropping a standalone on budget or interaction constraints.
+    /// Add eligible placements to the matching collision batch.
     #[allow(
         clippy::float_arithmetic,
         clippy::as_conversions,
@@ -108,12 +108,11 @@ impl Batches {
         instances: &'placement [Placement],
         ladders: &mut Vec<Ladder>,
         root: &Path,
-        cap: NonZeroUsize,
     ) -> Result<Vec<&'placement Placement>> {
         let materials = material_contents(root, asset)?;
         let triangles = &geometry.triangles;
         let collision = &geometry.collision;
-        if collision.pieces == 0 || !Batch::default().fits(triangles, &materials, collision, cap) {
+        if collision.pieces == 0 || !Batch::default().fits_materials(&materials) {
             return Ok(instances.iter().collect());
         }
         for place in instances {
@@ -137,7 +136,7 @@ impl Batches {
                 .or_default();
             if batches
                 .last()
-                .is_none_or(|batch| !batch.fits(triangles, &materials, collision, cap))
+                .is_none_or(|batch| !batch.fits_materials(&materials))
             {
                 batches.push(Batch::default());
             }
@@ -873,7 +872,6 @@ pub(crate) fn write(
                             &instances,
                             &mut result.ladders,
                             root,
-                            max_triangles,
                         )?
                     } else {
                         instances.iter().collect()
@@ -1228,7 +1226,6 @@ pub(crate) fn write(
                             &instances,
                             &mut result.ladders,
                             root,
-                            max_triangles,
                         )?
                     } else if !asset.solid {
                         batches
@@ -1254,7 +1251,7 @@ pub(crate) fn write(
     let path = format!("{namespace}/regions/{region_id}");
     for (index, partition) in batches
         .nonsolid
-        .partitions(max_triangles)
+        .material_partitions()
         .into_iter()
         .enumerate()
     {

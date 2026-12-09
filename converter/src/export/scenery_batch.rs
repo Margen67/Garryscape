@@ -44,7 +44,7 @@ fn rotate([x, y, z]: [f32; 3], place: &Placement) -> [f32; 3] {
     [yaw_c * x - yaw_s * y, yaw_s * x + yaw_c * y, z]
 }
 
-/// Maximum material slots in one compiled scenery model.
+/// Maximum materials accepted by Garry's Mod's `StudioMDL`.
 const MATERIAL_LIMIT: usize = 64;
 
 /// Match the transformed render mesh, using the compiled model's Source yaw.
@@ -110,37 +110,15 @@ impl Batch {
         }
     }
 
-    /// Keep all of one placement's render faces and hulls in the same model.
-    pub(super) fn fits(
-        &self,
-        triangles: &[Triangle],
-        materials: &[String],
-        mesh: &CollisionMesh,
-        cap: NonZeroUsize,
-    ) -> bool {
-        // A frame can already require the standalone panel budget. Keep ordinary
-        // batches small and let those frames share a cell without dropping hulls.
-        let limit = if self.collision.pieces.max(mesh.pieces) > 64 {
-            320
-        } else {
-            64
-        };
-        self.collision.pieces.saturating_add(mesh.pieces) <= limit
-            && self
-                .collision
-                .vertices
-                .len()
-                .saturating_add(mesh.vertices.len())
-                <= 20_000
-            && self.collision.faces.len().saturating_add(mesh.faces.len()) <= cap.get().min(10_000)
-            && self.faces.len().saturating_add(triangles.len()) <= cap.get().saturating_mul(8)
-            && self.materials.len().saturating_add(
-                materials
-                    .iter()
-                    .filter(|material| !self.material_ids.contains_key(*material))
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-            ) <= MATERIAL_LIMIT
+    /// Check the compiled model's material slots.
+    pub(super) fn fits_materials(&self, materials: &[String]) -> bool {
+        self.materials.len().saturating_add(
+            materials
+                .iter()
+                .filter(|material| !self.material_ids.contains_key(*material))
+                .collect::<BTreeSet<_>>()
+                .len(),
+        ) <= MATERIAL_LIMIT
     }
 
     /// Append a complete placement with independent position indices for each hull.
@@ -175,49 +153,29 @@ impl Batch {
         self.collision.pieces = self.collision.pieces.saturating_add(collision.pieces);
     }
 
-    /// Partition by the compiler's material and body limits without changing the mesh.
+    /// Partition render-only batches at `StudioMDL`'s material limit.
     #[allow(
-        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
         clippy::integer_division,
-        clippy::disallowed_methods,
-        clippy::expect_used,
-        reason = "partition validated materials by the compiler limit"
+        clippy::integer_division_remainder_used,
+        reason = "face material indices are assigned by this batch"
     )]
-    pub(super) fn partitions(self, cap: NonZeroUsize) -> Vec<Self> {
-        let mut groups = BTreeMap::<usize, Vec<_>>::new();
-        for face in self.faces {
-            let material_group = face
-                .material
-                .checked_div(MATERIAL_LIMIT)
-                .unwrap_or_default();
-            groups.entry(material_group).or_default().push(face);
+    pub(super) fn material_partitions(self) -> Vec<Self> {
+        let mut batches = BTreeMap::<usize, Self>::new();
+        for mut face in self.faces {
+            let batch = batches.entry(face.material / MATERIAL_LIMIT).or_default();
+            let material = &self.materials[face.material];
+            face.material = *batch
+                .material_ids
+                .entry(material.clone())
+                .or_insert_with(|| {
+                    let index = batch.materials.len();
+                    batch.materials.push(material.clone());
+                    index
+                });
+            batch.faces.push(face);
         }
-        let face_limit = cap.get().saturating_mul(24);
-        let mut result = Vec::new();
-        for faces in groups.into_values() {
-            let mut remaining = faces.into_iter().peekable();
-            while remaining.peek().is_some() {
-                let mut batch = Self::default();
-                for mut face in remaining.by_ref().take(face_limit) {
-                    let material = self
-                        .materials
-                        .get(face.material)
-                        .expect("valid batch material");
-                    face.material =
-                        *batch
-                            .material_ids
-                            .entry(material.clone())
-                            .or_insert_with(|| {
-                                let index = batch.materials.len();
-                                batch.materials.push(material.clone());
-                                index
-                            });
-                    batch.faces.push(face);
-                }
-                result.push(batch);
-            }
-        }
-        result
+        batches.into_values().collect()
     }
 
     /// Write the region model and its deduplicated materials.
@@ -248,7 +206,9 @@ impl Batch {
             fs::write(game.join(&relative), material)?;
             outputs.push(relative);
         }
-        let mut qc = format!("$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n");
+        let mut qc = format!(
+            "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n"
+        );
         qc.push_str("$staticprop\n");
         if self.collision.pieces == 0 {
             let header = "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\ntriangles\n";
@@ -290,12 +250,13 @@ impl Batch {
                 writeln!(qc, "$body scenery_{index} \"{name}\"")?;
             }
             qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
-            self.collision.counts().check(stem)?;
             self.collision.write(&source.join("collision.dmx"))?;
             writeln!(qc, "$surfaceprop {surface}")?;
-            writeln!(qc,
+            writeln!(
+                qc,
                 "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {} }}",
-                self.collision.pieces)?;
+                self.collision.pieces
+            )?;
         }
         fs::write(source.join("model.qc"), qc)?;
         Ok(Some(outputs))

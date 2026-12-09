@@ -105,9 +105,9 @@ The format is Source's `model 1` / `keyvalues2 1` DMX.
 
 Edit the region texture-to-surface mapping in [collision/2009scape/textures.json](../collision/2009scape/textures.json).
 
-Collision for each model is capped at 20,000 DMX vertices, 10,000 DMX triangles,
-and 800,000 bytes in its compiled `.phy` file. These limits also apply to all
-terrain models in a region combined. The converter checks DMX input before
+Terrain and standalone scenery collision are capped at 20,000 DMX vertices,
+10,000 DMX triangles, and 800,000 bytes in the compiled `.phy` file. These
+limits also apply to all terrain models in a region combined. The converter checks DMX input before
 compilation. The launcher checks physics sizes before installing both fresh
 builds and cached output.
 The converter warns once per unmapped texture ID and uses concrete. StudioMDL
@@ -193,9 +193,10 @@ the hull count. The global DMX and PHY limits still apply.
 
 Region previews batch static scenery into shared compiled models. Collidable
 batches are grouped by surface property, player clipping, and location within
-the region. The collision model keeps independent convex hulls and stays within
-the per-model limits. Panes with entity-level opacity share batches with the
-same opacity. Ladders keep their native climb entities when their models are
+the region. The collision model keeps independent convex hulls, and regional
+scenery batches are exempt from Garryscape's collision budgets. StudioMDL
+still limits a compiled batch to 64 materials. Panes with entity-level opacity
+share batches with the same opacity. Ladders keep their native climb entities when their models are
 batched. Animated scenery uses a separate model with native poses and timing
 compiled into its idle sequence. Single-model preview uses the original cache
 model IDs. Terrain, scenery, and single-model preview props disable dynamic
