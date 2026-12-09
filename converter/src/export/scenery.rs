@@ -47,6 +47,9 @@ struct Asset {
     surface_prop: String,
     /// Whether compiled physics or placement collision is required.
     solid: bool,
+    /// Whether this variant is only used as batch input.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    batch_only: bool,
     /// Optional alpha applied to a translucent pane entity.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_alpha: Option<u8>,
@@ -114,8 +117,7 @@ impl Batches {
         materials: &[String],
     ) -> Result<Vec<&'placement Placement>> {
         let triangles = &geometry.triangles;
-        let can_batch_render =
-            asset.animation.is_none() && Batch::default().fits_materials(materials);
+        let can_batch_render = can_batch_solid(asset.animation, materials);
         let render_materials = if can_batch_render { materials } else { &[] };
         let collision = Rc::new(super::scenery_batch::Collider::new(
             asset.model.clone(),
@@ -168,6 +170,11 @@ impl Batches {
             instances.iter().collect()
         })
     }
+}
+
+/// Check whether a solid variant can share a render model with its batch.
+fn can_batch_solid(animation: Option<u16>, materials: &[String]) -> bool {
+    animation.is_none() && Batch::default().fits_materials(materials)
 }
 
 /// The numbered Source material definitions for one cache model.
@@ -965,7 +972,7 @@ pub(crate) fn write(
                     collision_enabled,
                     part_index,
                 ))?);
-                let preview_suffix = if preview_candidate && collision_enabled {
+                let preview_suffix = if preview_candidate {
                     format!(
                         "-preview-{:08x}",
                         crc32fast::hash(preview_model.unwrap_or_default().as_bytes())
@@ -1083,8 +1090,9 @@ pub(crate) fn write(
                     (false, false) => format!("{variant_key:08x}"),
                 };
                 let installed_model = format!("models/garryscape/{path}/{stem}.mdl");
-                let preview_solid = part_solid
-                    && (preview_by_id || preview_model == Some(installed_model.as_str()));
+                let preview_selected =
+                    preview_by_id || preview_model == Some(installed_model.as_str());
+                let preview_solid = part_solid && preview_selected;
                 let mut asset_materials = Vec::new();
                 let mut vmt_data = Vec::new();
                 let mut asset_textures = BTreeSet::new();
@@ -1310,27 +1318,41 @@ pub(crate) fn write(
                     profile: config.profile.map(|profile| (profile, variant.mirror)),
                     prisms,
                 });
-                dmx::write_scenery(
-                    &triangles,
-                    &names,
-                    &source_dir,
-                    &path,
-                    &stem,
-                    if preview_solid { surface } else { "default" },
-                    collision.as_ref().filter(|_| preview_solid),
-                    (!frames.is_empty()).then_some(dmx::AnimatedScenery {
-                        frames: &frames,
-                        looping,
-                    }),
-                    max_triangles,
-                )?;
+                let animation = variant.animation.filter(|_| !frames.is_empty());
+                let render_alpha = if glass { config.glass_alpha } else { None };
+                let batch_nonsolid =
+                    animation.is_none() && (!skip_collision || render_alpha.is_none());
+                let batch_only = !preview_selected
+                    && if part_solid {
+                        can_batch_solid(animation, &vmt_data)
+                    } else {
+                        batch_nonsolid
+                    };
+                if !batch_only {
+                    dmx::write_scenery(
+                        &triangles,
+                        &names,
+                        &source_dir,
+                        &path,
+                        &stem,
+                        if preview_solid { surface } else { "default" },
+                        collision.as_ref().filter(|_| preview_solid),
+                        (!frames.is_empty()).then_some(dmx::AnimatedScenery {
+                            frames: &frames,
+                            looping,
+                            materials: &vmt_data,
+                        }),
+                        max_triangles,
+                    )?;
+                }
                 let asset = Asset {
                     model: installed_model,
                     surface_prop: surface.to_owned(),
                     solid: preview_solid,
-                    render_alpha: if glass { config.glass_alpha } else { None },
+                    batch_only,
+                    render_alpha,
                     source,
-                    animation: variant.animation.filter(|_| !frames.is_empty()),
+                    animation,
                     materials: asset_materials,
                     material_catalog: Some(catalog_path.clone()),
                     textures: asset_textures,
@@ -1351,9 +1373,7 @@ pub(crate) fn write(
                         &mut result.ladders,
                         &vmt_data,
                     )?
-                } else if asset.animation.is_none()
-                    && (!skip_collision || asset.render_alpha.is_none())
-                {
+                } else if batch_nonsolid {
                     batches
                         .nonsolid_textures
                         .extend(asset.textures.iter().cloned());
@@ -1463,6 +1483,7 @@ fn add_batch(
             model,
             surface_prop: surface.to_owned(),
             solid,
+            batch_only: false,
             render_alpha,
             source: source.to_owned(),
             animation: None,
@@ -1487,6 +1508,9 @@ fn read_asset(metadata: &Path, source: &Path, images: &Path) -> Result<Option<As
         || (asset.solid && !source.join("collision.dmx").is_file())
     {
         return Ok(None);
+    }
+    if asset.batch_only {
+        return Ok(Some(asset));
     }
     let Ok(qc) = fs::read_to_string(source.join("model.qc")) else {
         return Ok(None);

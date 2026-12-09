@@ -460,7 +460,12 @@ def validate(root: str | Path) -> None:
         else:
             assert path.parent.parent.as_posix() == f"models/garryscape/{namespace}/models"
         source = namespace_root / model["source"]
-        assert (source / "model.qc").is_file()
+        batch_only = model.get("batchOnly", False)
+        assert (source / "model.qc").is_file() != batch_only
+        if batch_only:
+            assert model["model"] not in placed_models
+            assert not list(source.glob("*.dmx"))
+            assert (source / "asset.json").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
         if not batched and model["solid"]:
             assert "-preview-" in source.name

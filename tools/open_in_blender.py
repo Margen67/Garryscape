@@ -273,13 +273,14 @@ def load_parts(
         raise RuntimeError(message)
     folder = root / "materials" / materials_dir[1]
     bodies = re.findall(r'^\$body \S+ "([^"]+\.dmx)"', qc, re.MULTILINE)
-    turn = Matrix.Identity(4) if bodies == ["animation.dmx"] else Matrix.Rotation(pi / 2, 4, "Z")
-    if not bodies:
+    animated = any(body in {"animation.dmx", "reference_static.dmx"} for body in bodies)
+    turn = Matrix.Identity(4) if animated else Matrix.Rotation(pi / 2, 4, "Z")
+    if not bodies or "$bodygroup pose" in qc:
         pose = re.search(r'^studio "([^"]+\.dmx)"', qc, re.MULTILINE)
         if pose is None:
             message = f"No render meshes in {source / 'model.qc'}"
             raise RuntimeError(message)
-        bodies = [pose[1]]
+        bodies.append(pose[1])
         turn = Matrix.Identity(4)  # Animated poses are already in compiled axes.
     parts: list[tuple[bpy.types.Mesh, Matrix]] = []
     for body in bodies:

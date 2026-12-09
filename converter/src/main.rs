@@ -417,6 +417,14 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
                 || build.join("source").join(prop),
                 |location| namespace_root.join(location),
             );
+        if model.get("batchOnly").and_then(serde_json::Value::as_bool) == Some(true) {
+            if !source.join("asset.json").is_file()
+                || (prop != "none" && !source.join("batch.json").is_file())
+            {
+                return Ok(false);
+            }
+            continue;
+        }
         let solid = model.get("solid").and_then(serde_json::Value::as_bool) == Some(true);
         if solid != source.join("collision.dmx").is_file() {
             return Ok(false);

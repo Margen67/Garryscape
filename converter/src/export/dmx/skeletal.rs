@@ -100,8 +100,7 @@ impl Motion {
             };
             keys.push((tick, last));
             channel(dmx, id + 3, id + 1, "position", "Vector3", &keys, |pose| {
-                let [x, y, z] = pose.translation.to_array();
-                format!("{x} {y} {z}")
+                pose.translation.to_array()
             });
             channel(
                 dmx,
@@ -110,25 +109,33 @@ impl Motion {
                 "orientation",
                 "Quaternion",
                 &keys,
-                |pose| {
-                    let [x, y, z, w] = pose.rotation.to_array();
-                    format!("{x} {y} {z} {w}")
-                },
+                |pose| pose.rotation.to_array(),
             );
         }
     }
 }
 
 /// Write one transform attribute's animation channel.
-fn channel(
+fn channel<const SIZE: usize>(
     dmx: &mut Dmx,
     id: usize,
     joint: usize,
     attribute: &str,
     kind: &str,
     keys: &[(usize, Transform)],
-    value: impl Fn(Transform) -> String,
+    value: impl Fn(Transform) -> [f32; SIZE],
 ) {
+    let samples: Vec<_> = keys
+        .iter()
+        .map(|&(tick, pose)| (tick, value(pose).map(f32::to_bits)))
+        .collect();
+    // Keep both ends of a constant run so transitions still occur on the native ticks.
+    let keep = |&(index, sample): &(usize, &(usize, [u32; SIZE]))| {
+        let previous = index.checked_sub(1).and_then(|prior| samples.get(prior));
+        let next = samples.get(index.saturating_add(1));
+        previous.is_none_or(|prior| prior.1 != sample.1)
+            || next.is_none_or(|following| following.1 != sample.1)
+    };
     dmx.begin("DmeChannel", id, attribute);
     dmx.reference("toElement", joint);
     dmx.reference("log", id + 1);
@@ -142,12 +149,21 @@ fn channel(
     dmx.array(
         "times",
         "int",
-        keys.iter().map(|&(tick, _)| (tick * 200).to_string()),
+        samples
+            .iter()
+            .enumerate()
+            .filter(keep)
+            .map(|(_, sample)| (sample.0 * 200).to_string()),
     );
     dmx.array(
         "values",
         &kind.to_ascii_lowercase(),
-        keys.iter().map(|&(_, pose)| value(pose)),
+        samples.iter().enumerate().filter(keep).map(|(_, sample)| {
+            sample
+                .1
+                .map(|component| f32::from_bits(component).to_string())
+                .join(" ")
+        }),
     );
     dmx.end();
 }

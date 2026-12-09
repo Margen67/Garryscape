@@ -950,24 +950,99 @@ pub(super) struct AnimatedScenery<'frames> {
     pub frames: &'frames [(u16, Vec<Triangle>)],
     /// Whether to replay the idle sequence.
     pub looping: bool,
+    /// Material definitions for identifying opaque geometry.
+    pub materials: &'frames [String],
+}
+
+/// Group opaque triangles by the material `StudioMDL` will actually draw.
+fn opaque_pose_materials<'pose, 'material>(
+    triangles: &'pose [Triangle],
+    materials: &[Option<&'material str>],
+) -> BTreeMap<&'material str, Vec<&'pose Triangle>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for face in triangles {
+        if let Some(material) = materials.get(face.material).copied().flatten() {
+            groups.entry(material).or_default().push(face);
+        }
+    }
+    groups
+}
+
+/// Fixed and moving mesh bodies for an animation with shareable geometry.
+struct PoseBodies {
+    /// Materials whose full geometry remains identical throughout the sequence.
+    fixed: Vec<Triangle>,
+    /// Native poses with the fixed materials removed.
+    moving: Vec<(u16, Vec<Triangle>)>,
+}
+
+/// Share complete material meshes that are unchanged in all native poses.
+/// Keeping each material in one body avoids adding draw calls.
+fn split_pose_bodies(frames: &[(u16, Vec<Triangle>)], materials: &[String]) -> Option<PoseBodies> {
+    let opaque: Vec<_> = materials
+        .iter()
+        .map(|material| {
+            (!material.contains("\"$translucent\"") && !material.contains("\"$additive\""))
+                .then_some(material.as_str())
+        })
+        .collect();
+    let mut shared = frames.first().map_or_else(BTreeMap::new, |frame| {
+        opaque_pose_materials(&frame.1, &opaque)
+    });
+    for frame in frames.iter().skip(1) {
+        if shared.is_empty() {
+            break;
+        }
+        let groups = opaque_pose_materials(&frame.1, &opaque);
+        shared.retain(|material, faces| groups.get(material) == Some(faces));
+    }
+    if shared.is_empty() {
+        return None;
+    }
+    let is_shared = |face: &Triangle| {
+        materials
+            .get(face.material)
+            .is_some_and(|material| shared.contains_key(material.as_str()))
+    };
+    let fixed = frames
+        .first()
+        .into_iter()
+        .flat_map(|frame| &frame.1)
+        .filter(|face| is_shared(face))
+        .cloned()
+        .collect();
+    let poses = frames
+        .iter()
+        .map(|frame| {
+            (
+                frame.0,
+                frame
+                    .1
+                    .iter()
+                    .filter(|face| !is_shared(face))
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect();
+    Some(PoseBodies {
+        fixed,
+        moving: poses,
+    })
 }
 
 /// Write cached vertex poses as model bodies selected by compiled sequence events.
 fn write_scenery_animation(
     source: &Path,
     qc: &mut String,
-    frames: &[(u16, Vec<Triangle>)],
+    motion: &AnimatedScenery<'_>,
     names: &[String],
-    looping: bool,
     cap: NonZeroUsize,
 ) -> Result<()> {
-    let chunks = frames
-        .iter()
-        .map(|frame| frame.1.len().div_ceil(cap.get()))
-        .max()
-        .unwrap_or(1);
+    let frames = motion.frames;
+    let looping = motion.looping;
     anyhow::ensure!(
-        chunks == 1,
+        frames.iter().all(|frame| frame.1.len() <= cap.get()),
         "Animated scenery exceeds the triangle limit of {cap}"
     );
     let animation_file = source.join("animation.dmx");
@@ -993,13 +1068,29 @@ fn write_scenery_animation(
         return Ok(());
     }
     super::remove_generated_file(&animation_file)?;
+    let split = split_pose_bodies(frames, motion.materials);
+    let poses = if let Some(bodies) = split.as_ref() {
+        let file = "reference_static.dmx";
+        fs::write(source.join(file), named_body(&bodies.fixed, 0, names, true))?;
+        writeln!(qc, "$body reference \"{file}\"")?;
+        if bodies.moving.iter().all(|frame| frame.1.is_empty()) {
+            writeln!(
+                qc,
+                "$sequence idle \"{file}\" {{ rotate -90 fps 50 ACT_IDLE 1 }}"
+            )?;
+            return Ok(());
+        }
+        bodies.moving.as_slice()
+    } else {
+        frames
+    };
     qc.push_str("$bodygroup pose\n{\n");
     let mut events = String::new();
     let mut tick = 0_usize;
     let mut bodies = BTreeMap::<u64, Vec<(usize, &[Triangle])>>::new();
     let mut next_body = 0_usize;
     let mut sequence_body = None;
-    for frame in frames {
+    for frame in poses {
         let (delay, triangles) = (frame.0, &frame.1);
         let mut hash = DefaultHasher::new();
         for triangle in triangles {
@@ -1209,14 +1300,7 @@ pub(super) fn write_scenery(
         "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/\"\n$surfaceprop {surface}\n"
     );
     if let Some(motion) = animation {
-        write_scenery_animation(
-            source,
-            &mut qc,
-            motion.frames,
-            names,
-            motion.looping,
-            max_triangles,
-        )?;
+        write_scenery_animation(source, &mut qc, &motion, names, max_triangles)?;
     } else {
         qc.push_str("$staticprop\n");
         for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {

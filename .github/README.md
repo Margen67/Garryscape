@@ -161,7 +161,10 @@ namespace's `models/` and `materials/` folders. Variants of a model share
 identical materials. Each region keeps its placements and batch sources under
 `modelsrc/regions/`. StudioMDL compiles placed models and standalone models
 selected with `-PreviewModel`. Use `-PreviewModel ID` to install a standalone
-model for scenery that normally appears only in a batch.
+model for scenery that normally appears only in a batch. Batch-only variants
+write render DMX directly to the region batch. Animated models use one DMX
+when their native poses can share a skinned mesh. For pose switching, opaque
+materials whose meshes stay fixed are compiled once per model.
 The addon spawns scenery by default using the cache's movement clipping flags.
 Set `garryscape_spawn_scenery 0` before loading the map to disable it.
 For XTEA-encrypted landscapes, the converter looks for the 2009Scape server’s
