@@ -138,6 +138,7 @@ fn run() -> Result<()> {
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
     let mut skip_collision = false;
+    let mut preview_model = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--rebuild" => {
@@ -159,6 +160,7 @@ fn run() -> Result<()> {
             "--xtea-keys" => xtea_keys = Some(value.into()),
             "--scale" => scale = parse_scale(&value)?,
             "--name" => name = value,
+            "--preview-model" => preview_model = Some(value),
             "--max-triangles" => {
                 let minimum = export::dmx::MIN_TRIANGLES;
                 let maximum = export::dmx::MAX_TRIANGLES.get();
@@ -211,6 +213,9 @@ fn run() -> Result<()> {
     let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
     region_hash.update(&[x, y]);
+    if let Some(selection) = preview_model.as_deref() {
+        region_hash.update(selection.as_bytes());
+    }
     let fingerprint = region_hash.finalize();
     let marker = build.join("complete.json");
     if !rebuild {
@@ -247,6 +252,7 @@ fn run() -> Result<()> {
         scale,
         max_triangles,
         skip_collision,
+        preview_model.as_deref(),
         placements,
     )?;
     export::write(

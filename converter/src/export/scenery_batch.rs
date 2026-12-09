@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Batch static scenery within a region while preserving explicit hull boundaries.
-use super::dmx::{self, CollisionMesh};
-use crate::{region::Triangle, scenery::Placement};
-use anyhow::Result;
-use core::{fmt::Write as _, num::NonZeroUsize, slice::from_ref};
+use super::dmx::{self, CollisionMesh, SceneryCollision};
+use crate::{
+    region::{Triangle, Vertex},
+    scenery::Placement,
+};
+use anyhow::{Context as _, Result};
+use core::{cell::OnceCell, cmp::Ordering, fmt::Write as _, num::NonZeroUsize, slice::from_ref};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    rc::Rc,
 };
 
 /// Static geometry and materials for one region.
@@ -19,10 +23,34 @@ pub(super) struct Batch {
     materials: Vec<String>,
     /// Map material definitions to their binding indices.
     material_ids: BTreeMap<String, usize>,
-    /// Physics hulls of collidable placements.
-    collision: CollisionMesh,
+    /// Jobs to solve once all placements are grouped.
+    colliders: Vec<(Rc<Collider>, Placement)>,
     /// Shared textures required by this solid batch.
     textures: BTreeSet<String>,
+}
+
+/// One reusable, unsolved model shape for a set of scenery placements.
+pub(super) struct Collider {
+    /// Asset name for collision diagnostics.
+    model: String,
+    /// Animated DMX vertices are already in compiled Source axes.
+    animated: bool,
+    /// The unsolved local model geometry and collision settings.
+    recipe: SceneryCollision,
+    /// Fit each variant at most once, even when used in several batches.
+    mesh: OnceCell<CollisionMesh>,
+}
+
+impl Collider {
+    /// Record the raw collision inputs without fitting a hull.
+    pub(super) const fn new(model: String, animated: bool, recipe: SceneryCollision) -> Self {
+        Self {
+            model,
+            animated,
+            recipe,
+            mesh: OnceCell::new(),
+        }
+    }
 }
 
 /// Apply Source pitch, yaw and roll to a model-space direction.
@@ -38,7 +66,13 @@ pub(super) struct Batch {
 fn rotate([x, y, z]: [f32; 3], place: &Placement) -> [f32; 3] {
     let (pitch_s, pitch_c) = place.slope[0].to_radians().sin_cos();
     let (roll_s, roll_c) = place.slope[1].to_radians().sin_cos();
-    let (yaw_s, yaw_c) = (place.yaw as f32).to_radians().sin_cos();
+    let (yaw_s, yaw_c) = match place.yaw.rem_euclid(360) {
+        0_i32 => (0., 1.),
+        90_i32 => (1., 0.),
+        180_i32 => (0., -1.),
+        270_i32 => (-1., 0.),
+        _ => (place.yaw as f32).to_radians().sin_cos(),
+    };
     let (y, z) = (roll_c * y - roll_s * z, roll_s * y + roll_c * z);
     let (x, z) = (pitch_c * x + pitch_s * z, -pitch_s * x + pitch_c * z);
     [yaw_c * x - yaw_s * y, yaw_s * x + yaw_c * y, z]
@@ -58,6 +92,97 @@ fn place_position([east, north, height]: [f32; 3], place: &Placement) -> [f32; 3
         *value += offset;
     }
     position
+}
+
+/// Axis-aligned hull whose bounds can be combined without adding solid space.
+struct BoxBounds {
+    /// Minimum and maximum for each axis.
+    axes: [[f32; 2]; 3],
+}
+
+impl BoxBounds {
+    /// Identify a full rectangular hull by its eight distinct corners.
+    #[allow(
+        clippy::float_cmp,
+        reason = "only merge boxes with exactly matching bounds"
+    )]
+    fn from_corners(vertices: &[[f32; 3]]) -> Option<Self> {
+        if vertices.len() != 8 {
+            return None;
+        }
+        let mut axes = [[f32::INFINITY, f32::NEG_INFINITY]; 3];
+        for vertex in vertices {
+            for (range, &value) in axes.iter_mut().zip(vertex) {
+                let [lo, hi] = *range;
+                *range = [lo.min(value), hi.max(value)];
+            }
+        }
+        let mut corners = BTreeSet::new();
+        for vertex in vertices {
+            let mut corner = [false; 3];
+            for ((flag, [lo, hi]), &value) in corner.iter_mut().zip(axes).zip(vertex) {
+                if lo == hi || (value != lo && value != hi) {
+                    return None;
+                }
+                *flag = value == hi;
+            }
+            let _fresh = corners.insert(corner);
+        }
+        (corners.len() == 8).then_some(Self { axes })
+    }
+}
+
+/// Merge touching or overlapping boxes that have the same bounds on two axes.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::float_cmp,
+    reason = "compare exact rectangular cross sections along the three known axes"
+)]
+fn merge_boxes(mut boxes: Vec<BoxBounds>) -> Vec<BoxBounds> {
+    for [direction, first, second] in [[0, 1, 2], [1, 0, 2], [2, 0, 1]] {
+        let key = |bounds: &BoxBounds| [first, second, direction].map(|axis| bounds.axes[axis]);
+        boxes.sort_unstable_by(|left, right| {
+            key(left)
+                .into_iter()
+                .flatten()
+                .zip(key(right).into_iter().flatten())
+                .map(|(lhs, rhs)| lhs.total_cmp(&rhs))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        });
+        let mut merged: Vec<BoxBounds> = Vec::new();
+        for bounds in boxes {
+            if let Some(previous) = merged.last_mut().filter(|other| {
+                other.axes[first] == bounds.axes[first]
+                    && other.axes[second] == bounds.axes[second]
+                    && bounds.axes[direction][0] <= other.axes[direction][1]
+            }) {
+                previous.axes[direction][1] =
+                    previous.axes[direction][1].max(bounds.axes[direction][1]);
+            } else {
+                merged.push(bounds);
+            }
+        }
+        boxes = merged;
+    }
+    boxes
+}
+
+/// Add independently indexed convex pieces to the same DMX.
+fn append_collision(
+    target: &mut CollisionMesh,
+    vertices: Vec<[f32; 3]>,
+    faces: &[[usize; 3]],
+    pieces: usize,
+) {
+    let start = target.vertices.len();
+    target.vertices.extend(vertices);
+    target.faces.extend(
+        faces
+            .iter()
+            .map(|face| face.map(|index| start.saturating_add(index))),
+    );
+    target.pieces = target.pieces.saturating_add(pieces);
 }
 
 impl Batch {
@@ -121,36 +246,76 @@ impl Batch {
         ) <= MATERIAL_LIMIT
     }
 
-    /// Append a complete placement with independent position indices for each hull.
-    #[allow(
-        clippy::float_arithmetic,
-        reason = "undo the StudioMDL rotation for collision"
-    )]
+    /// Queue one placement's collision alongside its optional batched render geometry.
     pub(super) fn add_solid(
         &mut self,
-        triangles: &[Triangle],
+        triangles: Option<&[Triangle]>,
         place: &Placement,
         materials: &[String],
         textures: &BTreeSet<String>,
-        collision: &CollisionMesh,
+        collider: &Rc<Collider>,
     ) {
-        self.add(triangles, from_ref(place), materials);
-        self.textures.extend(textures.iter().cloned());
-        let start = self.collision.vertices.len();
-        self.collision
-            .vertices
-            .extend(collision.vertices.iter().map(|&position| {
-                let [east, north, height] = place_position(position, place);
-                // Undo the same quarter-turn that StudioMDL applies to the render DMX.
-                [north, -east, height]
-            }));
-        self.collision.faces.extend(
-            collision
-                .faces
+        if let Some(faces) = triangles {
+            self.add(faces, from_ref(place), materials);
+            self.textures.extend(textures.iter().cloned());
+        }
+        self.colliders.push((Rc::clone(collider), place.clone()));
+    }
+
+    /// Check whether a batch contains collision without any visible render triangles.
+    pub(super) const fn collision_only(&self) -> bool {
+        self.faces.is_empty() && !self.colliders.is_empty()
+    }
+
+    /// Solve and place collision hulls after the batch has been assembled.
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::suboptimal_flops,
+        reason = "map each input axis into the batch's DMX axes"
+    )]
+    fn collision(&self) -> Result<CollisionMesh> {
+        let mut collision = CollisionMesh::default();
+        let mut boxes = Vec::new();
+        for job in &self.colliders {
+            let source = &job.0;
+            let place = &job.1;
+            if source.mesh.get().is_none() {
+                let mesh = source.recipe.batch_mesh(&source.model)?;
+                let _prior = source.mesh.set(mesh);
+            }
+            let local = source
+                .mesh
+                .get()
+                .context("Missing fitted scenery collision")?;
+            let vertices: Vec<_> = local
+                .vertices
                 .iter()
-                .map(|face| face.map(|index| start.saturating_add(index))),
-        );
-        self.collision.pieces = self.collision.pieces.saturating_add(collision.pieces);
+                .map(|&position| {
+                    let static_axes = if source.animated {
+                        let [east, north, height] = position;
+                        [north, -east, height]
+                    } else {
+                        position
+                    };
+                    let [east, north, height] = place_position(static_axes, place);
+                    [north, -east, height]
+                })
+                .collect();
+            let box_bounds = (local.pieces == 1 && local.faces.len() == 12)
+                .then(|| BoxBounds::from_corners(&vertices))
+                .flatten();
+            if let Some(bounds) = box_bounds {
+                boxes.push(bounds);
+            } else {
+                append_collision(&mut collision, vertices, &local.faces, local.pieces);
+            }
+        }
+        for bounds in merge_boxes(boxes) {
+            let mesh =
+                dmx::collision_box(bounds.axes.map(|[lo, _]| lo), bounds.axes.map(|[_, hi]| hi));
+            append_collision(&mut collision, mesh.vertices, &mesh.faces, mesh.pieces);
+        }
+        Ok(collision)
     }
 
     /// Partition render-only batches at `StudioMDL`'s material limit.
@@ -182,18 +347,50 @@ impl Batch {
     #[allow(
         clippy::float_arithmetic,
         clippy::min_ident_chars,
+        clippy::indexing_slicing,
         clippy::too_many_arguments,
         reason = "match Source axes and UVs; paths and collision surface are per model"
     )]
     pub(super) fn write(
-        self,
+        mut self,
         source: &Path,
         game: &Path,
         path: &str,
         stem: &str,
         surface: &str,
         cap: NonZeroUsize,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<(Vec<String>, bool)>> {
+        let collision = self.collision()?;
+        if self.faces.is_empty() && collision.pieces != 0 {
+            // Source needs a reference mesh whose bounds cover the entire physics batch.
+            let mut mins = [f32::INFINITY; 3];
+            let mut maxs = [f32::NEG_INFINITY; 3];
+            for vertex in &collision.vertices {
+                for ((lo, hi), &value) in mins.iter_mut().zip(&mut maxs).zip(vertex) {
+                    *lo = lo.min(value);
+                    *hi = hi.max(value);
+                }
+            }
+            let reference = dmx::collision_box(mins, maxs);
+            self.faces
+                .extend(reference.faces.into_iter().map(|face| Triangle {
+                    vertices: face.map(|index| {
+                        let [north, neg_east, height] = reference.vertices[index];
+                        Vertex {
+                            pos: [-neg_east, north, height],
+                            normal: [0., 0., 1.],
+                            uv: [0.; 2],
+                        }
+                    }),
+                    material: 0,
+                    water: false,
+                    underwater: false,
+                    overhead: false,
+                }));
+            self.materials.push(super::format_vmt(&format!(
+                "\"UnlitGeneric\"\n{{\n\"$translucent\" \"1\"\n\"$alpha\" \"0\"\n\"$surfaceprop\" \"{surface}\"\n}}\n"
+            )));
+        }
         if self.faces.is_empty() {
             return Ok(None);
         }
@@ -223,13 +420,13 @@ impl Batch {
             writeln!(qc, "$body scenery_{index} \"{name}\"")?;
         }
         qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
-        if self.collision.pieces != 0 {
-            self.collision.write(&source.join("collision.dmx"))?;
+        if collision.pieces != 0 {
+            collision.write(&source.join("collision.dmx"))?;
             writeln!(qc, "$surfaceprop {surface}")?;
             writeln!(
                 qc,
                 "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {} }}",
-                self.collision.pieces
+                collision.pieces
             )?;
         }
         for entry in fs::read_dir(source)? {
@@ -246,6 +443,35 @@ impl Batch {
             }
         }
         fs::write(source.join("model.qc"), qc)?;
-        Ok(Some(outputs))
+        Ok(Some((outputs, collision.pieces != 0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_boxes, BoxBounds};
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "compare exact test geometry")]
+    fn merge_boxes_preserves_gaps_and_steps() {
+        let bounds = |x, y| BoxBounds {
+            axes: [x, y, [0., 1.]],
+        };
+        let merged = merge_boxes(vec![
+            bounds([0., 1.], [0., 1.]),
+            bounds([1., 2.], [0., 1.]),
+            bounds([3., 4.], [0., 1.]),
+            bounds([0., 1.], [1., 2.]),
+        ]);
+        assert_eq!(merged.len(), 3);
+        assert!(merged
+            .iter()
+            .any(|shape| shape.axes == [[0., 2.], [0., 1.], [0., 1.]]));
+        assert!(merged
+            .iter()
+            .any(|shape| shape.axes == [[3., 4.], [0., 1.], [0., 1.]]));
+        assert!(merged
+            .iter()
+            .any(|shape| shape.axes == [[0., 1.], [1., 2.], [0., 1.]]));
     }
 }

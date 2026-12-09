@@ -17,6 +17,7 @@ use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs, io,
     path::Path,
+    rc::Rc,
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -68,8 +69,8 @@ struct Asset {
 struct BatchGeometry {
     /// Render triangles with indices into the asset's materials.
     triangles: Vec<Triangle>,
-    /// Collision geometry matching the standalone asset.
-    collision: dmx::CollisionMesh,
+    /// Unsolved collision shared by placements of this variant.
+    collision: dmx::SceneryCollision,
 }
 
 /// Solid batches share one surface, player clipping behavior, and visibility cell.
@@ -107,16 +108,20 @@ impl Batches {
     fn add_solid<'placement>(
         &mut self,
         asset: &Asset,
-        geometry: &BatchGeometry,
+        geometry: BatchGeometry,
         instances: &'placement [Placement],
         ladders: &mut Vec<Ladder>,
         materials: &[String],
     ) -> Result<Vec<&'placement Placement>> {
         let triangles = &geometry.triangles;
-        let collision = &geometry.collision;
-        if collision.pieces == 0 || !Batch::default().fits_materials(materials) {
-            return Ok(instances.iter().collect());
-        }
+        let can_batch_render =
+            asset.animation.is_none() && Batch::default().fits_materials(materials);
+        let render_materials = if can_batch_render { materials } else { &[] };
+        let collision = Rc::new(super::scenery_batch::Collider::new(
+            asset.model.clone(),
+            asset.animation.is_some(),
+            geometry.collision,
+        ));
         for place in instances {
             if let Some(heights) = place.ladder {
                 ladders.push(Ladder {
@@ -133,21 +138,35 @@ impl Batches {
                     surface: asset.surface_prop.clone(),
                     passable: place.passable_to_players,
                     cell,
-                    render_alpha: asset.render_alpha,
+                    render_alpha: if can_batch_render {
+                        asset.render_alpha
+                    } else {
+                        None
+                    },
                 })
                 .or_default();
             if batches
                 .last()
-                .is_none_or(|batch| !batch.fits_materials(materials))
+                .is_none_or(|batch| !batch.fits_materials(render_materials))
             {
                 batches.push(Batch::default());
             }
             batches
                 .last_mut()
                 .context("Missing solid scenery batch")?
-                .add_solid(triangles, place, materials, &asset.textures, collision);
+                .add_solid(
+                    can_batch_render.then_some(triangles.as_slice()),
+                    place,
+                    render_materials,
+                    &asset.textures,
+                    &collision,
+                );
         }
-        Ok(Vec::new())
+        Ok(if can_batch_render {
+            Vec::new()
+        } else {
+            instances.iter().collect()
+        })
     }
 }
 
@@ -209,6 +228,9 @@ struct Instance {
     slope: [f32; 2],
     /// Whether compiled physics or placement collision is required.
     solid: bool,
+    /// Whether this physics batch has no visible geometry.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    collision_only: bool,
     /// Whether players can move through the physics mesh.
     passable_to_players: bool,
     /// Usable ladder endpoints in local Source units.
@@ -845,6 +867,7 @@ pub(crate) fn write(
     scale: f32,
     max_triangles: NonZeroUsize,
     skip_collision: bool,
+    preview_model: Option<&str>,
     placements: Vec<Placement>,
 ) -> Result<Export> {
     let model_surfaces = model_collision()?;
@@ -901,6 +924,11 @@ pub(crate) fn write(
         let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
         let mut mesh_cache = None;
         let path = format!("{namespace}/models/{model_id}");
+        let cache_id = model_id.to_string();
+        let preview_by_id = preview_model == Some(cache_id.as_str());
+        let preview_prefix = format!("models/garryscape/{path}/");
+        let preview_candidate = preview_by_id
+            || preview_model.is_some_and(|selection| selection.starts_with(&preview_prefix));
         let material_root = format!("materials/models/garryscape/{path}");
         let materials = root.join(&material_root);
         let catalog_path = format!("materialsrc/scenery/{model_id}.json");
@@ -937,30 +965,37 @@ pub(crate) fn write(
                     collision_enabled,
                     part_index,
                 ))?);
-                let source = format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}");
+                let preview_suffix = if preview_candidate && collision_enabled {
+                    format!(
+                        "-preview-{:08x}",
+                        crc32fast::hash(preview_model.unwrap_or_default().as_bytes())
+                    )
+                } else {
+                    String::new()
+                };
+                let source =
+                    format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}{preview_suffix}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
                 let cached = read_asset(&metadata, &source_dir, &images)?
-                    .filter(|asset| asset.solid)
+                    .filter(|asset| asset.surface_prop != "none")
                     .and_then(|asset| {
                         material_contents(&catalog, &asset).map(|data| (asset, data))
                     });
                 if let Some((asset, vmt_data)) = cached {
                     let batch_geometry = source_dir.join("batch.json");
-                    let remaining = if asset.animation.is_none() && batch_geometry.is_file() {
+                    if batch_geometry.is_file() {
                         let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
-                        batches.add_solid(
+                        let remaining = batches.add_solid(
                             &asset,
-                            &geometry,
+                            geometry,
                             &instances,
                             &mut result.ladders,
                             &vmt_data,
-                        )?
-                    } else {
-                        instances.iter().collect()
-                    };
-                    add_asset(&mut result, asset, remaining, &vmt_data, root)?;
-                    continue;
+                        )?;
+                        add_asset(&mut result, asset, remaining, &vmt_data, root)?;
+                        continue;
+                    }
                 }
                 if mesh_cache.is_none() {
                     let data = cache
@@ -1047,6 +1082,9 @@ pub(crate) fn write(
                     (false, true) => format!("{surface}_{variant_key:08x}"),
                     (false, false) => format!("{variant_key:08x}"),
                 };
+                let installed_model = format!("models/garryscape/{path}/{stem}.mdl");
+                let preview_solid = part_solid
+                    && (preview_by_id || preview_model == Some(installed_model.as_str()));
                 let mut asset_materials = Vec::new();
                 let mut vmt_data = Vec::new();
                 let mut asset_textures = BTreeSet::new();
@@ -1252,19 +1290,11 @@ pub(crate) fn write(
                         }
                     }
                 }
-                let collision = dmx::write_scenery(
-                    &triangles,
-                    collision_geometry
-                        .as_deref()
+                let collision = part_solid.then(|| dmx::SceneryCollision {
+                    triangles: collision_geometry
                         .filter(|geometry| !geometry.is_empty())
-                        .unwrap_or(&triangles),
-                    &names,
-                    &source_dir,
-                    &path,
-                    &stem,
-                    if part_solid { surface } else { "default" },
-                    part_solid,
-                    if glass
+                        .unwrap_or_else(|| triangles.clone()),
+                    complexity: if glass
                         && pane_depth(
                             triangles
                                 .iter()
@@ -1276,19 +1306,28 @@ pub(crate) fn write(
                     } else {
                         config.complexity
                     },
-                    config.max_pieces,
+                    max_pieces: config.max_pieces,
+                    profile: config.profile.map(|profile| (profile, variant.mirror)),
+                    prisms,
+                });
+                dmx::write_scenery(
+                    &triangles,
+                    &names,
+                    &source_dir,
+                    &path,
+                    &stem,
+                    if preview_solid { surface } else { "default" },
+                    collision.as_ref().filter(|_| preview_solid),
                     (!frames.is_empty()).then_some(dmx::AnimatedScenery {
                         frames: &frames,
                         looping,
                     }),
-                    config.profile.map(|profile| (profile, variant.mirror)),
-                    &prisms,
                     max_triangles,
                 )?;
                 let asset = Asset {
-                    model: format!("models/garryscape/{path}/{stem}.mdl"),
+                    model: installed_model,
                     surface_prop: surface.to_owned(),
-                    solid: part_solid,
+                    solid: preview_solid,
                     render_alpha: if glass { config.glass_alpha } else { None },
                     source,
                     animation: variant.animation.filter(|_| !frames.is_empty()),
@@ -1296,32 +1335,30 @@ pub(crate) fn write(
                     material_catalog: Some(catalog_path.clone()),
                     textures: asset_textures,
                 };
-                let remaining = if asset.animation.is_none() {
-                    if let Some(collision_mesh) = collision {
-                        let geometry = BatchGeometry {
-                            triangles,
-                            collision: collision_mesh,
-                        };
-                        super::publish_texture_file(
-                            &source_dir.join("batch.json"),
-                            &serde_json::to_vec(&geometry)?,
-                        )?;
-                        batches.add_solid(
-                            &asset,
-                            &geometry,
-                            &instances,
-                            &mut result.ladders,
-                            &vmt_data,
-                        )?
-                    } else if !asset.solid && (!skip_collision || asset.render_alpha.is_none()) {
-                        batches
-                            .nonsolid_textures
-                            .extend(asset.textures.iter().cloned());
-                        batches.nonsolid.add(&triangles, &instances, &vmt_data);
-                        Vec::new()
-                    } else {
-                        instances.iter().collect()
-                    }
+                let remaining = if let Some(recipe) = collision {
+                    let geometry = BatchGeometry {
+                        triangles,
+                        collision: recipe,
+                    };
+                    super::publish_texture_file(
+                        &source_dir.join("batch.json"),
+                        &serde_json::to_vec(&geometry)?,
+                    )?;
+                    batches.add_solid(
+                        &asset,
+                        geometry,
+                        &instances,
+                        &mut result.ladders,
+                        &vmt_data,
+                    )?
+                } else if asset.animation.is_none()
+                    && (!skip_collision || asset.render_alpha.is_none())
+                {
+                    batches
+                        .nonsolid_textures
+                        .extend(asset.textures.iter().cloned());
+                    batches.nonsolid.add(&triangles, &instances, &vmt_data);
+                    Vec::new()
                 } else {
                     instances.iter().collect()
                 };
@@ -1404,15 +1441,18 @@ fn add_batch(
     root: &Path,
     cap: NonZeroUsize,
 ) -> Result<()> {
-    if let Some(materials) = partition.write(&root.join(source), root, path, stem, surface, cap)? {
+    let collision_only = partition.collision_only();
+    if let Some((materials, solid)) =
+        partition.write(&root.join(source), root, path, stem, surface, cap)?
+    {
         let model = format!("models/garryscape/{path}/{stem}.mdl");
-        let solid = surface != "none";
         result.placements.push(Instance {
             model: model.clone(),
             position: [0.; 3],
             yaw: 0,
             slope: [0.; 2],
             solid,
+            collision_only,
             passable_to_players: passable,
             ladder: None,
             render_alpha,
@@ -1488,9 +1528,10 @@ fn add_asset(
             position: instance.position,
             yaw: instance.yaw,
             slope: instance.slope,
-            solid: asset.solid,
-            passable_to_players: asset.solid && instance.passable_to_players,
-            ladder: instance.ladder,
+            solid: false,
+            collision_only: false,
+            passable_to_players: false,
+            ladder: None,
             render_alpha: asset.render_alpha,
         });
     }

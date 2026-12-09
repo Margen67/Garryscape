@@ -97,6 +97,7 @@ class Placement(TypedDict):
     yaw: float
     slope: NotRequired[tuple[float, float]]
     renderAlpha: NotRequired[int]
+    collisionOnly: NotRequired[bool]
 
 
 class TerrainModel(TypedDict):
@@ -356,6 +357,8 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
     scenery = data["scenery"]
     sources = {entry["model"]: root / entry["source"] for entry in scenery["models"]}
     for placement in scenery["placements"]:
+        if placement.get("collisionOnly"):
+            continue
         model = placement["model"]
         place(
             sources[model],

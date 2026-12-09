@@ -12,14 +12,14 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use core::num::NonZeroUsize;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
 /// Shape used to generate baked scenery collision.
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CollisionComplexity {
     /// Choose a box or single convex hull from the model geometry.
@@ -44,7 +44,7 @@ pub(crate) enum CollisionComplexity {
 }
 
 /// Longitudinal direction for a coarse collision profile in model space.
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ProfileAxis {
     /// Eastward along local X.
@@ -61,7 +61,7 @@ pub(crate) enum ProfileAxis {
 }
 
 /// Dimensions and subdivisions of a coarse collision profile.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CollisionProfile {
     /// Direction in which to subdivide the input mesh.

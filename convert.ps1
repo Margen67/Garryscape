@@ -167,6 +167,7 @@ try {
     )
     if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
     if ($SkipCollision) { $converterArgs += '--skip-collision' }
+    if ($PreviewModel) { $converterArgs += @('--preview-model', $PreviewModel) }
     if ($Rebuild) { $converterArgs += '--rebuild' }
     $namespaceOutput = Join-Path $Output $Name
     [void][IO.Directory]::CreateDirectory($namespaceOutput)

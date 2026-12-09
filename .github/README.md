@@ -171,9 +171,11 @@ For XTEA-encrypted landscapes, the converter looks for the 2009Scape server’s
 location or for an [OpenRS2 per-cache JSON export](https://archive.openrs2.org/api).
 Plaintext landscapes need no key file. Missing or mismatched keys
 are reported with the region and JS5 group ID.
-Non-blocking instances are spawned without collision. Small, thick blocking
-models use a baked convex hull around the source geometry. Larger or thin
-pieces keep the inexpensive box proxy.
+The region exporter groups scenery before baking collision into regional models.
+Collision batches preserve physics surfaces and player passability and merge
+adjacent boxes where their combined volume is rectangular. Animated scenery keeps
+its own visible model and uses regional collision. Terrain has its own physics
+models. Only scenery selected with `-PreviewModel` gets standalone collision.
 
 Set `garryscape_preview_model` to a model ID or its full installed path before
 loading `garryscape` to inspect it by itself. The camera starts in noclip facing

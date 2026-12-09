@@ -20,6 +20,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field position number[]
 ---@field yaw number
 ---@field slope? number[]
+---@field collisionOnly? boolean
 ---@field passableToPlayers? boolean
 ---@field ladder? number[]
 ---@field solid boolean
@@ -306,7 +307,11 @@ local function spawnTerrain()
                     ent:Spawn();
                     ent:DrawShadow(false);
                     if entry.passableToPlayers then ent:SetCollisionGroup(COLLISION_GROUP_PASSABLE_DOOR); end
-                    applyPaneAlpha(ent, entry.renderAlpha);
+                    if entry.collisionOnly then
+                        ent:SetRenderMode(RENDERMODE_NONE);
+                    else
+                        applyPaneAlpha(ent, entry.renderAlpha);
+                    end
                     if entry.ladder then ladders[#ladders + 1] = {ent = ent, heights = entry.ladder}; end
                 end
             else

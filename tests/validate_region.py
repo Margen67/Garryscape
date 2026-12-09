@@ -434,9 +434,10 @@ def validate(root: str | Path) -> None:
     solid_batches: list[tuple[Path, Path]] = []
     for placement in scenery["placements"]:
         model = scenery_models[placement["model"]]
-        assert placement["solid"] == model["solid"]
         path = Path(model["model"])
         if path.parent.as_posix() == model_root:
+            assert placement["solid"] == model["solid"]
+            assert not placement.get("collisionOnly") or placement["solid"]
             assert placement["position"] == [0, 0, 0]
             assert placement["yaw"] == 0
             assert placement["slope"] == [0, 0]
@@ -447,6 +448,9 @@ def validate(root: str | Path) -> None:
                 kind = "passable" if placement["passableToPlayers"] else "solid"
                 assert path.name.startswith(f"{kind}_{model['surfaceProp']}_")
                 solid_batches.append((namespace_root / model["source"], path))
+        else:
+            assert not placement["solid"]
+            assert not placement.get("collisionOnly")
     placed_models = {placement["model"] for placement in scenery["placements"]}
     for model in scenery_models.values():
         path = Path(model["model"])
@@ -458,6 +462,8 @@ def validate(root: str | Path) -> None:
         source = namespace_root / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
+        if not batched and model["solid"]:
+            assert "-preview-" in source.name
         catalog_file = model.get("materialCatalog")
         catalog = (
             cast("dict[str, str]", json.loads((namespace_root / catalog_file).read_text()))
@@ -473,7 +479,7 @@ def validate(root: str | Path) -> None:
                 if material_file.is_file()
                 else catalog[material_file.stem]
             )
-            if model["solid"]:
+            if model["surfaceProp"] != "none":
                 assert f'"$surfaceprop" "{model["surfaceProp"]}"' in material
             else:
                 assert '"$surfaceprop"' not in material
@@ -602,10 +608,10 @@ def validate(root: str | Path) -> None:
             }
             for model in scenery_models.values():
                 path = Path(model["model"])
-                if path.parent.name.isdecimal() and model["model"] in placed_models:
+                if path.parent.name.isdecimal() and model["solid"]:
                     key = int(path.parent.name), model["surfaceProp"]
-                    if key in hull_counts:
-                        phy = namespace_root / path.with_suffix(".phy")
+                    phy = namespace_root / path.with_suffix(".phy")
+                    if key in hull_counts and phy.is_file():
                         assert len(compiled_hulls(phy.read_bytes())) == hull_counts[key], key
         native_sequences = {
             (int(path.parent.name), model.get("animation"))
@@ -622,7 +628,8 @@ def validate(root: str | Path) -> None:
         solid_materials = {
             (int(path.parent.name), model["surfaceProp"])
             for model in scenery_models.values()
-            if model["solid"] and (path := Path(model["model"])).parent.name.isdecimal()
+            if model["surfaceProp"] != "none"
+            and (path := Path(model["model"])).parent.name.isdecimal()
         }
         assert (3453, "wood") in solid_materials
         for surface, model_ids in split_surfaces.items():
