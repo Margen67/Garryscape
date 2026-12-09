@@ -29,7 +29,7 @@ t=out/ns/'materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 (t/'123.vtf').write_text('texture')
 model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
 entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
-manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1}
+manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1, 'materialIds':[0]}
 if os.environ.get('TEST_SCENERY'):
     assets=[]
     for model_id in (10,20):
@@ -38,8 +38,16 @@ if os.environ.get('TEST_SCENERY'):
         model=f'models/garryscape/{ns}/models/{model_id}/wood.mdl'
         qc=folder/'model.qc'
         if not qc.exists():qc.write_text(f'$modelname "{model.removeprefix("models/")}"\\n')
+        vmt=f'materials/models/garryscape/{ns}/models/{model_id}/0.vmt'
+        catalog=f'materialsrc/scenery/{model_id}.json'
+        values=out/ns/catalog;values.parent.mkdir(parents=True,exist_ok=True)
+        values.write_text(json.dumps({'0':'fixture material'}))
+        if model_id==10:
+            used=out/ns/vmt;used.parent.mkdir(parents=True,exist_ok=True)
+            used.write_text('fixture material')
         assets.append({'model':model, 'surfaceProp':'wood', 'solid':True,
-                       'source':source, 'textures':[], 'materials':[]})
+                       'source':source, 'textures':[],
+                       'materials':[vmt], 'materialCatalog':catalog})
     manifest['scenery']={'models':assets, 'placements':[{'model':assets[0]['model']}]}
 (b/'manifest.json').write_text(json.dumps(manifest))
 (b/'complete.json').write_text('fingerprint')
@@ -299,10 +307,13 @@ exit $LASTEXITCODE""",
         output = self.path / "relative output/2009scape"
         self.assertTrue((self.addon / models / "10/wood.mdl").is_file())
         self.assertFalse((output / models / "20/wood.mdl").exists())
+        preview_vmt = Path("materials") / models / "20/0.vmt"
+        self.assertFalse((output / preview_vmt).exists())
         r = self.run_script("-PreviewModel", "20")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.counter.read_text().count("compile"), 3)
         self.assertTrue((self.addon / models / "20/wood.mdl").is_file())
+        self.assertEqual((self.addon / preview_vmt).read_text(), "fixture material")
 
     def test_region_required(self) -> None:
         """Reject conversion without both region coordinates."""

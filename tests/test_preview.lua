@@ -3,6 +3,7 @@
 -- The test injects dynamic engine mocks under their original API names.
 ---@diagnostic disable: no-unknown
 local script = "addons/garryscape/lua/autorun/server/garryscape_preview.lua";
+net = {Receive = function() end};
 local hooks, timers, map, config, entities, errors, validModel;
 ---@param x number
 ---@param y number
@@ -101,6 +102,7 @@ file = {
 };
 
 util = {
+    AddNetworkString = function() end,
     JSONToTable = function(value)
         assert(value == "manifest");
         return config;
@@ -115,7 +117,8 @@ util = {
 ---@param value boolean
 ---@diagnostic disable-next-line: name-style-check
 function SetGlobalBool(key, value)
-    assert(key == "GarryscapeModelPreview" and type(value) == "boolean");
+    assert(key == "GarryscapeModelPreview" or key == "GarryscapeSceneryVisible");
+    assert(type(value) == "boolean");
 end
 MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
@@ -126,6 +129,7 @@ ents = {
             SetName = function(self, v) self.name = v; end,
             SetModel = function(self, v) self.model = v; end,
             SetPos = function(self, v) self.pos = v; end,
+            SetNW2Int = function() end,
             SetNW2Bool = function(self, k, v) self[k] = v; end,
             SetAngles = function(self, v) self.angles = v; end,
             SetKeyValue = function(self, k, v) self[k] = v; end,

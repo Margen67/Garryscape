@@ -14,7 +14,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::Path,
@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 49;
+pub(crate) const OUTPUT_SCHEMA: u64 = 50;
 
 /// Publish a complete image so previews never read a partially written shared texture.
 fn publish_texture_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -165,7 +165,9 @@ pub(crate) fn write(
         fs::write(source_images.join("_water_noise.vtf"), water::texture()?)?;
     }
     let props = collision::surface_props(baked)?;
+    let material_ids: BTreeSet<_> = baked.triangles.iter().map(|face| face.material).collect();
     let textures = write_native_materials(
+        &material_ids,
         baked,
         &materials,
         &source_images,
@@ -192,7 +194,7 @@ pub(crate) fn write(
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema":OUTPUT_SCHEMA,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"textureCount":textures.len(),"sourceTextures":textures.keys().collect::<Vec<_>>(),"textureChecksums":textures,"collision":models.iter().any(collision::TerrainModel::is_solid),
-            "maxTriangles":max_triangles.get(),"materialCount":baked.materials.len(),"materials":baked.materials,
+            "maxTriangles":max_triangles.get(),"materialCount":baked.materials.len(),"materialIds":material_ids,"materials":baked.materials,
             "underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
@@ -278,7 +280,12 @@ fn format_vmt(source: &str) -> String {
     clippy::float_arithmetic,
     reason = "convert water UV and view distance to native units"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "native material paths and render bindings are explicit"
+)]
 fn write_native_materials(
+    material_ids: &BTreeSet<usize>,
     baked: &RegionMesh,
     materials: &Path,
     source_images: &Path,
@@ -289,6 +296,9 @@ fn write_native_materials(
 ) -> Result<BTreeMap<String, u32>> {
     let mut textures = BTreeMap::new();
     for (index, (surface, prop)) in baked.materials.iter().zip(props).enumerate() {
+        if !material_ids.contains(&index) {
+            continue;
+        }
         let image = baked.images.get(&surface.texture);
         let texture = if image.is_some() {
             surface.texture.to_string()

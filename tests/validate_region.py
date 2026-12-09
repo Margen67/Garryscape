@@ -9,6 +9,7 @@ import struct
 import sys
 import zlib
 from pathlib import Path
+from typing import cast
 
 Point = tuple[float, float, float]
 Face = tuple[int, int, int]
@@ -380,7 +381,8 @@ def validate(root: str | Path) -> None:
         name: validate_vtf(textures / f"{name}.vtf") for name in manifest["sourceTextures"]
     }
     assert len(source_textures) == manifest["textureCount"]
-    for index, surface in enumerate(manifest["materials"]):
+    for index in manifest["materialIds"]:
+        surface = manifest["materials"][index]
         vmt = (materials / f"{index}.vmt").read_text()
         if surface["water"]:
             assert vmt.startswith('"screenspace_general_8tex"\n')
@@ -456,8 +458,21 @@ def validate(root: str | Path) -> None:
         source = namespace_root / model["source"]
         assert (source / "model.qc").is_file()
         assert (source / "collision.dmx").is_file() == model["solid"]
+        catalog_file = model.get("materialCatalog")
+        catalog = (
+            cast("dict[str, str]", json.loads((namespace_root / catalog_file).read_text()))
+            if catalog_file
+            else {}
+        )
         for material_path in model["materials"]:
-            material = (namespace_root / material_path).read_text()
+            material_file = namespace_root / material_path
+            if model["model"] in placed_models:
+                assert material_file.is_file()
+            material = (
+                material_file.read_text()
+                if material_file.is_file()
+                else catalog[material_file.stem]
+            )
             if model["solid"]:
                 assert f'"$surfaceprop" "{model["surfaceProp"]}"' in material
             else:
@@ -475,14 +490,25 @@ def validate(root: str | Path) -> None:
         if model.get("animation") is not None:
             qc = (source / "model.qc").read_text()
             assert str(model["animation"]).isdigit()
-            assert "AE_CL_BODYGROUP_SET_VALUE" in qc
-            expected_native_poses = {1017: 9, 1726: 16, 477: 32, 9642: 32}
-            if (expected := expected_native_poses.get(model["animation"])) is not None:
-                assert qc.count("AE_CL_BODYGROUP_SET_VALUE") == expected, source
-            sequence = re.search(r'^\$sequence idle "(pose_\d+\.dmx)"', qc, re.MULTILINE)
-            assert sequence
-            assert (source / sequence[1]).is_file()
-            assert "fps 50 numframes " in qc
+            if (source / "animation.dmx").is_file():
+                animation = (source / "animation.dmx").read_text()
+                assert '"animationList" "element"' in animation
+                assert "blockname idle" in qc
+                assert not list(source.glob("pose_*.dmx"))
+                if compiled and model["model"] in placed_models:
+                    duration = re.search(r'"durationTime" "int" "(\d+)"', animation)
+                    assert duration
+                    frames = int(duration[1]) // 200 + 1
+                    assert f"({frames} frames)" in (source / "compile.log").read_text()
+            else:
+                assert "AE_CL_BODYGROUP_SET_VALUE" in qc
+                expected_native_poses = {1017: 9, 1726: 16, 477: 32, 9642: 32}
+                if (expected := expected_native_poses.get(model["animation"])) is not None:
+                    assert qc.count("AE_CL_BODYGROUP_SET_VALUE") == expected, source
+                sequence = re.search(r'^\$sequence idle "(pose_\d+\.dmx)"', qc, re.MULTILINE)
+                assert sequence
+                assert (source / sequence[1]).is_file()
+                assert "fps 50 numframes " in qc
         if compiled and model["model"] in placed_models:
             model_path = namespace_root / path
             assert model_path.is_file()

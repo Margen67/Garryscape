@@ -284,6 +284,10 @@ fn run() -> Result<()> {
     clippy::too_many_lines,
     reason = "validate all reusable output paths together"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "validate all reusable output paths together"
+)]
 fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) -> Result<bool> {
     let Ok(launcher) = fs::read(build.join("open_in_blender.py")) else {
         return Ok(false);
@@ -337,7 +341,17 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
     };
     let material_directory =
         namespace_root.join(format!("materials/models/garryscape/{name}/regions/{id}"));
-    for (index, material) in materials.iter().enumerate() {
+    let Some(material_ids) = manifest
+        .get("materialIds")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    for material_id in material_ids {
+        let index = usize::try_from(material_id.as_u64().context("Invalid material ID")?)?;
+        let Some(material) = materials.get(index) else {
+            return Ok(false);
+        };
         if !material_directory.join(format!("{index}.vmt")).is_file()
             || (material.get("water").and_then(serde_json::Value::as_bool) == Some(true)
                 && !material_directory
@@ -378,6 +392,14 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
         return Ok(false);
     }
     for model in models.iter().chain(scenery_models) {
+        if let Some(catalog) = model
+            .get("materialCatalog")
+            .and_then(serde_json::Value::as_str)
+        {
+            if !namespace_root.join(catalog).is_file() {
+                return Ok(false);
+            }
+        }
         let prop = model
             .get("surfaceProp")
             .and_then(serde_json::Value::as_str)

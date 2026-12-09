@@ -272,7 +272,7 @@ def load_parts(
         raise RuntimeError(message)
     folder = root / "materials" / materials_dir[1]
     bodies = re.findall(r'^\$body \S+ "([^"]+\.dmx)"', qc, re.MULTILINE)
-    turn = Matrix.Rotation(pi / 2, 4, "Z")
+    turn = Matrix.Identity(4) if bodies == ["animation.dmx"] else Matrix.Rotation(pi / 2, 4, "Z")
     if not bodies:
         pose = re.search(r'^studio "([^"]+\.dmx)"', qc, re.MULTILINE)
         if pose is None:

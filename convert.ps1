@@ -223,6 +223,21 @@ try {
         foreach ($asset in $previewAssets) { [void]$placed.Add($asset.model) }
         $installedScenery = @($manifest.scenery.models | Where-Object { $placed.Contains($_.model) })
     }
+    foreach ($asset in $previewAssets) {
+        if (!$asset.materialCatalog) { continue }
+        $catalogPath = Join-Path $namespaceOutput $asset.materialCatalog
+        $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json -AsHashtable
+        foreach ($relativePath in $asset.materials) {
+            $vmt = Join-Path $namespaceOutput $relativePath
+            $materialId = [IO.Path]::GetFileNameWithoutExtension($vmt)
+            $definition = $catalog[$materialId]
+            if (!$definition) { throw "Missing preview material definition: $relativePath" }
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($vmt))
+            if (![IO.File]::Exists($vmt) -or [IO.File]::ReadAllText($vmt) -cne $definition) {
+                [IO.File]::WriteAllText($vmt, $definition)
+            }
+        }
+    }
     $models = @($manifest.models) + $installedScenery
     $shaderFiles = @()
     if ($manifest.waterBounds) {
@@ -418,8 +433,8 @@ try {
                 Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
             }
         }
-        if (!$manifest.materialCount) { throw "No VMTs were generated for region $id." }
-        for ($index = 0; $index -lt $manifest.materialCount; $index++) {
+        if (!$manifest.materialIds.Count) { throw "No VMTs were generated for region $id." }
+        foreach ($index in $manifest.materialIds) {
             $vmt = "$materials/$index.vmt"
             Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
             $surface = if ($manifest.materials) { $manifest.materials[$index] }
@@ -455,6 +470,12 @@ try {
         $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
         if ($PreviewModel) { $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
+        if ($manifest.scenery -and $manifest.scenery.modelLabels) {
+            $labelFile = Join-Path $staged 'data/garryscape/model_labels.json'
+            $labelJson = ConvertTo-Json -InputObject $manifest.scenery.modelLabels -Depth 4 -Compress
+            [IO.File]::WriteAllText($labelFile, $labelJson)
+            $manifest.scenery.PSObject.Properties.Remove('modelLabels')
+        }
         [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {

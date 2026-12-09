@@ -214,6 +214,15 @@ The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately and selects the HD tan, black, or disabled skybox. Right-clicking either prints its model path to the
 client console.
 
+Under **Utilities → Garryscape → Settings**, **Show model IDs** draws nearby
+cache model IDs in the world, including the original placements of batched scenery.
+
+The converter writes VMTs for placed models and batches. Standalone previews
+materialize their VMTs from the shared scenery material catalog on demand.
+Compatible cache animations use one DMX containing the skin and its pose tracks.
+Animations with changing materials, visibility or geometry that cannot be skinned
+faithfully retain their cache pose switches.
+
 ### Blender preview
 
 Install [Blender Source Tools++](https://ficool2.github.io/HammerPlusPlus-Website/tools.html)

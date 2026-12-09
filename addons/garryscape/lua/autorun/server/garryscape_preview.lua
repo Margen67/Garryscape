@@ -40,6 +40,33 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
 local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
+util.AddNetworkString("Garryscape.ModelLabels");
+---@type table<Player, number>
+local labelRequests = setmetatable({}, {__mode = "k"});
+---@type string?
+local compressedLabels;
+net.Receive("Garryscape.ModelLabels", function(messageBits, ply)
+    if messageBits ~= 0 then return; end
+    local now = CurTime();
+    if now < (labelRequests[ply] or 0) then return; end
+    labelRequests[ply] = now + 2;
+    if not compressedLabels then
+        local labels = file.Read("data/garryscape/model_labels.json", "GAME") or "[]";
+        compressedLabels = util.Compress(labels);
+    end
+    if not compressedLabels then return; end
+    local size = #compressedLabels;
+    for offset = 1, size, 60000 do
+        local last = math.min(offset + 59999, size);
+        local chunk = compressedLabels:sub(offset, last);
+        net.Start("Garryscape.ModelLabels");
+        net.WriteBool(last == size);
+        net.WriteVector(origin);
+        net.WriteUInt(#chunk, 16);
+        net.WriteData(chunk, #chunk);
+        net.Send(ply);
+    end
+end);
 if config then
     local bounds = config.sourceBounds;
     if type(bounds) == "table" and type(bounds[2]) == "table" then
@@ -96,10 +123,12 @@ local function spawnWater(volumes)
     -- The cache mesh supplies the visible surface. Waterleveler accepts up to 32 hulls per group.
     local index = 1;
     while index <= #volumes do
+        ---@type Vector[][]
         local hulls = {};
         local level = volumes[index].surface[1][3];
         while index <= #volumes and #hulls < 32 and volumes[index].surface[1][3] == level do
             local volume = volumes[index];
+            ---@type Vector[]
             local hull = {};
             for _, vertex in ipairs(volume.surface) do
                 local east, north = origin.x + vertex[1], origin.y + vertex[2];
@@ -140,6 +169,7 @@ local function spawnSingleModel(assets, selection)
             ent:SetModel(path);
             ent:SetPos(origin);
             ent:SetNW2Bool("GarryscapeScenery", true);
+            ent:SetNW2Int("GarryscapeModelId", tonumber(path:match("/models/(%d+)/")) or -1);
             ent:SetKeyValue("solid", entry.solid and "6" or "0");
             ent:SetKeyValue("DefaultAnim", "idle");
             ent:Spawn();
@@ -232,6 +262,7 @@ local function spawnTerrain()
     if selection == "" then selection = config.previewModel or ""; end
     local previewing = selection ~= "" and selection ~= "region";
     SetGlobalBool("GarryscapeModelPreview", previewing);
+    SetGlobalBool("GarryscapeSceneryVisible", not previewing and spawnScenery:GetBool());
     if previewing then
         spawnSingleModel(config.scenery and config.scenery.models or {}, selection);
         return;

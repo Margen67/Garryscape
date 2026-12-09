@@ -56,6 +56,9 @@ struct Asset {
     animation: Option<u16>,
     /// Material paths relative to the namespace output root.
     materials: Vec<String>,
+    /// Source catalog used to materialize standalone VMTs on demand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material_catalog: Option<String>,
     /// Texture file stems used by this model.
     textures: BTreeSet<String>,
 }
@@ -107,12 +110,11 @@ impl Batches {
         geometry: &BatchGeometry,
         instances: &'placement [Placement],
         ladders: &mut Vec<Ladder>,
-        root: &Path,
+        materials: &[String],
     ) -> Result<Vec<&'placement Placement>> {
-        let materials = material_contents(root, asset)?;
         let triangles = &geometry.triangles;
         let collision = &geometry.collision;
-        if collision.pieces == 0 || !Batch::default().fits_materials(&materials) {
+        if collision.pieces == 0 || !Batch::default().fits_materials(materials) {
             return Ok(instances.iter().collect());
         }
         for place in instances {
@@ -136,25 +138,60 @@ impl Batches {
                 .or_default();
             if batches
                 .last()
-                .is_none_or(|batch| !batch.fits_materials(&materials))
+                .is_none_or(|batch| !batch.fits_materials(materials))
             {
                 batches.push(Batch::default());
             }
             batches
                 .last_mut()
                 .context("Missing solid scenery batch")?
-                .add_solid(triangles, place, &materials, &asset.textures, collision);
+                .add_solid(triangles, place, materials, &asset.textures, collision);
         }
         Ok(Vec::new())
     }
 }
 
-/// Load material definitions already shared with the standalone model.
-fn material_contents(root: &Path, asset: &Asset) -> io::Result<Vec<String>> {
+/// The numbered Source material definitions for one cache model.
+#[rustc_unchecked_type_alias]
+type MaterialCatalog = BTreeMap<usize, String>;
+
+/// Read deferred definitions, adopting previously named VMTs on the first rebuild.
+fn read_material_catalog(path: &Path, directory: &Path) -> Result<MaterialCatalog> {
+    match fs::read(path) {
+        Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut catalog = MaterialCatalog::new();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(catalog);
+    };
+    for entry in entries {
+        let file = entry?.path();
+        if let Some(index) = file
+            .file_stem()
+            .and_then(|name| name.to_str()?.parse::<usize>().ok())
+            .filter(|_| file.extension().is_some_and(|extension| extension == "vmt"))
+        {
+            let _prior = catalog.insert(index, fs::read_to_string(file)?);
+        }
+    }
+    Ok(catalog)
+}
+
+/// Look up the definitions referred to by a standalone variant's DMX.
+fn material_contents(catalog: &MaterialCatalog, asset: &Asset) -> Option<Vec<String>> {
     asset
         .materials
         .iter()
-        .map(|material| fs::read_to_string(root.join(material)))
+        .map(|material| {
+            let index = Path::new(material)
+                .file_stem()?
+                .to_str()?
+                .parse::<usize>()
+                .ok()?;
+            catalog.get(&index).cloned()
+        })
         .collect()
 }
 
@@ -211,6 +248,9 @@ pub(crate) struct Export {
     #[serde(rename = "modelIds")]
     /// All referenced cache model IDs.
     model_ids: BTreeSet<u16>,
+    /// Native model ID and position for each scenery placement, including batched props.
+    #[serde(rename = "modelLabels")]
+    model_labels: Vec<(u16, [f32; 3])>,
 }
 
 /// A shared palette retains the distinct HSL face colors without per-face VMTs.
@@ -752,6 +792,39 @@ fn merge_pose_materials(
     }
 }
 
+/// Compact render material indices and discard bindings with no emitted faces.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "face indices are created from these bindings"
+)]
+fn used_render_materials(
+    triangles: &mut [Triangle],
+    frames: &mut [(u16, Vec<Triangle>)],
+    bindings: Vec<Binding>,
+    colors: Vec<Vec<u16>>,
+) -> (Vec<Binding>, Vec<Vec<u16>>) {
+    let mut render = if frames.is_empty() {
+        triangles.iter_mut().collect::<Vec<_>>()
+    } else {
+        frames.iter_mut().flat_map(|frame| &mut frame.1).collect()
+    };
+    let used: BTreeSet<_> = render.iter().map(|face| face.material).collect();
+    let mut indices = vec![0; bindings.len()];
+    let mut kept_bindings = Vec::new();
+    let mut kept_colors = Vec::new();
+    for (index, (binding, face_colors)) in bindings.into_iter().zip(colors).enumerate() {
+        if used.contains(&index) {
+            indices[index] = kept_bindings.len();
+            kept_bindings.push(binding);
+            kept_colors.push(face_colors);
+        }
+    }
+    for face in &mut render {
+        face.material = indices[face.material];
+    }
+    (kept_bindings, kept_colors)
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -790,7 +863,12 @@ pub(crate) fn write(
     library_lock.lock()?;
     let mut decoder = None;
     let mut groups = BTreeMap::new();
+    let mut model_labels = Vec::new();
+    let mut visited_labels = BTreeSet::new();
     for mut placement in placements {
+        if visited_labels.insert((placement.model, placement.position.map(f32::to_bits))) {
+            model_labels.push((placement.model, placement.position));
+        }
         if skip_collision {
             placement.solid = false;
             placement.ladder = None;
@@ -812,6 +890,7 @@ pub(crate) fn write(
     }
     let mut result = Export {
         cache: cache_key.clone(),
+        model_labels,
         ..Export::default()
     };
     let mut unavailable = BTreeSet::new();
@@ -824,20 +903,17 @@ pub(crate) fn write(
         let path = format!("{namespace}/models/{model_id}");
         let material_root = format!("materials/models/garryscape/{path}");
         let materials = root.join(&material_root);
-        fs::create_dir_all(&materials)?;
-        let mut material_ids = BTreeMap::new();
-        let mut next_material = 0_usize;
-        for entry in fs::read_dir(&materials)? {
-            let file = entry?.path();
-            if let Some(index) = file
-                .file_stem()
-                .and_then(|name| name.to_str()?.parse::<usize>().ok())
-                .filter(|_| file.extension().is_some_and(|extension| extension == "vmt"))
-            {
-                next_material = next_material.max(index.saturating_add(1));
-                let _previous = material_ids.insert(fs::read_to_string(file)?, index);
-            }
-        }
+        let catalog_path = format!("materialsrc/scenery/{model_id}.json");
+        let catalog_file = root.join(&catalog_path);
+        let mut catalog = read_material_catalog(&catalog_file, &materials)?;
+        let mut material_ids: BTreeMap<_, _> = catalog
+            .iter()
+            .map(|(&id, text)| (text.clone(), id))
+            .collect();
+        let mut next_material = catalog
+            .last_key_value()
+            .map_or(0, |(&id, _)| id.saturating_add(1));
+        let catalog_size = catalog.len();
         for ((variant, solid), instances) in variants {
             let parts: &[Part] = if config.separate_textures.is_some() {
                 &[Part::Textures(false), Part::Textures(true)]
@@ -864,9 +940,12 @@ pub(crate) fn write(
                 let source = format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
-                if let Some(asset) =
-                    read_asset(&metadata, &source_dir, root, &images)?.filter(|asset| asset.solid)
-                {
+                let cached = read_asset(&metadata, &source_dir, &images)?
+                    .filter(|asset| asset.solid)
+                    .and_then(|asset| {
+                        material_contents(&catalog, &asset).map(|data| (asset, data))
+                    });
+                if let Some((asset, vmt_data)) = cached {
                     let batch_geometry = source_dir.join("batch.json");
                     let remaining = if asset.animation.is_none() && batch_geometry.is_file() {
                         let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
@@ -875,12 +954,12 @@ pub(crate) fn write(
                             &geometry,
                             &instances,
                             &mut result.ladders,
-                            root,
+                            &vmt_data,
                         )?
                     } else {
                         instances.iter().collect()
                     };
-                    add_asset(&mut result, asset, remaining);
+                    add_asset(&mut result, asset, remaining, &vmt_data, root)?;
                     continue;
                 }
                 if mesh_cache.is_none() {
@@ -969,6 +1048,7 @@ pub(crate) fn write(
                     (false, false) => format!("{variant_key:08x}"),
                 };
                 let mut asset_materials = Vec::new();
+                let mut vmt_data = Vec::new();
                 let mut asset_textures = BTreeSet::new();
                 fs::create_dir_all(&source_dir)?;
                 let mut names = Vec::new();
@@ -1015,7 +1095,9 @@ pub(crate) fn write(
                         scenery_caps::close(&mut frame.1, mode, palette);
                     }
                 }
-                for (binding, face_colors) in bindings.into_iter().zip(colors) {
+                let (render_bindings, render_colors) =
+                    used_render_materials(&mut triangles, &mut frames, bindings, colors);
+                for (binding, face_colors) in render_bindings.into_iter().zip(render_colors) {
                     let texture = binding.texture;
                     let luminous = matches!(
                         (model_id, texture),
@@ -1112,21 +1194,19 @@ pub(crate) fn write(
                     let material = super::format_vmt(&format!(
                         "\"{shader}\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture_name}\"\n{material_surface}{cutout}{color}{effects}}}\n"
                     ));
-                    let material_id = match material_ids.entry(material) {
+                    let material_id = match material_ids.entry(material.clone()) {
                         Entry::Occupied(entry) => *entry.get(),
                         Entry::Vacant(entry) => {
                             let identifier = next_material;
                             next_material = next_material.saturating_add(1);
-                            super::publish_texture_file(
-                                &materials.join(format!("{identifier}.vmt")),
-                                entry.key().as_bytes(),
-                            )?;
+                            let _prior = catalog.insert(identifier, material.clone());
                             let _binding = entry.insert(identifier);
                             identifier
                         }
                     };
                     let name = material_id.to_string();
                     asset_materials.push(format!("{material_root}/{name}.vmt"));
+                    vmt_data.push(material);
                     names.push(name);
                 }
                 let unit = scale * 0.5 / 128.;
@@ -1213,6 +1293,7 @@ pub(crate) fn write(
                     source,
                     animation: variant.animation.filter(|_| !frames.is_empty()),
                     materials: asset_materials,
+                    material_catalog: Some(catalog_path.clone()),
                     textures: asset_textures,
                 };
                 let remaining = if asset.animation.is_none() {
@@ -1230,17 +1311,13 @@ pub(crate) fn write(
                             &geometry,
                             &instances,
                             &mut result.ladders,
-                            root,
+                            &vmt_data,
                         )?
                     } else if !asset.solid && (!skip_collision || asset.render_alpha.is_none()) {
                         batches
                             .nonsolid_textures
                             .extend(asset.textures.iter().cloned());
-                        batches.nonsolid.add(
-                            &triangles,
-                            &instances,
-                            &material_contents(root, &asset)?,
-                        );
+                        batches.nonsolid.add(&triangles, &instances, &vmt_data);
                         Vec::new()
                     } else {
                         instances.iter().collect()
@@ -1249,8 +1326,15 @@ pub(crate) fn write(
                     instances.iter().collect()
                 };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
-                add_asset(&mut result, asset, remaining);
+                add_asset(&mut result, asset, remaining, &vmt_data, root)?;
             }
+        }
+        if catalog.len() != catalog_size || (!catalog.is_empty() && !catalog_file.is_file()) {
+            let directory = catalog_file
+                .parent()
+                .context("Missing scenery material directory")?;
+            fs::create_dir_all(directory)?;
+            super::publish_texture_file(&catalog_file, &serde_json::to_vec(&catalog)?)?;
         }
     }
     let path = format!("{namespace}/regions/{region_id}");
@@ -1334,6 +1418,7 @@ fn add_batch(
             render_alpha,
         });
         result.materials.extend(materials.iter().cloned());
+        result.textures.extend(textures.iter().cloned());
         result.models.push(Asset {
             model,
             surface_prop: surface.to_owned(),
@@ -1342,6 +1427,7 @@ fn add_batch(
             source: source.to_owned(),
             animation: None,
             materials,
+            material_catalog: None,
             textures,
         });
     }
@@ -1349,16 +1435,15 @@ fn add_batch(
 }
 
 /// Check references before reusing an already exported scenery variant.
-fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Result<Option<Asset>> {
+fn read_asset(metadata: &Path, source: &Path, images: &Path) -> Result<Option<Asset>> {
     let Ok(data) = fs::read(metadata) else {
         return Ok(None);
     };
     let asset: Asset = serde_json::from_slice(&data)?;
-    if !asset.materials.iter().all(|path| game.join(path).is_file())
-        || !asset
-            .textures
-            .iter()
-            .all(|name| images.join(format!("{name}.vtf")).is_file())
+    if !asset
+        .textures
+        .iter()
+        .all(|name| images.join(format!("{name}.vtf")).is_file())
         || (asset.solid && !source.join("collision.dmx").is_file())
     {
         return Ok(None);
@@ -1378,11 +1463,25 @@ fn read_asset(metadata: &Path, source: &Path, game: &Path, images: &Path) -> Res
 }
 
 /// Add one shared model and its region-specific spawn positions to the manifest.
-fn add_asset<'placement>(
+fn add_asset(
     export: &mut Export,
     asset: Asset,
-    instances: impl IntoIterator<Item = &'placement Placement>,
-) {
+    instances: Vec<&Placement>,
+    definitions: &[String],
+    root: &Path,
+) -> Result<()> {
+    if !instances.is_empty() {
+        for (relative, definition) in asset.materials.iter().zip(definitions) {
+            let path = root.join(relative);
+            if fs::read_to_string(&path).as_deref().ok() != Some(definition) {
+                let directory = path.parent().context("Missing model material directory")?;
+                fs::create_dir_all(directory)?;
+                super::publish_texture_file(&path, definition.as_bytes())?;
+            }
+        }
+        export.materials.extend(asset.materials.iter().cloned());
+        export.textures.extend(asset.textures.iter().cloned());
+    }
     for instance in instances {
         export.placements.push(Instance {
             model: asset.model.clone(),
@@ -1395,7 +1494,6 @@ fn add_asset<'placement>(
             render_alpha: asset.render_alpha,
         });
     }
-    export.materials.extend(asset.materials.iter().cloned());
-    export.textures.extend(asset.textures.iter().cloned());
     export.models.push(asset);
+    Ok(())
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source model-1/keyvalues2 DMX, one mesh per input. Several QC bodies still
 //! compile into ONE MDL. This avoids `StudioMDL`'s fragile large-DMX mesh importer.
+mod skeletal;
+
 use crate::{
     region::{Triangle, Vertex},
     scenery::{CollisionComplexity, CollisionProfile, ProfileAxis},
@@ -143,7 +145,7 @@ pub(super) fn named_body(
         });
         faces.entry(triangle.material).or_default().push(indices);
     }
-    mesh_body(&vertices, &faces, number, names)
+    mesh_body(&vertices, &faces, number, names, None)
 }
 
 /// Write an indexed DMX mesh with all vertices bound to the root.
@@ -164,6 +166,7 @@ fn mesh_body(
     faces: &BTreeMap<usize, Vec<[usize; 3]>>,
     number: usize,
     names: &[String],
+    motion: Option<&skeletal::Motion>,
 ) -> String {
     let mut d = Dmx {
         text: "<!-- dmx encoding keyvalues2 1 format model 1 -->\n".into(),
@@ -172,20 +175,35 @@ fn mesh_body(
     d.begin("DmElement", 1, "root");
     d.reference("skeleton", 2);
     d.reference("model", 2);
+    if motion.is_some() {
+        d.reference("animationList", skeletal::Motion::LIST);
+    }
     d.end();
     d.begin("DmeModel", 2, "reference");
     d.reference("transform", 3);
     d.refs("children", &[1000, 5]);
-    d.refs("jointTransforms", &[1001, 6]);
+    let joints: Vec<_> = motion
+        .into_iter()
+        .flat_map(skeletal::Motion::joint_ids)
+        .collect();
+    let transform_ids: Vec<_> = [1001, 6]
+        .into_iter()
+        .chain(joints.iter().map(|id| id.saturating_add(1)))
+        .collect();
+    d.refs("jointTransforms", &transform_ids);
     d.refs("baseStates", &[4]);
     d.end();
     d.transform(3, "model_transform");
     d.begin("DmeTransformList", 4, "bind");
-    d.refs("transforms", &[1002, 8]);
+    let bind_ids: Vec<_> = [1002, 8]
+        .into_iter()
+        .chain(joints.iter().map(|id| id.saturating_add(2)))
+        .collect();
+    d.refs("transforms", &bind_ids);
     d.end();
     d.begin("DmeJoint", 1000, "terrain_root");
     d.reference("transform", 1001);
-    d.refs("children", &[]);
+    d.refs("children", &joints);
     d.end();
     d.transform(1001, "terrain_root");
     d.transform(1002, "terrain_root");
@@ -258,7 +276,11 @@ fn mesh_body(
     d.array(
         "jointIndices",
         "int",
-        iter::repeat_with(|| "0".into()).take(count),
+        (0..count).map(|index| {
+            motion
+                .map_or(0, |skin| skin.vertex_joint(index))
+                .to_string()
+        }),
     );
     d.end();
     for (material, indices) in faces {
@@ -280,6 +302,9 @@ fn mesh_body(
         d.begin("DmeMaterial", base.saturating_add(1), &name);
         d.field("mtlName", "string", &name);
         d.end();
+    }
+    if let Some(skin) = motion {
+        skin.write(&mut d);
     }
     d.text
 }
@@ -313,6 +338,7 @@ impl CollisionMesh {
                 &BTreeMap::from([(0, self.faces.clone())]),
                 0,
                 &[],
+                None,
             ),
         )?;
         Ok(())
@@ -944,6 +970,29 @@ fn write_scenery_animation(
         chunks == 1,
         "Animated scenery exceeds the triangle limit of {cap}"
     );
+    let animation_file = source.join("animation.dmx");
+    if let Some(document) = skeletal::encode(frames, names, looping) {
+        fs::write(&animation_file, document)?;
+        for entry in fs::read_dir(source)? {
+            let file = entry?;
+            let path = file.path();
+            if path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.starts_with("pose_"))
+                && path.extension().is_some_and(|extension| extension == "dmx")
+            {
+                super::remove_generated_file(&file.path())?;
+            }
+        }
+        let repeat = if looping { "loop " } else { "" };
+        writeln!(
+            qc,
+            "$body model \"animation.dmx\"\n$sequence idle \"animation.dmx\" {{ blockname idle rotate -90 fps 50 {repeat}ACT_IDLE 1 }}"
+        )?;
+        return Ok(());
+    }
+    super::remove_generated_file(&animation_file)?;
     qc.push_str("$bodygroup pose\n{\n");
     let mut events = String::new();
     let mut tick = 0_usize;
