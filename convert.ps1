@@ -458,16 +458,8 @@ try {
         [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {
-            $backupRoot = if ($IsWindows -and $env:TEMP) { Get-FullPath $env:TEMP }
-            else { [IO.Path]::GetTempPath() }
-            $backup = Join-Path $backupRoot "garryscape-previous-$([guid]::NewGuid())"
-            if ((Resolve-LinkedPath $backup).StartsWith($addonPrefix, $comparison)) {
-                throw 'The addon destination contains the temporary backup directory.'
-            }
-            Copy-Item -LiteralPath $Addon -Destination $backup -Recurse -Force
-            $previous = "$staged.previous"
+            $previous = Join-Path $parent "garryscape-previous-$([guid]::NewGuid())"
             [IO.Directory]::Move($Addon, $previous)
-            "Saved previous addon at $backup"
         }
         try {
             [IO.Directory]::Move($staged, $Addon)
@@ -476,7 +468,25 @@ try {
             if ($previous) { [IO.Directory]::Move($previous, $Addon) }
             throw
         }
-        if ($previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+        if ($previous) {
+            if ($IsWindows -and [Environment]::UserInteractive) {
+                try {
+                    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
+                        $previous,
+                        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+                        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin,
+                        [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException
+                    )
+                    'Moved the previous addon to the Recycle Bin.'
+                }
+                catch {
+                    Write-Warning "Could not recycle the previous addon. Backup retained at $previous."
+                }
+            }
+            else {
+                "Saved previous addon at $previous"
+            }
+        }
     }
     finally {
         if ([IO.Directory]::Exists($staged)) { Remove-Item -LiteralPath $staged -Recurse -Force }

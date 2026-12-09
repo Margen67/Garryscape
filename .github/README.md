@@ -145,8 +145,8 @@ In **Utilities → Garryscape → Settings**, **Water fog** controls the depth p
 Turn off **Custom water shader** to use the stock translucent material and
 disable the custom water animation and its depth pass.
 
-When replacing an existing addon, the installer saves the previous version in
-`%TEMP%` as `garryscape-previous-<guid>`.
+After a successful Windows install, the previous addon goes to the Recycle Bin.
+If recycling is unavailable, the backup stays next to the installed addon.
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
 Regions and Blender previews share VTFs by cache texture ID. The exporter validates
