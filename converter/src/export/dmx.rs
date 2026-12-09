@@ -14,7 +14,12 @@ use core::{
     iter,
     num::NonZeroUsize,
 };
-use std::{collections::BTreeMap, fs, hash::DefaultHasher, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    hash::DefaultHasher,
+    path::Path,
+};
 /// Lowest allowed triangle count per DMX body.
 pub(crate) const MIN_TRIANGLES: usize = 2400;
 /// Highest allowed and default triangle count per DMX body.
@@ -322,12 +327,30 @@ impl CollisionMesh {
     }
 }
 
-/// Use a single native hull in a batch only when position welding yields one component.
+/// Keep all of a standalone convex proxy's points in one compiler hull.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::min_ident_chars,
+    clippy::suboptimal_flops,
+    reason = "use nondegenerate bridges between welded components"
+)]
+fn triangle_area_squared([[ax, ay, az], [bx, by, bz], [cx, cy, cz]]: [[f32; 3]; 3]) -> f32 {
+    let [ux, uy, uz] = [bx - ax, by - ay, bz - az];
+    let [vx, vy, vz] = [cx - ax, cy - ay, cz - az];
+    [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+        .into_iter()
+        .map(|value| value * value)
+        .sum()
+}
+
+/// Position-weld geometry and bridge disconnected islands without adding points.
+/// `StudioMDL` convexifies each component, so the new faces only determine connectivity.
 #[allow(
     clippy::indexing_slicing,
     reason = "connectivity walks the mesh's own indices"
 )]
-fn connected_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
+fn batch_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
     let mut mesh = CollisionMesh {
         pieces: 1,
         ..CollisionMesh::default()
@@ -355,14 +378,53 @@ fn connected_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
         neighbors[third].push(first);
     }
     let mut visited = vec![false; mesh.vertices.len()];
-    let mut work = vec![0_usize];
-    while let Some(index) = work.pop() {
-        if !visited[index] {
-            visited[index] = true;
-            work.extend(neighbors[index].iter().copied());
+    let mut components = Vec::new();
+    let mut first_component = Vec::new();
+    for root in 0..mesh.vertices.len() {
+        if visited[root] {
+            continue;
+        }
+        components.push(root);
+        let mut work = vec![root];
+        while let Some(index) = work.pop() {
+            if !visited[index] {
+                visited[index] = true;
+                if root == 0 {
+                    first_component.push(index);
+                }
+                work.extend(neighbors[index].iter().copied());
+            }
         }
     }
-    visited.into_iter().all(|seen| seen).then_some(mesh)
+    if components.len() > 1 {
+        let area = |face: [usize; 3]| triangle_area_squared(face.map(|index| mesh.vertices[index]));
+        let first_indices: BTreeSet<_> = first_component.into_iter().collect();
+        let [first, second, third] = mesh
+            .faces
+            .iter()
+            .copied()
+            .filter(|face| first_indices.contains(&face[0]))
+            .filter(|face| area(*face) > 0.)
+            .max_by(|left, right| area(*left).total_cmp(&area(*right)))?;
+        for root in components.into_iter().skip(1) {
+            if root == first || root == second || root == third {
+                continue;
+            }
+            let candidates = [
+                [first, second, root],
+                [second, third, root],
+                [third, first, root],
+            ];
+            let bridge = candidates
+                .into_iter()
+                .max_by(|left, right| area(*left).total_cmp(&area(*right)))?;
+            if area(bridge) <= 0. {
+                return None;
+            }
+            mesh.faces.push(bridge);
+        }
+    }
+    Some(mesh)
 }
 
 /// Bake ground patches with one support vertex and overhead patches with a flat underside.
@@ -1209,7 +1271,7 @@ pub(super) fn write_scenery(
                 source.join("collision.dmx"),
                 named_body(collision_triangles, 0, &[], true),
             )?;
-            batch_collision = connected_hull(collision_triangles);
+            batch_collision = batch_hull(collision_triangles);
             None
         } else {
             let mut mins = [f32::INFINITY; 3];

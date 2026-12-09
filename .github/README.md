@@ -194,11 +194,12 @@ the hull count. The global DMX and PHY limits still apply.
 Region previews batch static scenery into shared compiled models. Collidable
 batches are grouped by surface property, player clipping, and location within
 the region. The collision model keeps independent convex hulls and stays within
-the per-model limits. Ladders, panes with entity-level opacity, and convex
-proxies that require StudioMDL to join disconnected geometry keep their own
-placements. Scenery with a cache animation sequence uses a separate model
-with native poses and timing compiled into its idle sequence. Single-model
-preview uses the original cache model IDs.
+the per-model limits. Panes with entity-level opacity share batches with the
+same opacity. Ladders keep their native climb entities when their models are
+batched. Animated scenery uses a separate model with native poses and timing
+compiled into its idle sequence. Single-model preview uses the original cache
+model IDs. Terrain, scenery, and single-model preview props disable dynamic
+shadow casting.
 
 The Garryscape Settings panel under Utilities controls terrain and object
 hover glow separately and selects the HD tan, black, or disabled skybox. Right-clicking either prints its model path to the

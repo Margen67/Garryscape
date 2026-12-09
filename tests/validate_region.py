@@ -483,7 +483,7 @@ def validate(root: str | Path) -> None:
         for source, path in solid_batches:
             qc = (source / "model.qc").read_text()
             expected = int(qc.split("$maxconvexpieces ")[1].split()[0])
-            assert 1 <= expected <= 64
+            assert 1 <= expected <= 320
             actual = len(compiled_hulls((namespace_root / path.with_suffix(".phy")).read_bytes()))
             assert actual == expected, (path, actual, expected)
     if region == "50_50":
@@ -511,24 +511,21 @@ def validate(root: str | Path) -> None:
             ]
             for point in landmarks:
                 assert any(math.dist(point, vertex) < 0.05 for vertex in batch_vertices), point
-        passable_models = {
-            int(path.parent.name)
-            for placement in scenery["placements"]
-            if placement.get("passableToPlayers")
-            and (path := Path(placement["model"])).parent.name.isdecimal()
-        }
-        assert {5187, 9504} <= passable_models
         assert any(path.name.startswith("passable_") for _, path in solid_batches)
         assert {25109, 36746}.isdisjoint(scenery["modelIds"])
         for placement in scenery["placements"]:
-            model_id = Path(placement["model"]).parent.name
-            if model_id in {"5187", "9504", "9476", "36451", "36477", "36502"}:
-                assert placement.get("passableToPlayers"), placement
-            if model_id in {"5187", "9504"}:
-                bottom, top = placement["ladder"]
-                native_height = 240 if model_id == "5187" else 120
-                assert math.isclose(bottom, 0)
-                assert math.isclose(top, scale * 0.5 * native_height, rel_tol=1e-6)
+            path = Path(placement["model"])
+            if path.parent.name.isdecimal():
+                assert scenery_models[placement["model"]].get("animation") is not None
+        ladders = scenery["ladders"]
+        assert len(ladders) == 10
+        for ladder in ladders:
+            bottom, top = ladder["heights"]
+            assert len(ladder["position"]) == 3
+            assert math.isclose(bottom, 0)
+            assert any(
+                math.isclose(top, scale * 0.5 * height, rel_tol=1e-6) for height in (120, 240)
+            )
         if compiled:
             hull_counts = {
                 (34358, "wood"): 2,

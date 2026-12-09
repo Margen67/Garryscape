@@ -78,6 +78,8 @@ struct SolidGroup {
     passable: bool,
     /// Region-space grid coordinates for visibility culling.
     cell: [i32; 2],
+    /// Entity alpha shared by panes in this batch.
+    render_alpha: Option<u8>,
 }
 
 #[derive(Default)]
@@ -104,6 +106,7 @@ impl Batches {
         asset: &Asset,
         geometry: &BatchGeometry,
         instances: &'placement [Placement],
+        ladders: &mut Vec<Ladder>,
         root: &Path,
         cap: NonZeroUsize,
     ) -> Result<Vec<&'placement Placement>> {
@@ -113,11 +116,13 @@ impl Batches {
         if collision.pieces == 0 || !Batch::default().fits(triangles, &materials, collision, cap) {
             return Ok(instances.iter().collect());
         }
-        let mut remaining = Vec::new();
         for place in instances {
-            if place.ladder.is_some() {
-                remaining.push(place);
-                continue;
+            if let Some(heights) = place.ladder {
+                ladders.push(Ladder {
+                    position: place.position,
+                    yaw: place.yaw,
+                    heights,
+                });
             }
             let [east, north, _] = place.position;
             let cell = [east, north].map(|coord| (coord / 512.).floor() as i32);
@@ -127,6 +132,7 @@ impl Batches {
                     surface: asset.surface_prop.clone(),
                     passable: place.passable_to_players,
                     cell,
+                    render_alpha: asset.render_alpha,
                 })
                 .or_default();
             if batches
@@ -140,7 +146,7 @@ impl Batches {
                 .context("Missing solid scenery batch")?
                 .add_solid(triangles, place, &materials, &asset.textures, collision);
         }
-        Ok(remaining)
+        Ok(Vec::new())
     }
 }
 
@@ -177,6 +183,17 @@ struct Instance {
     render_alpha: Option<u8>,
 }
 
+/// Native ladder origin and climb range for batched geometry.
+#[derive(Serialize)]
+struct Ladder {
+    /// Origin relative to the region.
+    position: [f32; 3],
+    /// Horizontal model direction.
+    yaw: i32,
+    /// Climb range relative to the origin.
+    heights: [f32; 2],
+}
+
 #[derive(Default, Serialize)]
 /// Compiled assets and placement information for a region.
 pub(crate) struct Export {
@@ -186,6 +203,8 @@ pub(crate) struct Export {
     models: Vec<Asset>,
     /// Scenery placements in the region.
     placements: Vec<Instance>,
+    /// Climb entities for scenery whose visual and collision geometry is batched.
+    ladders: Vec<Ladder>,
     /// Paths of Source materials required by the scene.
     materials: Vec<String>,
     /// Shared texture names or native texture replacements.
@@ -846,12 +865,16 @@ pub(crate) fn write(
                     read_asset(&metadata, &source_dir, root, &images)?.filter(|asset| asset.solid)
                 {
                     let batch_geometry = source_dir.join("batch.json");
-                    let remaining = if asset.render_alpha.is_none()
-                        && variant.animation.is_none()
-                        && batch_geometry.is_file()
-                    {
+                    let remaining = if asset.animation.is_none() && batch_geometry.is_file() {
                         let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
-                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                        batches.add_solid(
+                            &asset,
+                            &geometry,
+                            &instances,
+                            &mut result.ladders,
+                            root,
+                            max_triangles,
+                        )?
                     } else {
                         instances.iter().collect()
                     };
@@ -1189,7 +1212,7 @@ pub(crate) fn write(
                     materials: asset_materials,
                     textures: asset_textures,
                 };
-                let remaining = if variant.animation.is_none() && asset.render_alpha.is_none() {
+                let remaining = if asset.animation.is_none() {
                     if let Some(collision_mesh) = collision {
                         let geometry = BatchGeometry {
                             triangles,
@@ -1199,7 +1222,14 @@ pub(crate) fn write(
                             &source_dir.join("batch.json"),
                             &serde_json::to_vec(&geometry)?,
                         )?;
-                        batches.add_solid(&asset, &geometry, &instances, root, max_triangles)?
+                        batches.add_solid(
+                            &asset,
+                            &geometry,
+                            &instances,
+                            &mut result.ladders,
+                            root,
+                            max_triangles,
+                        )?
                     } else if !asset.solid {
                         batches
                             .nonsolid_textures
@@ -1236,6 +1266,7 @@ pub(crate) fn write(
             &format!("regions/{region_id}/source/nonsolid_{index}"),
             "none",
             false,
+            None,
             batches.nonsolid_textures.clone(),
             root,
             max_triangles,
@@ -1246,7 +1277,10 @@ pub(crate) fn write(
         let kind = if group.passable { "passable" } else { "solid" };
         let surface = &group.surface;
         for (index, partition) in partitions.into_iter().enumerate() {
-            let stem = format!("{kind}_{surface}_{east}_{north}_{index}");
+            let stem = group.render_alpha.map_or_else(
+                || format!("{kind}_{surface}_{east}_{north}_{index}"),
+                |alpha| format!("{kind}_{surface}_{east}_{north}_{index}_alpha{alpha}"),
+            );
             let textures = partition.textures().clone();
             add_batch(
                 &mut result,
@@ -1256,6 +1290,7 @@ pub(crate) fn write(
                 &format!("regions/{region_id}/source/{stem}"),
                 surface,
                 group.passable,
+                group.render_alpha,
                 textures,
                 root,
                 max_triangles,
@@ -1278,6 +1313,7 @@ fn add_batch(
     source: &str,
     surface: &str,
     passable: bool,
+    render_alpha: Option<u8>,
     textures: BTreeSet<String>,
     root: &Path,
     cap: NonZeroUsize,
@@ -1293,14 +1329,14 @@ fn add_batch(
             solid,
             passable_to_players: passable,
             ladder: None,
-            render_alpha: None,
+            render_alpha,
         });
         result.materials.extend(materials.iter().cloned());
         result.models.push(Asset {
             model,
             surface_prop: surface.to_owned(),
             solid,
-            render_alpha: None,
+            render_alpha,
             source: source.to_owned(),
             animation: None,
             materials,

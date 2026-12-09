@@ -118,7 +118,14 @@ impl Batch {
         mesh: &CollisionMesh,
         cap: NonZeroUsize,
     ) -> bool {
-        self.collision.pieces.saturating_add(mesh.pieces) <= 64
+        // A frame can already require the standalone panel budget. Keep ordinary
+        // batches small and let those frames share a cell without dropping hulls.
+        let limit = if self.collision.pieces.max(mesh.pieces) > 64 {
+            320
+        } else {
+            64
+        };
+        self.collision.pieces.saturating_add(mesh.pieces) <= limit
             && self
                 .collision
                 .vertices
