@@ -82,7 +82,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
   -Addon PATH       Compiled model and material destination
   -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
-  -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
+  -PreviewOnly      Export DMX, QC, materials and a Blender launcher without compiling or installing
   -SkipCollision    Export terrain and scenery without physics or movement volumes
   -Rebuild          Regenerate converted assets
 Only terrain is implemented. Region coordinates are required.
@@ -178,7 +178,7 @@ try {
     $region = "$Name/regions/$id"
     $build = Join-Path $Output $region
     if ($PreviewOnly) {
-        "Preview ready: $(Join-Path $build "preview/$id.gltf")"
+        "Preview ready: $(Join-Path $build 'open_in_blender.py')"
         exit 0
     }
 
@@ -485,7 +485,7 @@ try {
         if ([IO.Directory]::Exists($staged)) { Remove-Item -LiteralPath $staged -Recurse -Force }
     }
     "Installed compiled region and preview Lua in $Addon"
-    'Sources, glTF and compile.log remain in the output directory.'
+    'Sources, the Blender launcher and compile.log remain in the output directory.'
 }
 catch {
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")

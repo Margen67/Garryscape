@@ -1,7 +1,7 @@
 # Garryscape
 
 Offline **2009Scape (RuneScape revision 530)** terrain conversion for Garry's Mod.
-The Rust converter reads the native cache and exports a Blender-preview **glTF folder**,
+The Rust converter reads the native cache and exports a Blender preview launcher,
 **DMX**, QC, and Source materials. PowerShell invokes Garry's Mod's StudioMDL to
 produce one region model per surface property. **No SMD and no cache decoding inside GMod.**
 
@@ -72,7 +72,6 @@ For `regions 50 50`, namespace `2009scape`:
 output/
   tools/hlsl_compile.exe
   2009scape/
-    materialsrc/<cache-texture-id>.webp
     materials/garryscape/2009scape/<cache-texture-id>.vtf
     materials/models/garryscape/2009scape/
       regions/50_50/<material>.vmt
@@ -85,7 +84,8 @@ output/
     modelsrc/<cache-key>/<cache-model-id>/<variant>/
     shaders/fxc/<shader>.vcs
     regions/50_50/
-      preview/
+      open_in_blender.py
+      preview/50_50.blend  # created by the Blender launcher
       source/<surfaceprop>/
       source/nonsolid_<index>/
       manifest.json
@@ -139,8 +139,8 @@ reuse byte-identical textures and retain per-floor tint. In Garry’s Mod, water
 uses `screenspace_general_8tex` with the RT4 animated ridged-noise volume,
 translucent blending, and fog tinted by the cache water color. Fog viewed
 through the surface depends on vertical depth below it. The PowerShell installer
-builds both HLSL stages using Windows D3DCompile. The glTF preview retains the
-static cache texture. Both exports use hard terrain transitions.
+builds both HLSL stages using Windows D3DCompile. The Blender preview uses the
+stock translucent water VMT. Both exports use hard terrain transitions.
 In **Utilities → Garryscape → Settings**, **Water fog** controls the depth pass.
 Turn off **Custom water shader** to use the stock translucent material and
 disable the custom water animation and its depth pass.
@@ -149,10 +149,8 @@ When replacing an existing addon, the installer saves the previous version in
 `%TEMP%` as `garryscape-previous-<guid>`.
 
 Region 50/50 has **10,733 surface triangles and 742 underwater triangles**.
-Previews for the same cache share lossless WebPs by texture ID in `output/<namespace>/materialsrc/`.
-WebP and VTF encodings are reused across regions in that namespace. The exporter validates cached files against the native pixels and encoder schema.
-The glTF preview requires `EXT_texture_webp` and preserves RGB under zero alpha.
-The manifest records WebP checksums for verification.
+Regions and Blender previews share VTFs by cache texture ID. The exporter validates
+cached encodings against the native pixels and records the VTF checksums.
 
 ### Static scenery
 
@@ -216,20 +214,16 @@ client console.
 
 ### Blender preview
 
-The preview uses the same native texture pixels, repeat UVs, per-material
-tints, and water opacity as the Source export. It stores the images as
-lossless WebP and uses standard glTF materials with Blender's own lighting.
+Install [Blender Source Tools++](https://ficool2.github.io/HammerPlusPlus-Website/tools.html)
+in Blender, then double-click `open_in_blender.py` in the exported region folder.
+The launcher looks for Blender on `PATH` and in Steam's default Windows install
+location. It assembles the terrain and scenery DMXs, reads the VMTs and VTFs,
+and saves a packed `.blend` in `preview/`. The saved scene uses one Eevee sample
+and disables temporal reprojection. Animated scenery is shown in its first visible pose.
 
-```bash
-# After conversion, open the preview in a new Blender process:
-python tools/open_in_blender.py output/2009scape/regions/50_50/preview/50_50.gltf
+```powershell
+python tools/open_in_blender.py output/2009scape/regions/50_50/manifest.json
 ```
-
-The script looks for Blender on `PATH` and in Steam's default Windows install
-location. You can also open the script in Blender's Text Editor and choose
-**Run Script** when Blender was started from the region preview directory.
-
-Direct glTF import in Blender also works.
 
 Unchanged input and configuration reuse converted files and the compiled model.
 Older converter versions and layouts trigger a rebuild. Missing or changed

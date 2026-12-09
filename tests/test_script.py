@@ -22,10 +22,7 @@ key=f'{args[1]}_{args[2]}'
 b=out/ns/'regions'/key
 s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
-preview=b/'preview';preview.mkdir(exist_ok=True)
-textures=out/ns/'materialsrc';textures.mkdir(exist_ok=True)
-(textures/'123.webp').write_bytes(b'texture')
-(preview/f'{key}.gltf').write_text('{}')
+(b/'open_in_blender.py').write_text('# Blender launcher')
 m=out/ns/'materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exist_ok=True)
 (m/'0.vmt').write_text('material')
 t=out/ns/'materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
@@ -283,7 +280,11 @@ exit $LASTEXITCODE""",
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.counter.exists())
         self.assertFalse(self.addon.exists())
-        self.assertTrue((self.path / "relative output/2009scape/materialsrc/123.webp").is_file())
+        self.assertTrue(
+            (
+                self.path / "relative output/2009scape/materials/garryscape/2009scape/123.vtf"
+            ).is_file()
+        )
 
     def test_region_required(self) -> None:
         """Reject conversion without both region coordinates."""

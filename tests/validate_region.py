@@ -250,6 +250,8 @@ def validate(root: str | Path) -> None:
     ceiling_hulls = 0
     collision_vertices = 0
     collision_faces = 0
+    terrain_vertices: list[Point] = []
+    render_triangles = 0
     for model in manifest["models"]:
         prop = model["surfaceProp"]
         assert model["model"] == f"{model_root}/{prop}.mdl"
@@ -259,6 +261,8 @@ def validate(root: str | Path) -> None:
         render_area = 0.0
         for path in paths:
             group, points, faces = parse_dmx(path, max_triangles)
+            terrain_vertices.extend(points)
+            render_triangles += len(faces)
             assert len(faces) <= max_triangles
             render_area += projected_area(points, faces)
             if model["solid"]:
@@ -603,105 +607,28 @@ def validate(root: str | Path) -> None:
                 assert (model_id, "wood" if model_id == 11208 else "concrete") in solid_materials
     assert "atlasImages" not in manifest
     assert "groundBlending" not in manifest
-    folder = root / "preview"
-    doc = json.loads((folder / f"{region}.gltf").read_text())
-    assert doc["asset"]["version"] == "2.0"
-    assert len(doc["buffers"]) == 1
-    assert doc["buffers"][0]["uri"] == f"{region}.bin"
-    buffer = (folder / doc["buffers"][0]["uri"]).read_bytes()
-    assert len(buffer) == doc["buffers"][0]["byteLength"]
-    assert len(doc["meshes"]) == 1
-    assert len(doc["textures"]) == len(doc["images"]) == len(manifest["previewTextures"])
-    webp_extension = "EXT_texture_webp"
-    assert webp_extension in doc["extensionsUsed"]
-    assert webp_extension in doc["extensionsRequired"]
-    sampler = doc["samplers"][0]
-    assert sampler["wrapS"] == sampler["wrapT"] == 10497
-    for material in doc["materials"]:
-        name = material["name"]
-        surface = manifest["materials"][int(name.rsplit("_", 1)[1])]
-        pbr = material["pbrMetallicRoughness"]
-        assert pbr["baseColorFactor"] == [
-            *surface["tint"][:3],
-            surface["tint"][3] if surface["water"] else 1,
-        ]
-        texture = doc["textures"][pbr["baseColorTexture"]["index"]]
-        assert "source" not in texture
-        image = doc["images"][texture["extensions"][webp_extension]["source"]]
-        texture_id = str(surface["texture"]) if surface["texture"] >= 0 else "_white"
-        assert image["uri"] == f"../../../materialsrc/{texture_id}.webp"
-        expected_dimensions = source_textures[texture_id][:2]
-        webp = (folder / image["uri"]).read_bytes()
-        assert zlib.crc32(webp) == manifest["previewTextures"][texture_id]
-        assert webp[:4] == b"RIFF"
-        # WebP can store pixels directly in VP8L or place an extended header first.
-        assert webp[8:12] == b"WEBP"
-        if webp[12:16] == b"VP8L":
-            assert webp[20] == 0x2F
-            (dimensions,) = struct.unpack_from("<I", webp, 21)
-            assert ((dimensions & 0x3FFF) + 1, (dimensions >> 14 & 0x3FFF) + 1) == (
-                expected_dimensions
-            )
-        else:
-            assert webp[12:16] == b"VP8X"
-            assert (
-                tuple(
-                    int.from_bytes(webp[offset : offset + 3], "little") + 1 for offset in (24, 27)
-                )
-                == expected_dimensions
-            )
-    assert not (folder / f"{region}.png").exists()
-    assert all(not material["doubleSided"] for material in doc["materials"])
-    count = sum(
-        doc["accessors"][p["indices"]]["count"] // 3 for p in doc["meshes"][0]["primitives"]
-    )
-    assert count == manifest["triangles"]
+    assert (root / "open_in_blender.py").is_file()
+    assert not (root / "preview" / f"{region}.gltf").exists()
+    assert not (root / "preview" / f"{region}.bin").exists()
+    assert set(manifest["sourceTextures"]) == set(manifest["textureChecksums"])
+    for name, checksum in manifest["textureChecksums"].items():
+        assert zlib.crc32((textures / f"{name}.vtf").read_bytes()) == checksum
+    assert render_triangles == manifest["triangles"]
     if region == "50_50":
-        assert count == 11475
+        assert render_triangles == 11475
         assert manifest["trianglesPerFloor"] == [8847, 1100, 724, 62]
         assert manifest["underwaterTriangles"] == 742
-        assert any(m["alphaMode"] == "BLEND" for m in doc["materials"]), (
-            "missing water transparency"
-        )
-
-    def array(index: int, components: int) -> list[tuple[float, ...]]:
-        acc = doc["accessors"][index]
-        view = doc["bufferViews"][acc["bufferView"]]
-        offset = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
-        return [
-            struct.unpack_from("<" + "f" * components, buffer, offset + i * components * 4)
-            for i in range(acc["count"])
-        ]
-
-    vertices = array(0, 3)
-    if region == "50_50":
-        # Known cache shoreline vertices: the old exporter lowered the bed
-        # endpoint 5.44 to 6.8 Source units below the adjoining bank here.
-        unit = (
-            json.loads(
-                (root / "complete.json").read_text(),
-            )["scale"]
-            * 0.5
-            * 128
-            * 0.0254
-        )
+        # The underwater bed and adjoining bank share these shoreline vertices.
+        unit = json.loads((root / "complete.json").read_text())["scale"] * 64
         for x, y in [(33.5, 58), (33.5, 59), (34.5, 49), (34.5, 50), (34.5, 56.75)]:
-            px, pz = (x - 32) * unit, -(y - 32) * unit
-            heights = [v[1] for v in vertices if abs(v[0] - px) < 1e-5 and abs(v[2] - pz) < 1e-5]
+            px, py = (x - 32) * unit, (y - 32) * unit
+            heights = [
+                z for vx, vy, z in terrain_vertices if abs(vx - px) < 1e-4 and abs(vy - py) < 1e-4
+            ]
             assert heights, f"no shoreline vertices at {x}/{y}"
             assert all(abs(h) < 1e-5 for h in heights), f"shoreline gap at {x}/{y}: {heights}"
-    assert all("TEXCOORD_1" not in p["attributes"] for p in doc["meshes"][0]["primitives"])
-    normals = array(1, 3)
-    assert all(all(math.isfinite(v) for v in a) for a in vertices + normals)
-    assert all(abs(sum(v * v for v in n) - 1) < 1e-5 for n in normals)
-    for i in range(0, len(vertices), 3):
-        a, b, c = vertices[i : i + 3]
-        ab = [b[j] - a[j] for j in range(3)]
-        ac = [c[j] - a[j] for j in range(3)]
-        cross_y = ab[2] * ac[0] - ab[0] * ac[2]
-        assert cross_y > 0, "backface or degenerate terrain face"
     print(  # ruff: ignore[print]
-        f"PASS: {count} triangles, four floors, native textures,",
+        f"PASS: {render_triangles} triangles, four floors, native textures,",
         "valid DMX graphs, mips, winding, and collision data",
     )
 

@@ -1,94 +1,386 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Open the Source-matched glTF in Blender and frame the imported model."""
+"""Open a Garryscape region in Blender using Source Tools++ and Source textures."""
 
 from __future__ import annotations
 
+import importlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
+from array import array
+from math import pi, radians
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
-try:
-    import bpy  # pyright: ignore[reportMissingModuleSource]  # Blender supplies bpy at runtime.
-except ModuleNotFoundError as error:
-    if error.name != "bpy":
-        raise
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-    import os
-    import shutil
-    import subprocess  # ruff: ignore[suspicious-subprocess-import]
 
-    blender = shutil.which("blender")
-    steam_root = os.environ.get("PROGRAMFILES(X86)")
-    if blender is None and steam_root:
-        steam_blender = Path(steam_root) / "Steam/steamapps/common/Blender/blender.exe"
-        if steam_blender.is_file():
-            blender = str(steam_blender)
-    if blender is None:
-        msg = "Blender was not found. Add it to PATH or run this script inside Blender."
-        raise SystemExit(msg) from None
+def choose_manifest() -> Path | None:
+    """Choose the region when the launcher has no adjacent manifest.
 
-    arguments = sys.argv[1:]
-    if len(arguments) != 1:
-        msg = "Usage: python tools/open_in_blender.py path/to/region.gltf"
-        raise SystemExit(msg) from None
+    Returns:
+        The selected manifest, or None if cancelled.
+
+    """
+    from tkinter import Tk, filedialog  # ruff: ignore[import-outside-top-level]
+
+    window = Tk()
+    window.withdraw()
+    try:
+        selected = filedialog.askopenfilename(
+            title="Open Garryscape region manifest",
+            filetypes=(("Region manifest", "manifest.json"),),
+        )
+        return Path(selected) if selected else None
+    finally:
+        window.destroy()
+
+
+def launch() -> None:
+    """Launch Blender from a file association or ordinary Python.
+
+    Raises:
+        SystemExit: Blender could not be located.
+
+    """
     script = Path(__file__).resolve()
-    preview_path = Path(arguments[0]).resolve(strict=True)
-    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [blender, "--python-exit-code", "1", "--python", str(script), "--", str(preview_path)],
-        check=False,
+    adjacent = script.with_name("manifest.json")
+    manifest = Path(sys.argv[1]) if len(sys.argv) > 1 else adjacent
+    if len(sys.argv) == 1 and not adjacent.is_file():
+        selected = choose_manifest()
+        if selected is None:
+            return
+        manifest = selected
+    blender = shutil.which("blender")
+    if steam := os.environ.get("PROGRAMFILES(X86)"):
+        candidate = Path(steam) / "Steam/steamapps/common/Blender/blender.exe"
+        if blender is None and candidate.is_file():
+            blender = str(candidate)
+    if blender is None:
+        message = "Blender was not found. Install it through Steam or add it to PATH."
+        raise SystemExit(message)
+    command = [
+        blender,
+        "--factory-startup",
+        "--python-exit-code",
+        "1",
+        "--python",
+        str(script),
+        "--",
+        str(manifest.resolve(strict=True)),
+        *sys.argv[2:],
+    ]
+    _ = subprocess.run(command, check=True)  # ruff: ignore[subprocess-without-shell-equals-true]
+
+
+if __name__ == "__main__" and "bpy" not in sys.modules:
+    launch()
+    raise SystemExit
+
+import bpy  # ruff: ignore[module-import-not-at-top-of-file]  # pyright: ignore[reportMissingModuleSource]
+from mathutils import Matrix  # ruff: ignore[module-import-not-at-top-of-file]  # pyright: ignore[reportMissingModuleSource]
+
+
+class Placement(TypedDict):
+    """One scenery model placement in Source coordinates."""
+
+    model: str
+    position: tuple[float, float, float]
+    yaw: float
+    slope: NotRequired[tuple[float, float]]
+    renderAlpha: NotRequired[int]
+
+
+class TerrainModel(TypedDict):
+    """A terrain model grouped by surface."""
+
+    surfaceProp: str
+
+
+class SceneryModel(TypedDict):
+    """The source directory for an exported scenery model."""
+
+    model: str
+    source: str
+
+
+class Scenery(TypedDict):
+    """Scenery assets and their placed instances."""
+
+    models: list[SceneryModel]
+    placements: list[Placement]
+
+
+class Manifest(TypedDict):
+    """Fields needed to assemble one region preview."""
+
+    region: str
+    models: list[TerrainModel]
+    scenery: Scenery
+
+
+def enable_importer() -> None:
+    """Use the enabled add-on or load a checkout for this Blender session.
+
+    Raises:
+        RuntimeError: Blender Source Tools++ is missing.
+        ModuleNotFoundError: The add-on cannot load one of its dependencies.
+
+    """
+    if hasattr(bpy.types, "IMPORT_SCENE_OT_smd"):
+        return
+    if checkout := os.environ.get("BLENDER_SOURCE_TOOLS"):
+        sys.path.insert(0, checkout)
+    try:
+        addon = importlib.import_module("io_scene_valvesource")
+    except ModuleNotFoundError as error:
+        if error.name != "io_scene_valvesource":
+            raise
+        message = "Install Blender Source Tools++ or set BLENDER_SOURCE_TOOLS to its checkout."
+        raise RuntimeError(message) from error
+    register = cast("Callable[[], None]", getattr(addon, "register"))  # ruff: ignore[get-attr-with-constant]
+    register()
+
+
+def vtf_image(path: Path) -> bpy.types.Image:
+    """Load the largest mip of Garryscape's single-frame RGBA8888 VTF.
+
+    Returns:
+        A packed Blender image.
+
+    Raises:
+        ValueError: The file uses an unsupported VTF layout.
+
+    """
+    data = path.read_bytes()
+    width, height = struct.unpack_from("<HH", data, 16)
+    (frames,) = struct.unpack_from("<H", data, 24)
+    (format_id,) = struct.unpack_from("<I", data, 52)
+    (depth,) = struct.unpack_from("<H", data, 63)
+    stride = width * 4
+    size = stride * height
+    if data[:4] != b"VTF\0" or format_id != 0 or frames != 1 or depth != 1 or size > len(data):
+        message = f"Expected a single Garryscape RGBA8888 texture: {path}"
+        raise ValueError(message)
+    pixels = data[-size:]
+    rows = range(height - 1, -1, -1)
+    values = array(
+        "f", (value / 255 for row in rows for value in pixels[row * stride : (row + 1) * stride])
     )
-    raise SystemExit(result.returncode) from None
+    image = bpy.data.images.new(path.stem, width, height, alpha=True)
+    image.pixels.foreach_set(values)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    image.pack()
+    return image
 
-arguments = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
-if len(arguments) == 1:
-    path = Path(arguments[0]).resolve(strict=True)
-else:
-    paths = list(Path.cwd().glob("*.gltf"))
-    if len(paths) != 1:
-        msg = "Pass the region glTF after -- or run Blender from the preview directory."
-        raise RuntimeError(msg)
-    path = paths[0]
-startup_types = {"Camera": "CAMERA", "Cube": "MESH", "Light": "LIGHT"}
-scene = cast("bpy.types.Scene | None", bpy.context.scene)
-if scene is not None and (eevee := scene.eevee) is not None:
-    eevee.taa_samples = 1
-    eevee.use_taa_reprojection = False
-startup_objects = tuple(scene.objects) if scene is not None else ()
-clear_startup_scene = (
-    not bpy.data.filepath
-    and {obj.name: obj.type for obj in startup_objects} == startup_types
-    and all(
-        obj.data is not None and obj.data.name == obj.name and len(obj.users_scene) == 1
-        for obj in startup_objects
+
+def material_for(
+    path: Path,
+    root: Path,
+    materials: dict[tuple[str, int | None], bpy.types.Material],
+    images: dict[str, bpy.types.Image],
+    render_alpha: int | None,
+) -> bpy.types.Material:
+    """Translate the common material parameters used by Garryscape.
+
+    Returns:
+        The Blender equivalent of the Source material.
+
+    """
+    text = path.read_text(encoding="utf-8")
+    if '"garryscape_water_ps30"' in text:
+        text = path.with_name(f"{path.stem}_stock.vmt").read_text(encoding="utf-8")
+    key = (text, render_alpha)
+    if key in materials:
+        return materials[key]
+    vmt = dict(re.findall(r'^\s*"\$(\w+)"\s+"([^"\n]*)"', text, re.MULTILINE))
+    texture = Path(vmt["basetexture"]).name
+    material = bpy.data.materials.new(f"{path.parent.name}/{path.stem}")
+    materials[key] = material
+    material.use_nodes = True
+    material.use_backface_culling = vmt.get("nocull") != "1"
+    tree = cast("bpy.types.ShaderNodeTree", material.node_tree)
+    shader = cast("bpy.types.ShaderNodeBsdfPrincipled", tree.nodes.get("Principled BSDF"))
+    assert shader.inputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+    shader.inputs["Roughness"].default_value = 0.85
+    tint = cast(
+        "tuple[float, float, float]",
+        tuple(map(float, vmt.get("color2", "[1 1 1]").strip("[]").split())),
     )
-)
-before = set(bpy.data.objects)
-bpy.ops.import_scene.gltf(filepath=str(path))
-objects = [o for o in bpy.data.objects if o not in before]
-if clear_startup_scene and any(obj.type == "MESH" for obj in objects):
-    for obj in startup_objects:
-        bpy.data.objects.remove(obj, do_unlink=True)
+    alpha = float(vmt.get("alpha", "1"))
+    if render_alpha is not None:
+        alpha *= render_alpha / 255
+    color = shader.inputs["Base Color"]
+    color.default_value = (*tint, 1)
+    shader.inputs["Alpha"].default_value = alpha
+    if texture not in images:
+        images[texture] = vtf_image(root / "materials" / (vmt["basetexture"] + ".vtf"))
+    tex = cast("bpy.types.ShaderNodeTexImage", tree.nodes.new("ShaderNodeTexImage"))
+    assert tex.outputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+    tex.image = images[texture]
+    if texture == "_palette":
+        tex.interpolation = "Closest"
+    mix = cast("bpy.types.ShaderNodeMixRGB", tree.nodes.new("ShaderNodeMixRGB"))
+    assert mix.inputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+    assert mix.outputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+    mix.blend_type = "MULTIPLY"
+    mix.inputs[0].default_value = 1
+    mix.inputs[2].default_value = (*tint, 1)
+    _ = tree.links.new(tex.outputs["Color"], mix.inputs[1])
+    _ = tree.links.new(mix.outputs[0], color)
+    if vmt.get("alphatest") == "1":
+        threshold = cast("bpy.types.ShaderNodeMath", tree.nodes.new("ShaderNodeMath"))
+        assert threshold.inputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+        assert threshold.outputs is not None  # ruff: ignore[assert]  # Blender provides these sockets on built-in nodes.
+        threshold.operation = "GREATER_THAN"
+        threshold.inputs[1].default_value = float(vmt.get("alphatestreference", "0.01"))
+        _ = tree.links.new(tex.outputs["Alpha"], threshold.inputs[0])
+        _ = tree.links.new(threshold.outputs[0], shader.inputs["Alpha"])
+    material.diffuse_color = (*tint, alpha)
+    return material
 
-for obj in bpy.context.selected_objects:
-    obj.select_set(state=False)
-for obj in objects:
-    obj.select_set(state=True)
-view_layer = cast("bpy.types.ViewLayer | None", bpy.context.view_layer)
-if objects and view_layer is not None:
-    view_layer.objects.active = objects[0]
-screen = cast("bpy.types.Screen | None", bpy.context.screen)
-if not bpy.app.background and screen is not None:
-    for area in screen.areas:
-        space = area.spaces.active
-        if isinstance(space, bpy.types.SpaceView3D):
-            space.shading.type = "MATERIAL"
-            region = next((r for r in area.regions if r.type == "WINDOW"), None)
-            if region:
-                # The Blender stubs leave the override keyword arguments untyped.
-                with bpy.context.temp_override(area=area, region=region):  # pyright: ignore[reportUnknownMemberType]
-                    bpy.ops.view3d.view_selected(use_all_regions=False)
 
-# This status is visible when Blender is launched from a terminal.
-print(  # ruff: ignore[print]
-    "Garryscape: imported original triangles and UVs with native repeating textures",
-)
+def load_parts(
+    source: Path,
+    root: Path,
+    materials: dict[tuple[str, int | None], bpy.types.Material],
+    images: dict[str, bpy.types.Image],
+    render_alpha: int | None,
+) -> list[tuple[bpy.types.Mesh, Matrix]]:
+    """Read static bodies, or a single visible pose for an animated asset.
+
+    Returns:
+        Imported meshes and their alignment in Source coordinates.
+
+    Raises:
+        RuntimeError: The QC is invalid or no mesh could be imported.
+
+    """
+    scene = cast("bpy.types.Scene", bpy.context.scene)
+    qc = (source / "model.qc").read_text(encoding="utf-8")
+    materials_dir = re.search(r'^\$cdmaterials "([^"]+)"', qc, re.MULTILINE)
+    if materials_dir is None:
+        message = f"No material directory in {source / 'model.qc'}"
+        raise RuntimeError(message)
+    folder = root / "materials" / materials_dir[1]
+    bodies = re.findall(r'^\$body \S+ "([^"]+\.dmx)"', qc, re.MULTILINE)
+    turn = Matrix.Rotation(pi / 2, 4, "Z")
+    if not bodies:
+        pose = re.search(r'^studio "([^"]+\.dmx)"', qc, re.MULTILINE)
+        if pose is None:
+            message = f"No render meshes in {source / 'model.qc'}"
+            raise RuntimeError(message)
+        bodies = [pose[1]]
+        turn = Matrix.Identity(4)  # Animated poses are already in compiled axes.
+    parts: list[tuple[bpy.types.Mesh, Matrix]] = []
+    for body in bodies:
+        before = set(scene.objects)
+        status = bpy.ops.import_scene.smd(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+            filepath=str(source / body), createCollections=False, doAnim=False
+        )
+        imported = set(scene.objects) - before
+        meshes = [obj for obj in imported if obj.type == "MESH"]
+        if status != {"FINISHED"} or not meshes:
+            message = f"No mesh imported from {source / body}"
+            raise RuntimeError(message)
+        for obj in meshes:
+            for slot in obj.material_slots:
+                slot.material = material_for(
+                    folder / f"{slot.name}.vmt", root, materials, images, render_alpha
+                )
+            parts.append((cast("bpy.types.Mesh", obj.data), turn @ obj.matrix_world))
+        for obj in imported:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    return parts
+
+
+def transform(placement: Placement) -> Matrix:
+    """Apply Source yaw, pitch and roll and then translate to the map tile.
+
+    Returns:
+        The placement transform in Source coordinates.
+
+    """
+    pitch, roll = map(radians, placement.get("slope", (0, 0)))
+    return (
+        Matrix.Translation(placement["position"])
+        @ Matrix.Rotation(radians(placement["yaw"]), 4, "Z")
+        @ Matrix.Rotation(pitch, 4, "Y")
+        @ Matrix.Rotation(roll, 4, "X")
+    )
+
+
+def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
+    """Import one region and optionally save the resulting Blender scene."""
+    args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    manifest = (Path(args[0]) if args else Path(__file__).with_name("manifest.json")).resolve(
+        strict=True
+    )
+    region = manifest.parent
+    root = region.parent.parent
+    data = cast("Manifest", json.loads(manifest.read_text(encoding="utf-8")))
+    enable_importer()
+    scene = cast("bpy.types.Scene", bpy.context.scene)
+    if (eevee := scene.eevee) is not None:
+        eevee.taa_samples = 1
+        eevee.taa_render_samples = 1
+        eevee.use_taa_reprojection = False
+    if not bpy.data.filepath and {obj.name for obj in scene.objects} == {"Camera", "Cube", "Light"}:
+        for obj in tuple(scene.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+    collection = bpy.data.collections.new(f"Garryscape {data['region']}")
+    materials: dict[tuple[str, int | None], bpy.types.Material] = {}
+    images: dict[str, bpy.types.Image] = {}
+    parts: dict[tuple[Path, int | None], list[tuple[bpy.types.Mesh, Matrix]]] = {}
+
+    def place(source: Path, name: str, matrix: Matrix, render_alpha: int | None = None) -> None:
+        key = (source, render_alpha)
+        if key not in parts:
+            parts[key] = load_parts(source, root, materials, images, render_alpha)
+        for mesh, alignment in parts[key]:
+            obj = bpy.data.objects.new(name, mesh)
+            collection.objects.link(obj)
+            obj.matrix_world = matrix @ alignment
+
+    for terrain in data["models"]:
+        prop = terrain["surfaceProp"]
+        place(region / "source" / prop, prop, Matrix.Identity(4))
+    scenery = data["scenery"]
+    sources = {entry["model"]: root / entry["source"] for entry in scenery["models"]}
+    for placement in scenery["placements"]:
+        model = placement["model"]
+        place(
+            sources[model],
+            Path(model).with_suffix("").as_posix(),
+            transform(placement),
+            placement.get("renderAlpha"),
+        )
+
+    # Match the existing preview's metres while keeping a common Source-space transform.
+    unit = Matrix.Scale(0.0254, 4)
+    for obj in collection.objects:
+        obj.matrix_world = unit @ obj.matrix_world
+    scene.collection.children.link(collection)
+    cast("bpy.types.ViewLayer", bpy.context.view_layer).update()
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if isinstance(viewport := area.spaces.active, bpy.types.SpaceView3D):
+                viewport.shading.type = "MATERIAL"
+                viewport.clip_end = 2000
+                if view := viewport.region_3d:
+                    view.view_location = (0, 0, 1)
+                    view.view_distance = 100
+
+    destination = (
+        Path(args[1]).resolve() if len(args) > 1 else region / "preview" / f"{data['region']}.blend"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _ = bpy.ops.wm.save_as_mainfile(filepath=str(destination))
+
+
+if __name__ == "__main__":
+    main()

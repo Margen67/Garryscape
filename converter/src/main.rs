@@ -204,7 +204,7 @@ fn run() -> Result<()> {
                         == Some(env!("CARGO_PKG_VERSION"))
                     && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(fingerprint))
-                    && outputs_present(&build, &name, &id, &shared_images, &namespace_root)?
+                    && outputs_present(&build, &name, &id, &namespace_root)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -266,26 +266,22 @@ fn run() -> Result<()> {
     clippy::too_many_lines,
     reason = "validate all reusable output paths together"
 )]
-fn outputs_present(
-    build: &Path,
-    name: &str,
-    id: &str,
-    shared_images: &Path,
-    namespace_root: &Path,
-) -> Result<bool> {
-    for path in [
-        build.join(format!("preview/{id}.gltf")),
-        build.join(format!("preview/{id}.bin")),
-        build.join("manifest.json"),
-    ] {
-        if !path.is_file() {
-            return Ok(false);
-        }
+fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) -> Result<bool> {
+    let Ok(launcher) = fs::read(build.join("open_in_blender.py")) else {
+        return Ok(false);
+    };
+    if launcher != include_bytes!("../../tools/open_in_blender.py")
+        || !build.join("manifest.json").is_file()
+    {
+        return Ok(false);
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(build.join("manifest.json"))?)?;
     if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(export::OUTPUT_SCHEMA)
-        || !preview_images_current(&manifest, shared_images)?
+        || !texture_files_current(
+            &manifest,
+            &namespace_root.join(format!("materials/garryscape/{name}")),
+        )?
     {
         return Ok(false);
     }
@@ -395,16 +391,16 @@ fn outputs_present(
     }
     Ok(true)
 }
-/// Check that shared texture files still contain the bytes this preview references.
-fn preview_images_current(manifest: &serde_json::Value, shared_images: &Path) -> Result<bool> {
+/// Check that shared VTFs still contain the bytes the region references.
+fn texture_files_current(manifest: &serde_json::Value, materials: &Path) -> Result<bool> {
     let Some(images) = manifest
-        .get("previewTextures")
+        .get("textureChecksums")
         .and_then(serde_json::Value::as_object)
     else {
         return Ok(false);
     };
     for (texture, expected) in images {
-        let file = shared_images.join(format!("{texture}.webp"));
+        let file = materials.join(format!("{texture}.vtf"));
         let bytes = match fs::read(file) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),

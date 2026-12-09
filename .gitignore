@@ -9,8 +9,8 @@
 *.phy
 *.ani
 *.vtf
-*.glb
-*.gltf
+*.blend
+*.blend1
 *.bin
 *.dmx
 *.qc
