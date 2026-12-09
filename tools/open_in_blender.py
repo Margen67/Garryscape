@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+REGION_SOURCE_SCHEMA = 49
+
+
 def choose_manifest() -> Path | None:
     """Choose the region when the launcher has no adjacent manifest.
 
@@ -120,6 +123,7 @@ class Manifest(TypedDict):
     """Fields needed to assemble one region preview."""
 
     region: str
+    schema: int
     models: list[TerrainModel]
     scenery: Scenery
 
@@ -321,8 +325,8 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
         strict=True
     )
     region = manifest.parent
-    root = region.parent.parent
     data = cast("Manifest", json.loads(manifest.read_text(encoding="utf-8")))
+    root = region.parents[2 if data["schema"] >= REGION_SOURCE_SCHEMA else 1]
     enable_importer()
     scene = cast("bpy.types.Scene", bpy.context.scene)
     if (eevee := scene.eevee) is not None:

@@ -231,7 +231,7 @@ def validate(root: str | Path) -> None:
     skip_collision = manifest.get("skipCollision", False)
     water_volumes = manifest["waterVolumes"]
     assert bool(water_volumes) == (not skip_collision and manifest["waterTriangles"] > 0)
-    namespace_root = root.parents[1]
+    namespace_root = root.parents[2]
     assert len(manifest["trianglesPerFloor"]) == 4
     assert manifest["trianglesPerFloor"][0] > 0
     max_triangles = manifest.get("maxTriangles", 2400)
@@ -445,6 +445,7 @@ def validate(root: str | Path) -> None:
                 kind = "passable" if placement["passableToPlayers"] else "solid"
                 assert path.name.startswith(f"{kind}_{model['surfaceProp']}_")
                 solid_batches.append((namespace_root / model["source"], path))
+    placed_models = {placement["model"] for placement in scenery["placements"]}
     for model in scenery_models.values():
         path = Path(model["model"])
         batched = path.name.startswith(("nonsolid_", "solid_", "passable_"))
@@ -482,7 +483,7 @@ def validate(root: str | Path) -> None:
             assert sequence
             assert (source / sequence[1]).is_file()
             assert "fps 50 numframes " in qc
-        if compiled:
+        if compiled and model["model"] in placed_models:
             model_path = namespace_root / path
             assert model_path.is_file()
             phy = namespace_root / path.with_suffix(".phy")
@@ -573,16 +574,13 @@ def validate(root: str | Path) -> None:
                 (36620, "glass"): 2,
                 (36780, "wood"): 1,
             }
-            checked: set[tuple[int, str]] = set()
             for model in scenery_models.values():
                 path = Path(model["model"])
-                if path.parent.name.isdecimal():
+                if path.parent.name.isdecimal() and model["model"] in placed_models:
                     key = int(path.parent.name), model["surfaceProp"]
                     if key in hull_counts:
                         phy = namespace_root / path.with_suffix(".phy")
                         assert len(compiled_hulls(phy.read_bytes())) == hull_counts[key], key
-                        checked.add(key)
-            assert set(hull_counts) <= checked
         native_sequences = {
             (int(path.parent.name), model.get("animation"))
             for model in scenery_models.values()

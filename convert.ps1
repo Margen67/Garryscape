@@ -176,7 +176,7 @@ try {
 
     $id = "${X}_${Y}"
     $region = "$Name/regions/$id"
-    $build = Join-Path $Output $region
+    $build = Join-Path $namespaceOutput "modelsrc/regions/$id"
     if ($PreviewOnly) {
         "Preview ready: $(Join-Path $build 'open_in_blender.py')"
         exit 0
@@ -216,6 +216,14 @@ try {
             })
         if (!$previewAssets) { throw "Model $PreviewModel is unavailable in region $id." }
     }
+    $installedScenery = @()
+    if ($manifest.scenery) {
+        $placed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($placement in $manifest.scenery.placements) { [void]$placed.Add($placement.model) }
+        foreach ($asset in $previewAssets) { [void]$placed.Add($asset.model) }
+        $installedScenery = @($manifest.scenery.models | Where-Object { $placed.Contains($_.model) })
+    }
+    $models = @($manifest.models) + $installedScenery
     $shaderFiles = @()
     if ($manifest.waterBounds) {
         if (!$IsWindows) { throw 'Compiling the HD water shader requires Windows D3DCompile.' }
@@ -262,10 +270,6 @@ try {
             }
         }
         finally { $shaderLock.Dispose() }
-    }
-    $models = @($manifest.models)
-    if ($manifest.scenery -and $manifest.scenery.models) {
-        $models += @($manifest.scenery.models)
     }
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.phy'
@@ -390,15 +394,8 @@ try {
     [void][IO.Directory]::CreateDirectory($parent)
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
-        $installedScenery = @()
-        if ($manifest.scenery) {
-            $placed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-            foreach ($placement in $manifest.scenery.placements) { [void]$placed.Add($placement.model) }
-            foreach ($asset in $previewAssets) { [void]$placed.Add($asset.model) }
-            $installedScenery = @($manifest.scenery.models | Where-Object { $placed.Contains($_.model) })
-            $manifest.scenery.models = $installedScenery
-        }
-        foreach ($entry in @($manifest.models) + $installedScenery) {
+        if ($manifest.scenery) { $manifest.scenery.models = $installedScenery }
+        foreach ($entry in $models) {
             $stem = $entry.model.Substring(0, $entry.model.Length - 4)
             $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
             foreach ($suffix in $shipped) {

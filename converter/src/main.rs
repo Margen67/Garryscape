@@ -187,7 +187,25 @@ fn run() -> Result<()> {
     let landscape = scenery::read_landscape(&mut cache, &cache_path, xtea_keys.as_deref(), x, y)?;
     let id = format!("{x}_{y}");
     let namespace_root = output.join(&name);
-    let build = namespace_root.join("regions").join(&id);
+    let build = namespace_root.join("modelsrc/regions").join(&id);
+    let legacy_regions = namespace_root.join("regions");
+    let legacy = legacy_regions.join(&id);
+    if !build.exists() && legacy.is_dir() {
+        fs::create_dir_all(namespace_root.join("modelsrc/regions"))?;
+        match fs::rename(&legacy, &build) {
+            Ok(()) => match fs::remove_dir(legacy_regions) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            },
+            Err(_) if build.is_dir() && !legacy.exists() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
     let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;

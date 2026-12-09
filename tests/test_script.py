@@ -14,12 +14,12 @@ PWSH = shutil.which("pwsh")
 
 REPO = Path(__file__).resolve().parents[1]
 CLI = """#!/usr/bin/env python3
-import json, pathlib, sys
+import json, os, pathlib, sys
 args=sys.argv[1:]
 out=pathlib.Path(args[args.index('--output')+1])
 ns=args[args.index('--name')+1]
 key=f'{args[1]}_{args[2]}'
-b=out/ns/'regions'/key
+b=out/ns/'modelsrc'/'regions'/key
 s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
 (s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
 (b/'open_in_blender.py').write_text('# Blender launcher')
@@ -30,6 +30,17 @@ t=out/ns/'materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
 entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
 manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1}
+if os.environ.get('TEST_SCENERY'):
+    assets=[]
+    for model_id in (10,20):
+        source=f'modelsrc/fixture/{model_id}'
+        folder=out/ns/source;folder.mkdir(parents=True,exist_ok=True)
+        model=f'models/garryscape/{ns}/models/{model_id}/wood.mdl'
+        qc=folder/'model.qc'
+        if not qc.exists():qc.write_text(f'$modelname "{model.removeprefix("models/")}"\\n')
+        assets.append({'model':model, 'surfaceProp':'wood', 'solid':True,
+                       'source':source, 'textures':[], 'materials':[]})
+    manifest['scenery']={'models':assets, 'placements':[{'model':assets[0]['model']}]}
 (b/'manifest.json').write_text(json.dumps(manifest))
 (b/'complete.json').write_text('fingerprint')
 """
@@ -40,7 +51,7 @@ assert args[0]=='-game'
 game=pathlib.Path(args[1])
 assert args[2:-1]==['-fastbuild','-verbose']
 qc=pathlib.Path(args[-1])
-assert qc.is_absolute() and qc.is_file() and qc.parent.name=='concrete'
+assert qc.is_absolute() and qc.is_file() and qc.parent.name in ('concrete','10','20')
 assert (game/'gameinfo.txt').is_file()
 with open(os.environ['COUNTER'],'a') as f:f.write('compile\\n')
 mode=os.environ.get('FAIL_MODE','')
@@ -78,15 +89,7 @@ class Script(unittest.TestCase):
         _ = shutil.copy(REPO / "convert.ps1", self.repo / "convert.ps1")
         _ = shutil.copy(REPO / "LICENSE", self.repo / "LICENSE")
         _ = shutil.copy(REPO / "rust-toolchain.toml", self.repo / "rust-toolchain.toml")
-        (self.repo / "addons/garryscape/lua/autorun/server").mkdir(parents=True)
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/autorun/server/garryscape_preview.lua",
-            self.repo / "addons/garryscape/lua/autorun/server",
-        )
-        autorun = self.repo / "addons/garryscape/lua/autorun"
-        _ = shutil.copy(
-            REPO / "addons/garryscape/lua/autorun/garryscape_terrain_protection.lua", autorun
-        )
+        _ = shutil.copytree(REPO / "addons/garryscape/lua", self.repo / "addons/garryscape/lua")
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
         self.bin = self.path / "bin"
@@ -175,7 +178,7 @@ exit 0
         self.assertFalse(stale.exists())
         self.assertFalse((self.path / "relative output/build").exists())
         self.assertTrue(
-            (self.path / "relative output/2009scape/regions/50_50/compiled.json").is_file()
+            (self.path / "relative output/2009scape/modelsrc/regions/50_50/compiled.json").is_file()
         )
         self.assertFalse(
             any(
@@ -239,7 +242,7 @@ exit $LASTEXITCODE""",
                 r = self.run_script(fail=mode)
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertFalse(self.addon.exists())
-                build = self.path / "relative output/2009scape/regions/50_50"
+                build = self.path / "relative output/2009scape/modelsrc/regions/50_50"
                 log = build / "source/concrete/compile.log"
                 self.assertTrue(log.exists())
                 self.assertFalse((build.parents[1] / "gameinfo.txt").exists())
@@ -285,6 +288,21 @@ exit $LASTEXITCODE""",
                 self.path / "relative output/2009scape/materials/garryscape/2009scape/123.vtf"
             ).is_file()
         )
+
+    def test_only_compiles_placed_and_explicit_preview_models(self) -> None:
+        """Cold compile skips batch-only sources and compiles one on explicit request."""
+        self.env["TEST_SCENERY"] = "1"
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.counter.read_text().count("compile"), 2)
+        models = Path("models/garryscape/2009scape/models")
+        output = self.path / "relative output/2009scape"
+        self.assertTrue((self.addon / models / "10/wood.mdl").is_file())
+        self.assertFalse((output / models / "20/wood.mdl").exists())
+        r = self.run_script("-PreviewModel", "20")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.counter.read_text().count("compile"), 3)
+        self.assertTrue((self.addon / models / "20/wood.mdl").is_file())
 
     def test_region_required(self) -> None:
         """Reject conversion without both region coordinates."""

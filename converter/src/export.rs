@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 48;
+pub(crate) const OUTPUT_SCHEMA: u64 = 49;
 
 /// Publish a complete image so previews never read a partially written shared texture.
 fn publish_texture_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -137,7 +137,7 @@ pub(crate) fn write(
     skip_collision: bool,
 ) -> Result<()> {
     let namespace_root = root;
-    let root = namespace_root.join("regions").join(id);
+    let root = namespace_root.join("modelsrc/regions").join(id);
     let source = root.join("source");
     let materials = namespace_root
         .join("materials/models/garryscape")

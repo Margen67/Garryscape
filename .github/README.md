@@ -81,9 +81,9 @@ output/
       regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx,phy}
       regions/50_50/nonsolid_<index>.{mdl,vvd,dx90.vtx}
       models/<cache-model-id>/<model>.{mdl,vvd,dx90.vtx,phy}
-    modelsrc/<cache-key>/<cache-model-id>/<variant>/
     shaders/fxc/<shader>.vcs
-    regions/50_50/
+    modelsrc/<cache-key>/<cache-model-id>/<variant>/
+    modelsrc/regions/50_50/
       open_in_blender.py
       preview/50_50.blend  # created by the Blender launcher
       source/<surfaceprop>/
@@ -158,7 +158,9 @@ The region export reads scenery placements and model definitions from the cache.
 Scenery source files in `output/<namespace>/modelsrc/` are shared across regions
 for the same cache and build options. Compiled models and materials live in the
 namespace's `models/` and `materials/` folders. Variants of a model share
-identical materials. Placements and the sources for each static scenery batch belong to their region. Use `-PreviewModel ID` to install a standalone
+identical materials. Each region keeps its placements and batch sources under
+`modelsrc/regions/`. StudioMDL compiles placed models and standalone models
+selected with `-PreviewModel`. Use `-PreviewModel ID` to install a standalone
 model for scenery that normally appears only in a batch.
 The addon spawns scenery by default using the cache's movement clipping flags.
 Set `garryscape_spawn_scenery 0` before loading the map to disable it.
@@ -222,7 +224,7 @@ and saves a packed `.blend` in `preview/`. The saved scene uses one Eevee sample
 and disables temporal reprojection. Animated scenery is shown in its first visible pose.
 
 ```powershell
-python tools/open_in_blender.py output/2009scape/regions/50_50/manifest.json
+python tools/open_in_blender.py output/2009scape/modelsrc/regions/50_50/manifest.json
 ```
 
 Unchanged input and configuration reuse converted files and the compiled model.
@@ -260,7 +262,7 @@ cargo fmt --manifest-path converter/Cargo.toml --all -- --check
 cargo test --locked --manifest-path converter/Cargo.toml
 cargo clippy --locked --manifest-path converter/Cargo.toml --all-targets -- -D warnings
 ./convert.ps1 regions 50 50 -Cache /path/to/cache -PreviewOnly
-python tests/validate_region.py output/2009scape/regions/50_50
+python tests/validate_region.py output/2009scape/modelsrc/regions/50_50
 python tests/test_script.py
 python tests/test_preview.py  # optional liblua 5.3/5.4 for the lifecycle harness
 ```
