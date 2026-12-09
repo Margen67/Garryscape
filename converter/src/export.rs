@@ -25,7 +25,7 @@ use std::{
 use webp::{Encoder, WebPConfig};
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 45;
+pub(crate) const OUTPUT_SCHEMA: u64 = 46;
 
 /// Encode native RGBA losslessly and return the checksum of the published WebP.
 fn write_webp(pixels: &[u8], width: usize, height: usize, path: &Path) -> Result<u32> {
@@ -144,6 +144,10 @@ fn remove_legacy_sources(source: &Path, namespace: &str, id: &str) -> Result<()>
     clippy::float_arithmetic,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "export options and region paths are explicit"
+)]
 pub(crate) fn write(
     baked: &RegionMesh,
     root: &Path,
@@ -152,6 +156,7 @@ pub(crate) fn write(
     max_triangles: NonZeroUsize,
     shared_images: &Path,
     scenery: &scenery::Export,
+    skip_collision: bool,
 ) -> Result<()> {
     let namespace_root = root;
     let root = namespace_root.join("regions").join(id);
@@ -193,6 +198,7 @@ pub(crate) fn write(
         shared_images,
         namespace,
         &props,
+        skip_collision,
     )?;
     gltf::write(
         baked,
@@ -207,7 +213,13 @@ pub(crate) fn write(
         &format!("{namespace}/regions/{id}"),
         &props,
         max_triangles,
+        skip_collision,
     )?;
+    let water_volumes = if skip_collision {
+        Vec::new()
+    } else {
+        water::volumes(baked)
+    };
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -217,7 +229,7 @@ pub(crate) fn write(
             "underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
-            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"collisionDmx":collision_counts,
+            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,
             "scenery":scenery,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,
@@ -319,6 +331,7 @@ fn write_native_materials(
     shared_images: &Path,
     namespace: &str,
     props: &[String],
+    skip_collision: bool,
 ) -> Result<ExportedTextures> {
     let mut textures = BTreeMap::new();
     let mut names = Vec::new();
@@ -353,7 +366,7 @@ fn write_native_materials(
         } else {
             format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
         };
-        let surface_material = if surface.water {
+        let surface_material = if surface.water || skip_collision {
             String::new()
         } else {
             format!("\"$surfaceprop\" \"{prop}\"\n")

@@ -40,7 +40,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -137,10 +137,18 @@ fn run() -> Result<()> {
     let mut max_triangles = export::dmx::MAX_TRIANGLES;
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
+    let mut skip_collision = false;
     while let Some(arg) = args.next() {
-        if arg == "--rebuild" {
-            rebuild = true;
-            continue;
+        match arg.as_str() {
+            "--rebuild" => {
+                rebuild = true;
+                continue;
+            }
+            "--skip-collision" => {
+                skip_collision = true;
+                continue;
+            }
+            _ => {}
         }
         let value = args
             .next()
@@ -182,7 +190,7 @@ fn run() -> Result<()> {
     let build = namespace_root.join("regions").join(&id);
     let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
-    let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name)?;
+    let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
     region_hash.update(&[x, y]);
     let fingerprint = region_hash.finalize();
@@ -220,6 +228,7 @@ fn run() -> Result<()> {
         model_fingerprint,
         scale,
         max_triangles,
+        skip_collision,
         placements,
     )?;
     export::write(
@@ -230,6 +239,7 @@ fn run() -> Result<()> {
         max_triangles,
         &shared_images,
         &scenery,
+        skip_collision,
     )?;
     fs::write(
         build.join("cache-crcs.json"),
@@ -365,9 +375,8 @@ fn outputs_present(
                 || build.join("source").join(prop),
                 |location| namespace_root.join(location),
             );
-        if model.get("solid").and_then(serde_json::Value::as_bool) == Some(true)
-            && !source.join("collision.dmx").is_file()
-        {
+        let solid = model.get("solid").and_then(serde_json::Value::as_bool) == Some(true);
+        if solid != source.join("collision.dmx").is_file() {
             return Ok(false);
         }
         let qc_path = source.join("model.qc");
@@ -429,6 +438,7 @@ fn fingerprint(
     scale: f32,
     max_triangles: core::num::NonZeroUsize,
     name: &str,
+    skip_collision: bool,
 ) -> Result<u32> {
     let root = if root.join("main_file_cache.dat2").is_file()
         || root.join("main_file_cache.dat2.dat").is_file()
@@ -448,6 +458,7 @@ fn fingerprint(
     hash.update(&scale.to_bits().to_le_bytes());
     hash.update(&max_triangles.get().to_le_bytes());
     hash.update(name.as_bytes());
+    hash.update(&[u8::from(skip_collision)]);
     for file in files {
         let filename = file
             .file_name()

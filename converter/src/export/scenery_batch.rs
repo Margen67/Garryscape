@@ -141,7 +141,7 @@ impl Batch {
             .vertices
             .extend(collision.vertices.iter().map(|&position| {
                 let [east, north, height] = place_position(position, place);
-                // Undo the same quarter-turn that StudioMDL applies to the render SMD.
+                // Undo the same quarter-turn that StudioMDL applies to the render DMX.
                 [north, -east, height]
             }));
         self.collision.faces.extend(
@@ -210,46 +210,20 @@ impl Batch {
             "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n"
         );
         qc.push_str("$staticprop\n");
-        if self.collision.pieces == 0 {
-            let header = "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\ntriangles\n";
-            for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
-                let mut body = header.to_owned();
-                for face in faces {
-                    writeln!(body, "{}", face.material)?;
-                    for vertex in face.vertices {
-                        let [x, y, z] = vertex.pos;
-                        let [nx, ny, nz] = vertex.normal;
-                        let [tex_u, tex_v] = vertex.uv;
-                        // StudioMDL applies a quarter turn to SMD positions and normals.
-                        let (east, north) = (y, -x);
-                        let (normal_east, normal_north) = (ny, -nx);
-                        writeln!(
-                            body,
-                            "0 {east} {north} {z} {normal_east} {normal_north} {nz} {tex_u} {}",
-                            1. - tex_v
-                        )?;
-                    }
-                }
-                body.push_str("end\n");
-                let name = format!("reference_{index}.smd");
-                fs::write(source.join(&name), body)?;
-                writeln!(qc, "$body scenery_{index} \"{name}\"")?;
+        for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
+            let mut part = faces.to_vec();
+            for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
+                let [east, north, height] = vertex.pos;
+                vertex.pos = [north, -east, height];
+                let [normal_east, normal_north, normal_up] = vertex.normal;
+                vertex.normal = [normal_north, -normal_east, normal_up];
             }
-            qc.push_str("$sequence idle \"reference_0.smd\" fps 1\n");
-        } else {
-            for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
-                let mut part = faces.to_vec();
-                for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
-                    let [east, north, height] = vertex.pos;
-                    vertex.pos = [north, -east, height];
-                    let [normal_east, normal_north, normal_up] = vertex.normal;
-                    vertex.normal = [normal_north, -normal_east, normal_up];
-                }
-                let name = format!("reference_{index}.dmx");
-                fs::write(source.join(&name), dmx::named_body(&part, index, &[], true))?;
-                writeln!(qc, "$body scenery_{index} \"{name}\"")?;
-            }
-            qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+            let name = format!("reference_{index}.dmx");
+            fs::write(source.join(&name), dmx::named_body(&part, index, &[], true))?;
+            writeln!(qc, "$body scenery_{index} \"{name}\"")?;
+        }
+        qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
+        if self.collision.pieces != 0 {
             self.collision.write(&source.join("collision.dmx"))?;
             writeln!(qc, "$surfaceprop {surface}")?;
             writeln!(
@@ -257,6 +231,19 @@ impl Batch {
                 "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {} }}",
                 self.collision.pieces
             )?;
+        }
+        for entry in fs::read_dir(source)? {
+            let obsolete = entry?.path();
+            if obsolete
+                .extension()
+                .is_some_and(|extension| extension == "smd")
+                && obsolete
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("reference_"))
+            {
+                super::remove_generated_file(&obsolete)?;
+            }
         }
         fs::write(source.join("model.qc"), qc)?;
         Ok(Some(outputs))

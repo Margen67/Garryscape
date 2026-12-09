@@ -935,7 +935,6 @@ fn write_scenery_animation(
     looping: bool,
     cap: NonZeroUsize,
 ) -> Result<()> {
-    let mut skeleton = String::from("version 1\nnodes\n0 \"terrain_root\" -1\nend\nskeleton\n");
     let chunks = frames
         .iter()
         .map(|frame| frame.1.len().div_ceil(cap.get()))
@@ -950,6 +949,7 @@ fn write_scenery_animation(
     let mut tick = 0_usize;
     let mut bodies = BTreeMap::<u64, Vec<(usize, &[Triangle])>>::new();
     let mut next_body = 0_usize;
+    let mut sequence_body = None;
     for frame in frames {
         let (delay, triangles) = (frame.0, &frame.1);
         let mut hash = DefaultHasher::new();
@@ -975,6 +975,7 @@ fn write_scenery_animation(
                 let name = format!("pose_{index}.dmx");
                 fs::write(source.join(&name), named_body(triangles, 0, names, true))?;
                 writeln!(qc, "studio \"{name}\"")?;
+                let _: &mut String = sequence_body.get_or_insert(name);
             }
             index
         };
@@ -985,15 +986,13 @@ fn write_scenery_animation(
         tick = tick.saturating_add(usize::from(delay));
     }
     qc.push_str("}\n");
-    for time in 0..=tick {
-        writeln!(skeleton, "time {time}\n0 0 0 0 0 0 0")?;
-    }
-    skeleton.push_str("end\n");
-    fs::write(source.join("sequence.smd"), skeleton)?;
+    let sequence = sequence_body.ok_or_else(|| anyhow::anyhow!("No visible scenery poses"))?;
+    super::remove_generated_file(&source.join("sequence.smd"))?;
     let repeat = if looping { "loop " } else { "" };
+    let frame_count = tick.saturating_add(1);
     writeln!(
         qc,
-        "$sequence idle \"sequence.smd\" {{\nrotate -90 fps 50 {repeat}ACT_IDLE 1\n{events}}}"
+        "$sequence idle \"{sequence}\" {{\nrotate -90 fps 50 numframes {frame_count} {repeat}ACT_IDLE 1\n{events}}}"
     )?;
     Ok(())
 }
@@ -1358,8 +1357,12 @@ pub(super) fn write(
     region_path: &str,
     surface_prop: &str,
     max_triangles: NonZeroUsize,
+    skip_collision: bool,
 ) -> Result<super::collision::CollisionCounts> {
-    let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n$surfaceprop {surface_prop}\n");
+    let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n");
+    if !skip_collision {
+        writeln!(qc, "$surfaceprop {surface_prop}")?;
+    }
     if surface_prop == "water" {
         qc.push_str("$mostlyopaque\n");
     }
@@ -1393,7 +1396,7 @@ pub(super) fn write(
         writeln!(qc, "$body underside_{index} \"underside_{index}.dmx\"")?;
     }
     let mut counts = super::collision::CollisionCounts::default();
-    if surface_prop != "water" {
+    if surface_prop != "water" && !skip_collision {
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
             .iter()
             .cloned()
@@ -1402,12 +1405,11 @@ pub(super) fn write(
         let overhead_patches = super::physics::patches(&overhead);
         let collision = collision_body(&ground_patches, &overhead_patches);
         counts = collision.counts();
-        counts.check(&format!(
-            "Model garryscape/{region_path}/{surface_prop}.mdl"
-        ))?;
         collision.write(&source.join("collision.dmx"))?;
         writeln!(qc, "$collisionmodel \"collision.dmx\"\n{{\n    $concave\n    $weldposition -1\n    $maxconvexpieces {}\n}}",
-            ground_patches.len().saturating_add(overhead_patches.len()))?;
+             ground_patches.len().saturating_add(overhead_patches.len()))?;
+    } else {
+        super::remove_generated_file(&source.join("collision.dmx"))?;
     }
     fs::write(source.join("model.qc"), qc)?;
     for result in fs::read_dir(source)? {

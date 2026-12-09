@@ -12,9 +12,286 @@
     reason = "bounded coordinates and native fixed-point truncation"
 )]
 
-use crate::textures::Random;
+use super::{collision::compiled_position, physics};
+use crate::{
+    region::{RegionMesh, Triangle},
+    textures::Random,
+};
 use anyhow::Result;
 use core::array::from_fn;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// One convex, vertically extruded water surface patch in Source coordinates.
+#[derive(Serialize)]
+pub(super) struct Volume {
+    /// Horizontal footprint and flat top in Source coordinates.
+    surface: Vec<[f32; 3]>,
+    /// Whole-unit bottom, just below the local bed.
+    bottom: f32,
+}
+
+/// The source tile containing the triangle's interior.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "terrain tile coordinates are in scaled Source units"
+)]
+fn tile(triangle: &Triangle, size: f32) -> [i32; 2] {
+    [0, 1].map(|axis| {
+        let sum = triangle
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos[axis])
+            .sum::<f32>();
+        (sum / (3. * size)).floor() as i32
+    })
+}
+
+/// Flatten shoreline triangles into the lowest adjacent pool. Distinct flat
+/// pools keep their native elevations, even on opposite sides of a slope.
+fn pool_levels(triangles: &[Triangle]) -> Vec<f32> {
+    let key = |position: [f32; 3]| {
+        position.map(|value| {
+            let bits = value.to_bits();
+            if bits == (-0.0_f32).to_bits() {
+                0
+            } else {
+                bits
+            }
+        })
+    };
+    let mut neighbors = BTreeMap::<[u32; 3], Vec<usize>>::new();
+    let mut levels = Vec::with_capacity(triangles.len());
+    let mut seeds = Vec::with_capacity(triangles.len());
+    for (index, triangle) in triangles.iter().enumerate() {
+        let heights = triangle.vertices.map(|vertex| vertex.pos[2]);
+        let minimum = heights.into_iter().fold(f32::INFINITY, f32::min);
+        let flat = heights.map(f32::to_bits) == [minimum.to_bits(); 3];
+        levels.push(flat.then_some(minimum));
+        seeds.push((index, flat, minimum));
+        for vertex in triangle.vertices {
+            neighbors.entry(key(vertex.pos)).or_default().push(index);
+        }
+    }
+    seeds.sort_unstable_by(|left, right| right.1.cmp(&left.1).then(left.2.total_cmp(&right.2)));
+    for (index, flat, level) in seeds {
+        if !flat && levels[index].is_some() {
+            continue;
+        }
+        levels[index] = Some(level);
+        let mut pending = vec![index];
+        while let Some(current) = pending.pop() {
+            for vertex in triangles[current].vertices {
+                for &other in &neighbors[&key(vertex.pos)] {
+                    if levels[other].is_none()
+                        && triangles[other]
+                            .vertices
+                            .iter()
+                            .all(|point| point.pos[2] >= level)
+                    {
+                        levels[other] = Some(level);
+                        pending.push(other);
+                    }
+                }
+            }
+        }
+    }
+    levels.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// Turn in the horizontal plane.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "symmetric projected orientation"
+)]
+fn cross([ax, ay, _]: [f64; 3], [bx, by, _]: [f64; 3], [cx, cy, _]: [f64; 3]) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// Pairs of adjacent corners, including the closing edge.
+fn edges(points: &[[f64; 3]]) -> impl Iterator<Item = ([f64; 3], [f64; 3])> + '_ {
+    points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1))
+}
+
+/// Find the smallest convex footprint enclosing a pool at one elevation.
+fn outline(triangles: &[Triangle]) -> Vec<[f32; 3]> {
+    let mut points: Vec<_> = triangles
+        .iter()
+        .flat_map(|face| face.vertices.map(|vertex| vertex.pos))
+        .collect();
+    points.sort_unstable_by(|left, right| {
+        left[0]
+            .total_cmp(&right[0])
+            .then(left[1].total_cmp(&right[1]))
+    });
+    points.dedup();
+    let mut lower = Vec::<[f32; 3]>::new();
+    let mut upper = Vec::new();
+    for (chain, order) in [(&mut lower, false), (&mut upper, true)] {
+        for index in 0..points.len() {
+            let point = if order {
+                points[points.len().saturating_sub(index.saturating_add(1))]
+            } else {
+                points[index]
+            };
+            while let &[.., first, second] = chain.as_slice() {
+                if cross(
+                    first.map(f64::from),
+                    second.map(f64::from),
+                    point.map(f64::from),
+                ) > 0.000_01
+                {
+                    break;
+                }
+                let _: Option<[f32; 3]> = chain.pop();
+            }
+            chain.push(point);
+        }
+        let _: Option<[f32; 3]> = chain.pop();
+    }
+    lower.extend(upper);
+    lower
+}
+
+/// Keep the portion of a terrain polygon on the inside of a clipping plane.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "interpolate vertices at clip planes"
+)]
+fn clip(points: &[[f64; 3]], distance: impl Fn([f64; 3]) -> f64) -> Vec<[f64; 3]> {
+    let mut clipped = Vec::new();
+    for (start, end) in edges(points) {
+        let from = distance(start);
+        let to = distance(end);
+        if (from >= 0.) != (to >= 0.) {
+            let fraction = from / (from - to);
+            clipped.push(from_fn(|axis| {
+                start[axis] + fraction * (end[axis] - start[axis])
+            }));
+        }
+        if to >= 0. {
+            clipped.push(end);
+        }
+    }
+    clipped
+}
+
+/// A hull may pass under higher land. Reject it if it actually covers any
+/// dry terrain surface at water depth.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::suboptimal_flops,
+    reason = "clip terrain to the volume and measure its projected area"
+)]
+fn covers_dry_floor(outline: &[[f32; 3]], bottom: f32, top: f32, baked: &RegionMesh) -> bool {
+    let boundary: Vec<_> = outline.iter().map(|point| point.map(f64::from)).collect();
+    let lower = f64::from(bottom);
+    let upper = f64::from(top) - 0.01;
+    baked
+        .triangles
+        .iter()
+        .filter(|face| !face.water && !face.underwater)
+        .any(|face| {
+            let points = face.vertices.map(|vertex| vertex.pos.map(f64::from));
+            if points.iter().all(|point| point[2] > upper)
+                || points.iter().all(|point| point[2] < lower)
+            {
+                return false;
+            }
+            let mut clipped = clip(&clip(&points, |point| point[2] - lower), |point| {
+                upper - point[2]
+            });
+            for (start, end) in edges(&boundary) {
+                clipped = clip(&clipped, |point| cross(start, end, point));
+                if clipped.len() < 3 {
+                    return false;
+                }
+            }
+            let area = edges(&clipped)
+                .map(|(left, right)| left[0] * right[1] - left[1] * right[0])
+                .sum::<f64>();
+            area.abs() > 0.02
+        })
+}
+
+/// Build one hull per level when it can extend under land without flooding
+/// dry floors. Otherwise partition the exact water footprint into convex pieces.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "derive local depths and whole-unit bottoms from scaled terrain heights"
+)]
+pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
+    let size = 64. * baked.scale;
+    let mut beds = BTreeMap::<[i32; 2], f32>::new();
+    for triangle in baked
+        .triangles
+        .iter()
+        .filter(|triangle| triangle.underwater)
+    {
+        let lowest = triangle
+            .vertices
+            .into_iter()
+            .map(|vertex| vertex.pos[2])
+            .fold(f32::INFINITY, f32::min);
+        let _: &mut f32 = beds
+            .entry(tile(triangle, size))
+            .and_modify(|height| *height = height.min(lowest))
+            .or_insert(lowest);
+    }
+    let triangles: Vec<_> = baked
+        .triangles
+        .iter()
+        .filter(|triangle| triangle.water)
+        .cloned()
+        .collect();
+    let levels = pool_levels(&triangles);
+    let mut pools = BTreeMap::<u32, Vec<Triangle>>::new();
+    for (mut triangle, level) in triangles.into_iter().zip(levels) {
+        for vertex in &mut triangle.vertices {
+            vertex.pos[2] = level;
+        }
+        pools.entry(level.to_bits()).or_default().push(triangle);
+    }
+    let mut volumes = Vec::new();
+    for (level, pool_faces) in pools {
+        let top = f32::from_bits(level);
+        let lowest = |triangle: &Triangle| {
+            beds.get(&tile(triangle, size))
+                .copied()
+                .unwrap_or(top)
+                .min(top)
+        };
+        let bottom = (pool_faces.iter().map(lowest).fold(top, f32::min) - 1.).floor();
+        let hull = outline(&pool_faces);
+        if (3..=126).contains(&hull.len()) && !covers_dry_floor(&hull, bottom, top, baked) {
+            volumes.push(Volume {
+                surface: hull.into_iter().map(compiled_position).collect(),
+                bottom,
+            });
+        } else {
+            let mut depth_groups = BTreeMap::<u32, Vec<Triangle>>::new();
+            for triangle in pool_faces {
+                let depth = (lowest(&triangle) - 1.).floor();
+                depth_groups
+                    .entry(depth.to_bits())
+                    .or_default()
+                    .push(triangle);
+            }
+            for (depth, group) in depth_groups {
+                volumes.extend(physics::patches(&group).into_iter().map(|patch| Volume {
+                    surface: patch.into_iter().map(compiled_position).collect(),
+                    bottom: f32::from_bits(depth),
+                }));
+            }
+        }
+    }
+    volumes
+}
 
 /// Side length of the native water texture.
 const SIZE: i32 = 64;

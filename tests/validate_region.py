@@ -228,6 +228,9 @@ def validate(root: str | Path) -> None:
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
+    skip_collision = manifest.get("skipCollision", False)
+    water_volumes = manifest["waterVolumes"]
+    assert bool(water_volumes) == (not skip_collision and manifest["waterTriangles"] > 0)
     namespace_root = root.parents[1]
     assert len(manifest["trianglesPerFloor"]) == 4
     assert manifest["trianglesPerFloor"][0] > 0
@@ -247,7 +250,6 @@ def validate(root: str | Path) -> None:
     ceiling_hulls = 0
     collision_vertices = 0
     collision_faces = 0
-    terrain_physics_bytes = 0
     for model in manifest["models"]:
         prop = model["surfaceProp"]
         assert model["model"] == f"{model_root}/{prop}.mdl"
@@ -264,7 +266,7 @@ def validate(root: str | Path) -> None:
             assert not ids.intersection(group), "DMX bodies share UUIDs within a model"
             ids.update(group)
         qc = (source / "model.qc").read_text()
-        assert f"$surfaceprop {prop}\n" in qc
+        assert (f"$surfaceprop {prop}\n" in qc) != skip_collision
         underside_paths = sorted(source.glob("underside_*.dmx"))
         for underside_path in underside_paths:
             group, _, faces = parse_dmx(underside_path, max_triangles)
@@ -274,11 +276,23 @@ def validate(root: str | Path) -> None:
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(underside_paths)
         mdl = namespace_root / model["model"]
         physics = mdl.with_suffix(".phy")
-        if prop == "water":
+        if skip_collision or prop == "water":
             assert model["solid"] is False
+            assert "$collisionmodel" not in qc
             assert not (source / "collision.dmx").exists()
             if compiled:
                 assert not physics.exists()
+        if prop == "water":
+            if water_volumes:
+                for volume in water_volumes:
+                    top = volume["surface"]
+                    bottom = volume["bottom"]
+                    assert 3 <= len(top) <= 126
+                    assert len({point[2] for point in top}) == 1
+                    assert bottom == math.floor(bottom)
+                    assert bottom < top[0][2]
+                if region == "48_48":
+                    assert len(water_volumes) == 2
             mins, maxs = manifest["waterBounds"]
             assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
             assert mins[2] == math.floor(mins[2])
@@ -287,7 +301,7 @@ def validate(root: str | Path) -> None:
                 axes = list(zip(*positions, strict=True))
                 assert all(round(mins[axis], 2) == min(axes[axis]) for axis in range(2))
                 assert all(round(maxs[axis], 2) == max(axes[axis]) for axis in range(3))
-        else:
+        elif not skip_collision:
             assert model["solid"] is True
             assert '$collisionmodel "collision.dmx"' in qc
             pieces = re.search(r"(?m)^\s*\$maxconvexpieces (\d+)$", qc)
@@ -339,7 +353,6 @@ def validate(root: str | Path) -> None:
                 positions = compiled_positions(mdl.with_suffix(".vvd"))
                 assert top_vertices.issubset(positions), f"{prop} collision is misaligned"
                 phy_data = physics.read_bytes()
-                terrain_physics_bytes += len(phy_data)
                 validate_undersides(phy_data, undersides)
                 mdl_data = mdl.read_bytes()
                 size, _, solids, checksum = struct.unpack_from("<4I", phy_data)
@@ -351,12 +364,9 @@ def validate(root: str | Path) -> None:
         "vertices": collision_vertices,
         "triangles": collision_faces,
     }
-    assert collision_vertices <= 20_000
-    assert collision_faces <= 10_000
-    assert terrain_physics_bytes <= 800_000
     assert manifest["collision"] == bool(collision_triangles)
     assert 0 <= collision_triangles <= manifest["triangles"]
-    if region == "50_50":
+    if region == "50_50" and not skip_collision:
         assert collision_triangles == manifest["triangles"] - manifest["waterTriangles"]
         assert ground_hulls > 0
         assert ceiling_hulls > 0
@@ -388,7 +398,7 @@ def validate(root: str | Path) -> None:
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
-        if surface["water"]:
+        if skip_collision or surface["water"]:
             assert '"$surfaceprop"' not in vmt
         else:
             assert f'"$surfaceprop" "{prop}"' in vmt
@@ -411,6 +421,10 @@ def validate(root: str | Path) -> None:
         (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
     )
     assert len(scenery_models) == len(scenery["models"])
+    if skip_collision:
+        assert not scenery["ladders"]
+        assert all(not model["solid"] for model in scenery_models.values())
+        assert all(placement.get("ladder") is None for placement in scenery["placements"])
     solid_batches: list[tuple[Path, Path]] = []
     for placement in scenery["placements"]:
         model = scenery_models[placement["model"]]
@@ -460,7 +474,10 @@ def validate(root: str | Path) -> None:
             expected_native_poses = {1017: 9, 1726: 16, 477: 32, 9642: 32}
             if (expected := expected_native_poses.get(model["animation"])) is not None:
                 assert qc.count("AE_CL_BODYGROUP_SET_VALUE") == expected, source
-            assert (source / "sequence.smd").is_file()
+            sequence = re.search(r'^\$sequence idle "(pose_\d+\.dmx)"', qc, re.MULTILINE)
+            assert sequence
+            assert (source / sequence[1]).is_file()
+            assert "fps 50 numframes " in qc
         if compiled:
             model_path = namespace_root / path
             assert model_path.is_file()
@@ -490,7 +507,7 @@ def validate(root: str | Path) -> None:
             assert expected > 0
             actual = len(compiled_hulls((namespace_root / path.with_suffix(".phy")).read_bytes()))
             assert actual == expected, (path, actual, expected)
-    if region == "50_50":
+    if region == "50_50" and not skip_collision:
         assert solid_batches
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert set(map(str, scenery["modelIds"])) <= collision_models.keys()

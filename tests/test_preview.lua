@@ -229,30 +229,42 @@ hooks.InitPostEntity();
 assert(#entities == 1 and entities[1].model == targetModel);
 assert(entities[1].GarryscapeScenery and entities[1].solid == "6");
 
-local waterVolume, waterSpawnCount = nil, 0;
+local waterIds, waterSpawnCount = {}, 0;
 rawset(_G, "WLWater", {
-    Spawn = function(playerOwner, mins, maxs)
+    SpawnHullGroup = function(playerOwner, hulls)
         assert(playerOwner == nil);
-        assert(waterVolume == nil);
-        assert(mins.x == 5 and mins.y == 10 and mins.z == -12040);
-        assert(maxs.x == 15 and maxs.y == 20 and maxs.z == -12000);
+        assert(#hulls == 32 or #hulls == 1);
+        local hull = hulls[1];
+        assert(#hull == 6);
+        assert(hull[1].x == 5 and hull[1].y == 10 and hull[1].z == -12000);
+        assert(hull[2].x == 5 and hull[2].y == 10 and hull[2].z == -12040);
+        assert(hull[3].x == 15 and hull[3].y == 10 and hull[3].z == -11998);
         waterSpawnCount = waterSpawnCount + 1;
-        waterVolume = waterSpawnCount;
-        return waterVolume;
+        waterIds[waterSpawnCount] = true;
+        return waterSpawnCount;
     end,
     RemoveBox = function(id)
-        assert(waterVolume == id);
-        waterVolume = nil;
+        assert(waterIds[id]);
+        waterIds[id] = nil;
     end
 });
+local volumes = {};
+for index = 1, 33 do
+    volumes[index] = {surface = {{5, 10, 0}, {15, 10, 2}, {5, 20, 0}}, bottom = -40};
+end
 reset("garryscape", {
     models = {{model = "models/garryscape/2009scape/regions/50_50/water.mdl", solid = false}},
-    waterBounds = {{5, 10, -40}, {15, 20, 0}}
+    waterVolumes = volumes
 });
 hooks.InitPostEntity();
-assert(waterVolume == 1 and entities[1].spawned and entities[1].solid == "0");
+assert(waterIds[1] and waterIds[2] and entities[1].spawned and entities[1].solid == "0");
 hooks.PostCleanupMap();
-assert(waterVolume == 1);
+assert(waterIds[1] and waterIds[2]);
 flush();
-assert(waterVolume == 2 and entities[1].removed and entities[2].spawned);
+assert(not waterIds[1] and not waterIds[2] and waterIds[3] and waterIds[4]);
+assert(entities[1].removed and entities[2].spawned);
+config.skipCollision = true;
+hooks.PostCleanupMap();
+flush();
+assert(next(waterIds) == nil and waterSpawnCount == 4);
 print("PASS: terrain spawning/cleanup, map guard, missing-model diagnostic, teleport and noclip");

@@ -87,12 +87,17 @@ impl CollisionCounts {
 pub(super) struct WaterBounds([[f32; 3]; 2]);
 
 /// Write model and collision assets grouped by surface property.
+#[allow(
+    clippy::print_stderr,
+    reason = "report large terrain collision to the user"
+)]
 pub(super) fn write_models(
     baked: &RegionMesh,
     root: &Path,
     region_path: &str,
     props: &[String],
     max_triangles: NonZeroUsize,
+    skip_collision: bool,
 ) -> Result<(Vec<TerrainModel>, Option<WaterBounds>, CollisionCounts)> {
     let mut groups: BTreeMap<&str, Vec<Triangle>> = BTreeMap::new();
     for triangle in &baked.triangles {
@@ -108,11 +113,18 @@ pub(super) fn write_models(
         let model = format!("garryscape/{region_path}/{prop}");
         let source = root.join("source").join(prop);
         fs::create_dir_all(&source)?;
-        let collision = super::dmx::write(&triangles, &source, region_path, prop, max_triangles)?;
+        let collision = super::dmx::write(
+            &triangles,
+            &source,
+            region_path,
+            prop,
+            max_triangles,
+            skip_collision,
+        )?;
         counts.vertices = counts.vertices.saturating_add(collision.vertices);
         counts.triangles = counts.triangles.saturating_add(collision.triangles);
-        let solid = prop != "water";
-        if !solid {
+        let solid = prop != "water" && !skip_collision;
+        if prop == "water" {
             water = Some(water_bounds(&triangles, baked));
         }
         models.push(TerrainModel {
@@ -122,7 +134,9 @@ pub(super) fn write_models(
         });
     }
     ensure!(!models.is_empty(), "Region has no terrain models");
-    counts.check("Combined terrain")?;
+    if let Err(warning) = counts.check("Combined terrain") {
+        eprintln!("Warning: {warning}");
+    }
     Ok((models, water, counts))
 }
 
@@ -131,7 +145,7 @@ pub(super) fn write_models(
     clippy::float_arithmetic,
     reason = "quarter-turn coordinate conversion"
 )]
-fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+pub(super) fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
     [-y, x, z]
 }
 

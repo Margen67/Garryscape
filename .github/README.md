@@ -103,17 +103,25 @@ Each surface property compiles into its own model. Its QC splits render geometry
 into bodies using the configured maximum triangle count.
 The format is Source's `model 1` / `keyvalues2 1` DMX.
 
+Use `./convert.ps1 regions 50 50 -SkipCollision` to export and install
+terrain and scenery without physics meshes, ladder entities, or Waterleveler
+volumes. Water visuals and scenery animations are still exported. Use
+`--skip-collision` when invoking the Rust converter directly.
+
 Edit the region texture-to-surface mapping in [collision/2009scape/textures.json](../collision/2009scape/textures.json).
 
-Terrain and standalone scenery collision are capped at 20,000 DMX vertices,
-10,000 DMX triangles, and 800,000 bytes in the compiled `.phy` file. These
-limits also apply to all terrain models in a region combined. The converter checks DMX input before
-compilation. The launcher checks physics sizes before installing both fresh
-builds and cached output.
+The terrain collision budgets are 20,000 DMX vertices, 10,000 DMX triangles,
+and 800,000 bytes of compiled `.phy` files across the region. Exceeding a
+terrain budget prints a warning and continues. Standalone scenery models
+still fail if they exceed those thresholds individually. The converter checks
+DMX input before compilation. The launcher checks physics sizes before
+installing both fresh builds and cached output.
 The converter warns once per unmapped texture ID and uses concrete. StudioMDL
 bakes each solid model's terrain hulls into its Source physics companion. The water model stays
-non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds one
-invisible box over the exported water bounds.
+non-solid, and [Waterleveler](https://github.com/Margen67/Waterleveler) adds
+invisible convex volumes with flat tops and bottoms based on local underwater
+terrain. A volume can extend under higher terrain where it cannot flood a dry
+floor.
 
 The converter retains the cache's shaped terrain triangles and the original
 texture-repeat scale. It loads both the four-floor surface map (`m50_50`) and

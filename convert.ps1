@@ -16,6 +16,7 @@ param(
     [string]$Addon = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape',
     [string]$PreviewModel,
     [switch]$PreviewOnly,
+    [switch]$SkipCollision,
     [switch]$Rebuild,
     [Alias('h')][switch]$Help
 )
@@ -82,6 +83,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -Addon PATH       Compiled model and material destination
   -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
   -PreviewOnly      Export glTF, DMX, QC and materials without compiling or installing
+  -SkipCollision    Export terrain and scenery without physics or movement volumes
   -Rebuild          Regenerate converted assets
 Only terrain is implemented. Region coordinates are required.
 '@
@@ -164,6 +166,7 @@ try {
         '--output', $Output
     )
     if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
+    if ($SkipCollision) { $converterArgs += '--skip-collision' }
     if ($Rebuild) { $converterArgs += '--rebuild' }
     $namespaceOutput = Join-Path $Output $Name
     [void][IO.Directory]::CreateDirectory($namespaceOutput)
@@ -362,15 +365,17 @@ try {
             ($entry.source -and $entry.model.StartsWith("models/garryscape/$region/", [StringComparison]::Ordinal))) { continue }
         $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
         $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
-        if ($physicsBytes -gt $maxPhysicsBytes) {
+        if ($entry.model -cin $terrainModelPaths) {
+            $terrainPhysicsBytes += $physicsBytes
+        }
+        elseif ($physicsBytes -gt $maxPhysicsBytes) {
             throw ("Model $($entry.model) exceeds the collision PHY budget: " +
                 "$physicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $namespaceOutput.")
         }
-        if ($entry.model -cin $terrainModelPaths) { $terrainPhysicsBytes += $physicsBytes }
     }
     if ($terrainPhysicsBytes -gt $maxPhysicsBytes) {
-        throw ('Combined terrain collision exceeds the PHY budget: ' +
-            "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes). Outputs retained at $namespaceOutput.")
+        Write-Warning ('Combined terrain collision exceeds the PHY budget: ' +
+            "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes).")
     }
 
     if (!$reuse) {

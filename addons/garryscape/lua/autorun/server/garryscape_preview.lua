@@ -35,7 +35,8 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
----@field waterBounds? number[][]
+---@field waterVolumes? GarryscapeWaterVolume[]
+---@field skipCollision? boolean
 ---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
 local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
@@ -65,29 +66,57 @@ hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
     end);
 end);
 
+---@class GarryscapeWaterVolume
+---@field surface number[][]
+---@field bottom number
+
 ---@class GarryscapeWaterleveler
----@field Spawn fun(ply: Player?, mins: Vector, maxs: Vector): number?, string?
+---@field SpawnHullGroup? fun(ply: Player?, hulls: Vector[][]): number?, string?
 ---@field RemoveBox fun(id: number)
 ---@type GarryscapeWaterleveler?
 local waterApi;
----@type number?
-local waterId;
+---@type number[]
+local waterIds = {};
 
----@param bounds number[][]
-local function spawnWater(bounds)
+local function removeWater()
+    if waterApi then
+        for _, id in ipairs(waterIds) do waterApi.RemoveBox(id); end
+    end
+    waterIds = {};
+end
+
+---@param volumes GarryscapeWaterVolume[]
+local function spawnWater(volumes)
     waterApi = rawget(_G, "WLWater") --[[@as GarryscapeWaterleveler?]];
-    if not waterApi then
-        ErrorNoHalt("[Garryscape] Waterleveler is unavailable; terrain water has no volume.\n");
+    if not waterApi or not waterApi.SpawnHullGroup then
+        ErrorNoHalt("[Garryscape] Waterleveler hull groups are unavailable; terrain water has no volume.\n");
         return;
     end
 
-    local mins, maxs = bounds[1], bounds[2];
-    -- The default Waterleveler box draws no surface. The cache mesh provides the visuals.
-    local lower = Vector(origin.x + mins[1], origin.y + mins[2], origin.z + mins[3]);
-    local upper = Vector(origin.x + maxs[1], origin.y + maxs[2], origin.z + maxs[3]);
-    local id, err = waterApi.Spawn(nil, lower, upper);
-    waterId = id;
-    if not id then ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n"); end
+    -- The cache mesh supplies the visible surface. Waterleveler accepts up to 32 hulls per group.
+    local index = 1;
+    while index <= #volumes do
+        local hulls = {};
+        local level = volumes[index].surface[1][3];
+        while index <= #volumes and #hulls < 32 and volumes[index].surface[1][3] == level do
+            local volume = volumes[index];
+            local hull = {};
+            for _, vertex in ipairs(volume.surface) do
+                local east, north = origin.x + vertex[1], origin.y + vertex[2];
+                hull[#hull + 1] = Vector(east, north, origin.z + vertex[3]);
+                hull[#hull + 1] = Vector(east, north, origin.z + volume.bottom);
+            end
+            hulls[#hulls + 1] = hull;
+            index = index + 1;
+        end
+        local id, err = waterApi.SpawnHullGroup(nil, hulls);
+        if not id then
+            removeWater();
+            ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n");
+            return;
+        end
+        waterIds[#waterIds + 1] = id;
+    end
 end
 
 ---@param ent Entity
@@ -190,10 +219,7 @@ end
 
 local function spawnTerrain()
     isolatedModel = nil;
-    if waterApi and waterId then
-        waterApi.RemoveBox(waterId);
-        waterId = nil;
-    end
+    removeWater();
     for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
         ent:Remove();
     end
@@ -227,7 +253,9 @@ local function spawnTerrain()
             ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");
         end
     end
-    if config.waterBounds then spawnWater(config.waterBounds); end
+    if not config.skipCollision and config.waterVolumes and #config.waterVolumes > 0 then
+        spawnWater(config.waterVolumes);
+    end
     if spawnScenery:GetBool() and config.scenery then
         ---@type {ent: Entity, heights: number[]}[]
         local ladders = {};

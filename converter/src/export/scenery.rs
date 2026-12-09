@@ -771,7 +771,7 @@ pub(crate) fn write(
 
     scale: f32,
     max_triangles: NonZeroUsize,
-
+    skip_collision: bool,
     placements: Vec<Placement>,
 ) -> Result<Export> {
     let model_surfaces = model_collision()?;
@@ -790,7 +790,11 @@ pub(crate) fn write(
     library_lock.lock()?;
     let mut decoder = None;
     let mut groups = BTreeMap::new();
-    for placement in placements {
+    for mut placement in placements {
+        if skip_collision {
+            placement.solid = false;
+            placement.ladder = None;
+        }
         let key = Variant {
             animation: placement.animation,
             scale: placement.scale,
@@ -952,7 +956,8 @@ pub(crate) fn write(
                             .all(|byte| byte.is_ascii_lowercase() || byte == b'_'),
                     "Invalid scenery surface property {surface:?} for {model_id}"
                 );
-                let base_variant = variant.animation.is_none()
+                let base_variant = !skip_collision
+                    && variant.animation.is_none()
                     && variant.scale == [128; 3]
                     && variant.contour.is_none()
                     && !variant.mirror
@@ -1227,7 +1232,7 @@ pub(crate) fn write(
                             &mut result.ladders,
                             root,
                         )?
-                    } else if !asset.solid {
+                    } else if !asset.solid && (!skip_collision || asset.render_alpha.is_none()) {
                         batches
                             .nonsolid_textures
                             .extend(asset.textures.iter().cloned());
