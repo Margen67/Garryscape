@@ -1,8 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 local skybox = CreateClientConVar("garryscape_skybox", "tan", true, false, "Garryscape skybox: tan, black, or disabled.");
+local colors = {tan = Color(200, 176, 132), black = color_black};
+local function validateSkybox()
+    local mode = skybox:GetString();
+    if mode ~= "disabled" and not colors[mode] then skybox:Revert(); end
+end
+cvars.AddChangeCallback("garryscape_skybox", validateSkybox, "Garryscape.SkyboxMode");
+validateSkybox();
 if game.GetMap():lower() ~= "garryscape" then return; end
 
-local colors = {tan = Color(200, 176, 132), black = color_black};
 local minimum = Vector(-12288, -12288, -14050);
 local maximum = Vector(12288, 12288, 6144);
 local hookId = "Garryscape.Skybox";

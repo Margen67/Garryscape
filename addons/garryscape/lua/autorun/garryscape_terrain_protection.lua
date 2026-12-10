@@ -9,12 +9,23 @@ local modelLabels;
 local modelLabelDistance;
 ---@type ConVar?
 local modelLabelSurface;
+local labelDistanceMinimum, labelDistanceMaximum = 64, 4096;
+local surfaceOptions = {"all", "none", "concrete", "dirt", "glass", "grass", "gravel",
+    "sand", "solidmetal", "tile", "water", "wood"};
 if CLIENT then
-    terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false);
-    sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false);
-    modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false);
-    modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "640", true, false);
+    terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false, "", 0, 1);
+    sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false, "", 0, 1);
+    modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false, "", 0, 1);
+    modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "100", true, false, "",
+        labelDistanceMinimum, labelDistanceMaximum);
     modelLabelSurface = CreateClientConVar("garryscape_model_id_surface", "all", true, false);
+    local function validateSurface()
+        if modelLabelSurface and not table.HasValue(surfaceOptions, modelLabelSurface:GetString()) then
+            modelLabelSurface:Revert();
+        end
+    end
+    cvars.AddChangeCallback("garryscape_model_id_surface", validateSurface, "Garryscape.ModelLabelSurface");
+    validateSurface();
     hook.Add("AddToolMenuCategories", "Garryscape.Settings", function()
         spawnmenu.AddToolCategory("Utilities", "Garryscape", "Garryscape");
     end);
@@ -24,13 +35,13 @@ if CLIENT then
             panel:CheckBox("Terrain glowing", "garryscape_glow_terrain");
             panel:CheckBox("Object glowing", "garryscape_glow_models");
             panel:CheckBox("Show model IDs", "garryscape_model_ids");
-            panel:NumSlider("Model ID draw distance", "garryscape_model_id_distance", 64, 4096, 0);
+            panel:NumSlider("Model ID draw distance", "garryscape_model_id_distance",
+                labelDistanceMinimum, labelDistanceMaximum, 0);
             local surfaces = panel:ComboBox("Model ID surface property", "garryscape_model_id_surface");
             local selected = modelLabelSurface and modelLabelSurface:GetString() or "all";
-            surfaces:AddChoice("All", "all", selected == "all");
-            for _, name in ipairs({"none", "concrete", "dirt", "glass", "grass", "gravel",
-                "sand", "solidmetal", "tile", "water", "wood"}) do
-                surfaces:AddChoice(name == "none" and "None" or name, name, selected == name);
+            for _, name in ipairs(surfaceOptions) do
+                local label = name == "all" and "All" or (name == "none" and "None" or name);
+                surfaces:AddChoice(label, name, selected == name);
             end
             panel:CheckBox("Custom water shader", "garryscape_water_shader");
             panel:CheckBox("Water fog", "garryscape_water_fog");
@@ -132,7 +143,7 @@ if CLIENT then
         if not modelLabels or not modelLabels:GetBool() then return; end
         local eye = EyePos();
         local direction = EyeAngles():Forward();
-        local distance = modelLabelDistance and math.Clamp(modelLabelDistance:GetFloat(), 64, 4096) or 640;
+        local distance = modelLabelDistance and modelLabelDistance:GetInt() or 100;
         local maxDistance = distance * distance;
         local filter = modelLabelSurface and modelLabelSurface:GetString() or "all";
         render.PushFilterMag(TEXFILTER.POINT);

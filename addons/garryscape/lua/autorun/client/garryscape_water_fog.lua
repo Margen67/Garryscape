@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-local customShader = CreateClientConVar("garryscape_water_shader", "1", true, false, "Use the custom HD water shader.");
-local enabled = CreateClientConVar("garryscape_water_fog", "1", true, false, "Render depth-based water fog.");
+local customShader = CreateClientConVar("garryscape_water_shader", "1", true, false,
+    "Use the custom HD water shader.", 0, 1);
+local enabled = CreateClientConVar("garryscape_water_fog", "1", true, false, "Render depth-based water fog.", 0, 1);
 if game.GetMap():lower() ~= "garryscape" then return; end
 
 local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME");

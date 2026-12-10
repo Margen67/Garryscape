@@ -198,7 +198,8 @@ of the model part's texture IDs map to the same surface in
 [collision/2009scape/textures.json](../collision/2009scape/textures.json). Otherwise
 it uses concrete. A two-part glass asset lists its frame surface first and glass
 second. A `water` surface or `"solid": false` disables collision.
-Omit `solid` to use the cache's clipping flag. Set `passableToPlayers` to
+An explicit collision shape, hull budget, or face selection enables collision.
+Otherwise, omitting `solid` uses the cache's clipping flag. Set `passableToPlayers` to
 override door detection for player movement. An optional `opacityScale` from 0
 to 1 multiplies native face opacity on models with layered transparency.
 

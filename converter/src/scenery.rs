@@ -172,12 +172,32 @@ pub(crate) struct ModelCollision {
     pub opaque_textures: Vec<u16>,
     /// Use one representative side of a thin double-sided pane.
     pub single_pane_side: Option<bool>,
+    /// Use one native UV projection across a planar pane with mismatched face UVs.
+    #[serde(default)]
+    pub consistent_pane_uv: bool,
     /// Override the collision shape of the secondary material group.
     pub secondary_complexity: Option<CollisionComplexity>,
     /// Export the exact native geometry for each changing pose.
     pub exact_poses: Option<bool>,
     /// Level boundaries of the visible mesh to close.
     pub visual_caps: Option<VisualCaps>,
+}
+
+impl ModelCollision {
+    /// Explicitly configured collision geometry takes precedence over cache clipping.
+    fn solid_for(&self, cache_solid: bool) -> bool {
+        self.solid.unwrap_or_else(|| {
+            cache_solid
+                || self.complexity != CollisionComplexity::Auto
+                || self.secondary_complexity.is_some()
+                || self.max_pieces.is_some()
+                || self.profile.is_some()
+                || self.collision_textures.is_some()
+                || !self.collision_prisms.is_empty()
+                || !self.secondary_collision_prisms.is_empty()
+                || !self.collision_wedges.is_empty()
+        })
+    }
 }
 
 /// Read the shared model collision configuration.
@@ -613,12 +633,11 @@ pub(crate) fn load(
                     if quadrant & 1 != 0 {
                         model_scale.swap(0, 2);
                     }
-                    let baked_contour = collision
-                        .get(&model)
-                        .is_some_and(|config| config.ground_contour);
-                    let align_ground = def.align_ground
-                        || (shape == 22
-                            && model_config.is_some_and(|config| config.ground_lift.is_some()));
+                    let configured_contour =
+                        model_config.is_some_and(|config| config.ground_contour);
+                    let baked_contour =
+                        configured_contour || (matches!(shape, 0..=3 | 9) && def.align_ground);
+                    let align_ground = def.align_ground || configured_contour;
                     let contour = (align_ground && baked_contour)
                         .then(|| {
                             let heights = [
@@ -687,10 +706,7 @@ pub(crate) fn load(
                         yaw,
                         slope,
                         contour,
-                        solid: collision
-                            .get(&model)
-                            .and_then(|config| config.solid)
-                            .unwrap_or(solid),
+                        solid: model_config.map_or(solid, |config| config.solid_for(solid)),
                         passable_to_players: collision
                             .get(&model)
                             .and_then(|config| config.passable_to_players)

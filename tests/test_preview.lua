@@ -5,6 +5,14 @@
 local script = "addons/garryscape/lua/autorun/server/garryscape_preview.lua";
 net = {Receive = function() end};
 local hooks, timers, map, config, entities, errors, validModel;
+local previewSelection = "";
+local onPreviewChange = function() end;
+cvars = {
+    AddChangeCallback = function(name, callback)
+        assert(name == "garryscape_preview_model");
+        onPreviewChange = callback;
+    end
+};
 ---@param x number
 ---@param y number
 ---@param z number
@@ -84,7 +92,10 @@ timer = {
 function CreateConVar(name, default)
     if name == "garryscape_preview_model" then
         assert(default == "");
-        return {GetString = function() return {Trim = function() return ""; end}; end} --[[@as ConVar]];
+        return {
+            GetString = function() return {Trim = function() return previewSelection; end}; end,
+            Revert = function() previewSelection = default; end
+        } --[[@as ConVar]];
     end
     assert(name == "garryscape_spawn_scenery" and default == "1");
     return {GetBool = function() return default == "1"; end} --[[@as ConVar]];
@@ -130,6 +141,7 @@ ents = {
             SetModel = function(self, v) self.model = v; end,
             SetPos = function(self, v) self.pos = v; end,
             SetNW2Int = function() end,
+            SetNW2String = function() end,
             SetNW2Bool = function(self, k, v) self[k] = v; end,
             SetAngles = function(self, v) self.angles = v; end,
             SetKeyValue = function(self, k, v) self[k] = v; end,
@@ -163,6 +175,7 @@ end
 local function reset(whichMap, manifest)
     hooks, timers, map, config = {}, {}, whichMap, manifest;
     entities, errors, validModel = {}, {}, true;
+    previewSelection = "";
     dofile(script);
 end
 
@@ -232,6 +245,12 @@ reset("garryscape", {
 hooks.InitPostEntity();
 assert(#entities == 1 and entities[1].model == targetModel);
 assert(entities[1].GarryscapeScenery and entities[1].solid == "6");
+previewSelection = "no-such-model";
+onPreviewChange();
+assert(previewSelection == "" and #errors == 1);
+previewSelection = targetModel;
+onPreviewChange();
+assert(previewSelection == targetModel and #errors == 1);
 
 local waterIds, waterSpawnCount = {}, 0;
 rawset(_G, "WLWater", {

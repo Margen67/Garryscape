@@ -5,7 +5,7 @@ use crate::{
     scenery::VisualCaps,
     terrain::normalize,
 };
-use core::array::from_fn;
+use core::{array::from_fn, ops::Range};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A position-welded endpoint and its original rendering data.
@@ -265,12 +265,48 @@ fn fill_horizontal_rings(
     }
 }
 
+/// Separate a boundary that bends from an axis-aligned wall into another surface.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::integer_division_remainder_used,
+    reason = "find the longest contiguous flat run in a cyclic boundary"
+)]
+fn split_folded_outline(outline: &[Endpoint]) -> Option<[Vec<Endpoint>; 2]> {
+    let count = outline.len();
+    let mut longest = None;
+    for start in 0..count {
+        for axis in 0..3 {
+            let level = outline[start].vertex.pos[axis];
+            let at_level = |offset: usize| {
+                (outline[(start + offset) % count].vertex.pos[axis] - level).abs() < 0.01
+            };
+            if at_level(count - 1) {
+                continue;
+            }
+            let length = (1..count).take_while(|&offset| at_level(offset)).count() + 1;
+            if (4..count).contains(&length) && longest.is_none_or(|(_, best)| length > best) {
+                longest = Some((start, length));
+            }
+        }
+    }
+    let (start, length) = longest?;
+    let points = |offsets: Range<usize>| {
+        offsets
+            .map(|offset| outline[(start + offset) % count])
+            .collect()
+    };
+    Some([points(0..length), points(length - 1..count + 1)])
+}
+
 /// Append shallow planar caps with outward winding and a neighboring material.
 #[allow(
     clippy::float_arithmetic,
     clippy::indexing_slicing,
     clippy::type_complexity,
     clippy::too_many_lines,
+    clippy::cognitive_complexity,
     reason = "weld exact vertex positions and triangulate the validated boundary loops"
 )]
 pub(super) fn close(
@@ -358,8 +394,7 @@ pub(super) fn close(
             })
         });
         if outline.len() < 3
-            || (next.key != start
-                && (planar || mode == VisualCaps::ClosedBottom || !on_module_edge))
+            || (next.key != start && (mode == VisualCaps::ClosedBottom || !on_module_edge))
         {
             continue;
         }
@@ -396,7 +431,8 @@ pub(super) fn close(
     } else {
         None
     };
-    for (outline, first, material) in outlines {
+    outlines.reverse();
+    while let Some((outline, first, material)) = outlines.pop() {
         let height = first.vertex.pos[2];
         if !planar
             && (outline
@@ -451,17 +487,34 @@ pub(super) fn close(
             [0., 0., area.signum()]
         };
         if planar
+            && outline.iter().any(|corner| {
+                let distance: f32 = (0..3)
+                    .map(|i| (corner.vertex.pos[i] - first.vertex.pos[i]) * normal[i])
+                    .sum();
+                distance.abs() > if mode == VisualCaps::All { 2. } else { 0.5 }
+            })
+        {
+            outlines.extend(
+                (mode == VisualCaps::AboveBase)
+                    .then(|| split_folded_outline(&outline))
+                    .flatten()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|piece| {
+                        piece.first().copied().map(|start| (piece, start, material))
+                    }),
+            );
+            continue;
+        }
+        if planar
             && ((matches!(
                 mode,
                 VisualCaps::Nonvertical | VisualCaps::NonverticalAboveBase
             ) && normal[2].abs() <= 0.017_452_4)
-                || (mode == VisualCaps::NonverticalAboveBase && normal[2] <= -0.98)
-                || outline.iter().any(|corner| {
-                    let distance: f32 = (0..3)
-                        .map(|i| (corner.vertex.pos[i] - first.vertex.pos[i]) * normal[i])
-                        .sum();
-                    distance.abs() > if mode == VisualCaps::All { 2. } else { 0.5 }
-                }))
+                || (mode == VisualCaps::NonverticalAboveBase
+                    && outline
+                        .iter()
+                        .all(|corner| corner.vertex.pos[2] <= bottom + 0.25)))
         {
             continue;
         }
@@ -489,16 +542,80 @@ pub(super) fn close(
             });
         }
     }
-    if mode == VisualCaps::All && triangles.len() == original_count {
-        close(triangles, VisualCaps::Bottom, palette);
+    if planar {
+        back_exposed_slopes(triangles, original_count, mode, bottom);
         return;
     }
-    if !planar
-        && triangles.len() == original_count
+    if triangles.len() == original_count
         && !matches!(mode, VisualCaps::ClosedBottom | VisualCaps::RaisedTwo)
     {
         back_horizontal_faces(triangles, mode, bottom, top);
     }
+}
+
+/// Back sloped sheets whose underside is open, keeping their original footprint and UVs.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    clippy::suboptimal_flops,
+    reason = "compare the surface with downward-facing triangles along a vertical ray"
+)]
+fn back_exposed_slopes(
+    triangles: &mut Vec<Triangle>,
+    original_count: usize,
+    mode: VisualCaps,
+    bottom: f32,
+) {
+    let downsides: Vec<_> = triangles
+        .iter()
+        .map(|face| face.vertices.map(|vertex| vertex.pos))
+        .filter(|&[first, second, third]| cross(first, second, third) < -0.0001)
+        .collect();
+    let exposed: Vec<_> = triangles[..original_count]
+        .iter()
+        .filter(|face| {
+            let [first, second, third] = face.vertices.map(|vertex| vertex.pos);
+            if face.vertices[0].normal[2] <= 0.017_452_4
+                || (matches!(
+                    mode,
+                    VisualCaps::AboveBase | VisualCaps::NonverticalAboveBase
+                ) && [first, second, third]
+                    .iter()
+                    .all(|point| point[2] <= bottom + 0.25))
+            {
+                return false;
+            }
+            let center = from_fn(|axis| (first[axis] + second[axis] + third[axis]) / 3.);
+            !downsides.iter().any(|&[start, middle, end]| {
+                let weight_start = cross(middle, end, center);
+                let weight_middle = cross(end, start, center);
+                let weight_end = cross(start, middle, center);
+                if weight_start > 0. || weight_middle > 0. || weight_end > 0. {
+                    return false;
+                }
+                let height =
+                    (weight_start * start[2] + weight_middle * middle[2] + weight_end * end[2])
+                        / (weight_start + weight_middle + weight_end);
+                height <= center[2] + 0.01
+            })
+        })
+        .map(reverse_face)
+        .collect();
+    triangles.extend(exposed);
+}
+
+/// Reverse the rendering side of one face without changing its material or UVs.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "negate each component of the face normal"
+)]
+fn reverse_face(face: &Triangle) -> Triangle {
+    let mut reverse = face.clone();
+    reverse.vertices.swap(1, 2);
+    for vertex in &mut reverse.vertices {
+        vertex.normal = vertex.normal.map(|component| -component);
+    }
+    reverse
 }
 
 /// Back a single-sided horizontal surface when the model has no closed seam.
@@ -544,14 +661,7 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
                     | VisualCaps::All => false,
                 })
         })
-        .map(|face| {
-            let mut reverse = face.clone();
-            reverse.vertices.swap(1, 2);
-            for vertex in &mut reverse.vertices {
-                vertex.normal = vertex.normal.map(|component| -component);
-            }
-            reverse
-        })
+        .map(reverse_face)
         .collect();
     triangles.extend(extra);
 }

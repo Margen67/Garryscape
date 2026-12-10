@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
-local spawnScenery = CreateConVar("garryscape_spawn_scenery", "1", 0, "Spawn scenery when loading Garryscape.");
+local spawnScenery = CreateConVar("garryscape_spawn_scenery", "1", 0, "Spawn scenery when loading Garryscape.", 0, 1);
 local previewModel = CreateConVar("garryscape_preview_model", "", 0,
     "Preview one installed model by cache ID or full model path. Empty loads the region.");
 ---@type Entity?
@@ -42,6 +42,18 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
 local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
+local function validatePreviewModel()
+    local selection = previewModel:GetString():Trim():lower();
+    if selection == "" or selection == "region" then return; end
+    for _, entry in ipairs(config and config.scenery and config.scenery.models or {}) do
+        if entry.model == selection or entry.model:match("/models/(%d+)/") == selection then return; end
+    end
+    ErrorNoHalt("[Garryscape] Model is unavailable in this addon: " .. selection .. "\n");
+    previewModel:Revert();
+end
+cvars.AddChangeCallback("garryscape_preview_model", validatePreviewModel, "Garryscape.PreviewModel");
+validatePreviewModel();
+
 util.AddNetworkString("Garryscape.ModelLabels");
 ---@type table<Player, number>
 local labelRequests = setmetatable({}, {__mode = "k"});
