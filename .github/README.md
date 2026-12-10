@@ -193,14 +193,14 @@ The exporter keeps strongly contrasting face colors on a shared texture in
 separate material groups, within the model material budget.
 
 Edit [collision/2009scape/models.json](../collision/2009scape/models.json) to control baked scenery
-collision. Each entry has a `surfaceprop` array. An empty array inherits a surface if all
-of the model part's texture IDs map to the same surface in
+collision. A `surfaceprop` array with an explicit surface enables collision. Omit
+the array to use the cache's clipping flag. A collidable model part without an explicit
+surface inherits one if all its texture IDs map to the same surface in
 [collision/2009scape/textures.json](../collision/2009scape/textures.json). Otherwise
 it uses concrete. A two-part glass asset lists its frame surface first and glass
-second. A `water` surface or `"solid": false` disables collision.
-An explicit collision shape, hull budget, or face selection enables collision.
-Otherwise, omitting `solid` uses the cache's clipping flag. Set `passableToPlayers` to
-override door detection for player movement. An optional `opacityScale` from 0
+second. A `water` surface or `"solid": false` disables collision. Set
+`"solid": "passableToPlayers"` to keep physics collision while letting players through.
+`"solid": true` is rejected. An optional `opacityScale` from 0
 to 1 multiplies native face opacity on models with layered transparency.
 
 Omit `complexity` for automatic collision. Options include `box`, `treads`,

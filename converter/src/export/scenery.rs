@@ -1106,9 +1106,8 @@ pub(crate) fn write(
             };
             for (part_index, &part) in parts.iter().enumerate() {
                 let glass = matches!(part, Part::Glass(true));
-                let collision_enabled = solid
-                    && !config.surfaceprop.iter().any(|prop| prop == "water")
-                    && !(part_index == 1 && config.nonsolid_secondary == Some(true));
+                let collision_enabled =
+                    solid && !(part_index == 1 && config.nonsolid_secondary == Some(true));
                 let variant_key = crc32fast::hash(&serde_json::to_vec(&(
                     &variant,
                     collision_enabled,
@@ -1225,6 +1224,7 @@ pub(crate) fn write(
                 let native_surface = config
                     .surfaceprop
                     .get(part_index)
+                    .filter(|prop| prop.as_str() != "default")
                     .or(fallback)
                     .map_or("concrete", String::as_str);
                 let part_solid = collision_enabled && native_surface != "water";

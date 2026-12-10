@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use core::num::NonZeroUsize;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -110,16 +110,46 @@ pub(crate) enum VisualCaps {
     All,
 }
 
+/// Explicit player clipping mode for a cache model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SolidMode {
+    /// Suppress all collision.
+    Disabled,
+    /// Keep physics collision while allowing players through.
+    PassableToPlayers,
+}
+
+/// Reject the old boolean opt-in and report the supported choices.
+fn deserialize_solid<'de, D>(deserializer: D) -> Result<Option<SolidMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Bool(false) => Ok(Some(SolidMode::Disabled)),
+        serde_json::Value::String(mode) if mode == "passableToPlayers" => {
+            Ok(Some(SolidMode::PassableToPlayers))
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(true)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => Err(D::Error::custom(
+            "solid must be false or \"passableToPlayers\"; use surfaceprop to opt into collision",
+        )),
+    }
+}
+
 /// Optional collision and surface overrides for one cache model.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ModelCollision {
     /// Surface properties for the model and optional second material group.
+    #[serde(default)]
     pub surfaceprop: Vec<String>,
-    /// Override the cache location clipping flag.
-    pub solid: Option<bool>,
-    /// Keep `VPhysics` for other objects while letting players through.
-    pub passable_to_players: Option<bool>,
+    /// Override the cache location clipping mode.
+    #[serde(default, deserialize_with = "deserialize_solid")]
+    pub solid: Option<SolidMode>,
     /// Omit this asset from the installed scene.
     pub skip: Option<bool>,
     /// Lowest and highest usable ladder rung in native height units.
@@ -182,19 +212,13 @@ pub(crate) struct ModelCollision {
 }
 
 impl ModelCollision {
-    /// Explicitly configured collision geometry takes precedence over cache clipping.
+    /// Use explicit surface properties first, then fall back to native clipping.
     fn solid_for(&self, cache_solid: bool) -> bool {
-        self.solid.unwrap_or_else(|| {
-            cache_solid
-                || self.complexity != CollisionComplexity::Auto
-                || self.secondary_complexity.is_some()
-                || self.max_pieces.is_some()
-                || self.profile.is_some()
-                || self.collision_textures.is_some()
-                || !self.collision_prisms.is_empty()
-                || !self.secondary_collision_prisms.is_empty()
-                || !self.collision_wedges.is_empty()
-        })
+        self.solid != Some(SolidMode::Disabled)
+            && !self.surfaceprop.iter().any(|prop| prop == "water")
+            && (cache_solid
+                || self.solid == Some(SolidMode::PassableToPlayers)
+                || self.surfaceprop.iter().any(|prop| prop != "default"))
     }
 }
 
@@ -705,9 +729,9 @@ pub(crate) fn load(
                         slope,
                         contour,
                         solid: model_config.map_or(solid, |config| config.solid_for(solid)),
-                        passable_to_players: collision
-                            .get(&model)
-                            .and_then(|config| config.passable_to_players)
+                        passable_to_players: model_config
+                            .and_then(|config| config.solid)
+                            .map(|mode| mode == SolidMode::PassableToPlayers)
                             .or(def.door)
                             .unwrap_or_else(|| shape <= 3 && door_models.contains(&model)),
                         ladder: model_config
@@ -726,4 +750,27 @@ pub(crate) fn load(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelCollision;
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "valid option combinations are fixtures")]
+    fn surface_overrides_and_solid_modes_control_native_clipping() {
+        for (config, cache_solid, expected) in [
+            ("{}", true, true),
+            (r#"{"surfaceprop":["default"]}"#, false, false),
+            (r#"{"surfaceprop":["concrete"]}"#, false, true),
+            (r#"{"surfaceprop":["wood"],"solid":false}"#, true, false),
+            (r#"{"surfaceprop":["water"]}"#, true, false),
+            (r#"{"solid":"passableToPlayers"}"#, false, true),
+        ] {
+            let parsed: ModelCollision = serde_json::from_str(config).unwrap();
+            assert_eq!(parsed.solid_for(cache_solid), expected);
+        }
+        assert!(serde_json::from_str::<ModelCollision>(r#"{"solid":true}"#).is_err());
+        assert!(serde_json::from_str::<ModelCollision>(r#"{"passableToPlayers":true}"#).is_err());
+    }
 }
