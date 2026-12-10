@@ -213,9 +213,8 @@ Region previews batch static scenery into shared compiled models. Collidable
 batches are grouped by surface property, player clipping, and location within
 the region. The collision model keeps independent convex hulls, and regional
 scenery batches are exempt from Garryscape's collision budgets. StudioMDL
-still limits a compiled batch to 64 materials. Panes with entity-level opacity
-share batches with the same opacity. Ladders keep their native climb entities when their models are
-batched. Animated scenery uses a separate model with native poses and timing
+still limits a compiled batch to 64 materials. Pane opacity is baked into the
+material. Ladders keep their native climb entities when their models are batched. Animated scenery uses a separate model with native poses and timing
 compiled into its idle sequence. Single-model preview uses the original cache
 model IDs. Terrain, scenery, and single-model preview props disable dynamic
 shadow casting.

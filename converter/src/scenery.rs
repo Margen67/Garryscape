@@ -100,6 +100,12 @@ pub(crate) enum VisualCaps {
     AboveBase,
     /// Preserve vertical side seams.
     Nonvertical,
+    /// Preserve vertical seams and the grounded underside.
+    NonverticalAboveBase,
+    /// Fill only closed horizontal underside loops.
+    ClosedBottom,
+    /// Keep the two lowest horizontal undersides open.
+    RaisedTwo,
     /// Close planar seams in any orientation.
     All,
 }
@@ -155,10 +161,21 @@ pub(crate) struct ModelCollision {
     /// Preserve both sides of an authored decorative sheet.
     #[serde(default)]
     pub two_sided: bool,
-    /// Optional Source entity alpha for the model’s separate glass pane.
+    /// Optional opacity multiplier for the model’s separate glass pane.
     pub glass_alpha: Option<u8>,
     /// Multiply native face opacity for translucent models with overlapping layers.
     pub opacity_scale: Option<f32>,
+    /// Raise flat ground overlays in Source units.
+    pub ground_lift: Option<f32>,
+    /// Keep these textures opaque even in animated variants.
+    #[serde(default)]
+    pub opaque_textures: Vec<u16>,
+    /// Use one representative side of a thin double-sided pane.
+    pub single_pane_side: Option<bool>,
+    /// Override the collision shape of the secondary material group.
+    pub secondary_complexity: Option<CollisionComplexity>,
+    /// Export the exact native geometry for each changing pose.
+    pub exact_poses: Option<bool>,
     /// Level boundaries of the visible mesh to close.
     pub visual_caps: Option<VisualCaps>,
 }
@@ -599,7 +616,10 @@ pub(crate) fn load(
                     let baked_contour = collision
                         .get(&model)
                         .is_some_and(|config| config.ground_contour);
-                    let contour = (def.align_ground && baked_contour)
+                    let align_ground = def.align_ground
+                        || (shape == 22
+                            && model_config.is_some_and(|config| config.ground_lift.is_some()));
+                    let contour = (align_ground && baked_contour)
                         .then(|| {
                             let heights = [
                                 world.tile(plane, x, y).height,
@@ -634,6 +654,9 @@ pub(crate) fn load(
                         [0.; 2]
                     };
                     let mut model_position = position;
+                    model_position[2] += model_config
+                        .and_then(|config| config.ground_lift)
+                        .unwrap_or_default();
                     if shape == 5 || (shape == 4 && matches!(model, 25171 | 25172 | 15265)) {
                         // Model-space +X points away from the wall for wall decorations.
                         let (sin, cos) = (yaw as f32).to_radians().sin_cos();

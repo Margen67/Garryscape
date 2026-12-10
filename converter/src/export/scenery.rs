@@ -11,7 +11,7 @@ use crate::{
     textures::{Texture, Textures},
 };
 use anyhow::{ensure, Context as _, Result};
-use core::{array, num::NonZeroUsize, slice::from_ref};
+use core::{array, mem, num::NonZeroUsize, slice::from_ref};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -279,7 +279,10 @@ pub(crate) struct Export {
     model_ids: BTreeSet<u16>,
     /// Native model ID and position for each scenery placement, including batched props.
     #[serde(rename = "modelLabels")]
-    model_labels: Vec<(u16, [f32; 3])>,
+    model_labels: Vec<(u16, [f32; 3], BTreeSet<String>)>,
+    /// Accumulate every exported part at each native placement before batching.
+    #[serde(skip)]
+    label_surfaces: BTreeMap<(u16, [u32; 3]), BTreeSet<String>>,
 }
 
 /// A shared palette retains the distinct HSL face colors without per-face VMTs.
@@ -605,6 +608,8 @@ const fn detail_tint(color: u16) -> u16 {
     clippy::suboptimal_flops,
     clippy::indexing_slicing,
     clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity,
     reason = "decode positions, normals and texture coordinates from validated model indices"
 )]
 /// Convert the native mesh to Source vertices and material bindings.
@@ -616,6 +621,7 @@ fn geometry(
     part: Part,
     config: &ModelCollision,
     colored: &BTreeSet<u16>,
+    reference_vertices: &[[i32; 3]],
 ) -> (Vec<Triangle>, Vec<Binding>, Vec<Vec<u16>>) {
     let glass = if let Part::Glass(pane) = part {
         Some(pane)
@@ -664,7 +670,12 @@ fn geometry(
         .collect();
     let mut top_bounds = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
     if model == 10089 {
-        for &[east, _, north] in &mesh.vertices {
+        for &[east, _, north] in mesh
+            .faces
+            .iter()
+            .filter(|face| face.texture == Some(245))
+            .flat_map(|face| face.indices.iter().map(|&index| &reference_vertices[index]))
+        {
             for (bounds, coordinate) in top_bounds.iter_mut().zip([east as f32, north as f32]) {
                 bounds[0] = bounds[0].min(coordinate);
                 bounds[1] = bounds[1].max(coordinate);
@@ -674,6 +685,7 @@ fn geometry(
     let mut bindings = Vec::new();
     let mut colors = Vec::<Vec<u16>>::new();
     let mut triangles = Vec::new();
+    let mut source_corners = Vec::new();
     let mut pane_triangles = BTreeSet::new();
     let mut two_sided_faces = BTreeSet::new();
     let illustrations = illustration_textures(mesh);
@@ -702,6 +714,12 @@ fn geometry(
             continue;
         }
         if let Some((axis, center, depth)) = pane_layout {
+            if config.single_pane_side == Some(true)
+                && depth < 1.
+                && positions.iter().map(|pos| pos[axis]).sum::<f32>() / 3. > center
+            {
+                continue;
+            }
             if depth < 1. {
                 // Thin cache panes often have the same triangles on both faces.
                 // Draw each projected triangle once and keep both view sides visible.
@@ -740,8 +758,7 @@ fn geometry(
                 .texture
                 .is_some_and(|id| config.smooth_textures.contains(&id))
         {
-            let mut key = positions
-                .map(|point| point.map(|coord| if coord.abs() > 0. { coord.to_bits() } else { 0 }));
+            let mut key = order.map(|index| reference_vertices[index]);
             key.sort_unstable();
             if !two_sided_faces.insert((face.texture, key)) {
                 continue;
@@ -777,7 +794,11 @@ fn geometry(
             .unwrap_or(face.color);
         let material = Binding {
             texture,
-            transparency: face.transparency,
+            transparency: if texture.is_some_and(|id| config.opaque_textures.contains(&id)) {
+                0
+            } else {
+                face.transparency
+            },
             color: (model == 1699 && texture.is_some())
                 .then_some(color)
                 .or_else(|| {
@@ -821,6 +842,7 @@ fn geometry(
                     (east - min_east) / (max_east - min_east).max(1.),
                     (max_north - north) / (max_north - min_north).max(1.),
                 ]
+                .map(|coord| (63. * coord + 0.5) / 64.)
             } else if let Some(uv) = face.uv {
                 uv[if variant.mirror && index != 0 {
                     3_usize - index
@@ -840,6 +862,9 @@ fn geometry(
                 uv,
             }
         });
+        if !config.smooth_textures.is_empty() {
+            source_corners.push(order);
+        }
         triangles.push(Triangle {
             vertices,
             water: false,
@@ -849,7 +874,13 @@ fn geometry(
         });
     }
     if !config.smooth_textures.is_empty() {
-        smooth_normals(&mut triangles, &bindings, &config.smooth_textures);
+        smooth_normals(
+            &mut triangles,
+            &bindings,
+            &config.smooth_textures,
+            &source_corners,
+            reference_vertices,
+        );
     }
     (triangles, bindings, colors)
 }
@@ -857,37 +888,44 @@ fn geometry(
 /// Average normals across welded cloth vertices and preserve material boundaries.
 #[allow(
     clippy::float_arithmetic,
+    clippy::indexing_slicing,
     reason = "sum weighted face normals for the native cloth mesh"
 )]
-fn smooth_normals(triangles: &mut [Triangle], bindings: &[Binding], textures: &[u16]) {
+fn smooth_normals(
+    triangles: &mut [Triangle],
+    bindings: &[Binding],
+    textures: &[u16],
+    corners: &[[usize; 3]],
+    reference: &[[i32; 3]],
+) {
     let selected = |triangle: &Triangle| {
         bindings
             .get(triangle.material)
             .and_then(|binding| binding.texture)
             .filter(|texture| textures.contains(texture))
     };
-    let position = |vertex: Vertex| {
-        vertex
-            .pos
-            .map(|coord| if coord.abs() > 0. { coord.to_bits() } else { 0 })
-    };
     let mut normals = BTreeMap::<_, [f32; 3]>::new();
-    for triangle in triangles.iter() {
+    for (triangle, &indices) in triangles.iter().zip(corners) {
         if let Some(texture) = selected(triangle) {
             let weight = face_normal(triangle.vertices.map(|vertex| vertex.pos));
-            for vertex in triangle.vertices {
-                let sum = normals.entry((texture, position(vertex))).or_default();
+            for index in indices {
+                let sum = normals.entry((texture, reference[index])).or_default();
                 for (component, area) in sum.iter_mut().zip(weight) {
                     *component += area;
                 }
             }
         }
     }
-    for triangle in triangles {
+    for (triangle, &indices) in triangles.iter_mut().zip(corners) {
         if let Some(texture) = selected(triangle) {
-            for vertex in &mut triangle.vertices {
-                if let Some(&normal) = normals.get(&(texture, position(*vertex))) {
-                    if normal.iter().any(|value| value.abs() > 0.0001) {
+            for (vertex, index) in triangle.vertices.iter_mut().zip(indices) {
+                if let Some(&normal) = normals.get(&(texture, reference[index])) {
+                    let facing: f32 = normal
+                        .into_iter()
+                        .zip(vertex.normal)
+                        .map(|(sum, face)| sum * face)
+                        .sum();
+                    if facing > 0.0001 {
                         vertex.normal = terrain::normalize(normal);
                     }
                 }
@@ -1000,12 +1038,7 @@ pub(crate) fn write(
     library_lock.lock()?;
     let mut decoder = None;
     let mut groups = BTreeMap::new();
-    let mut model_labels = Vec::new();
-    let mut visited_labels = BTreeSet::new();
     for mut placement in placements {
-        if visited_labels.insert((placement.model, placement.position.map(f32::to_bits))) {
-            model_labels.push((placement.model, placement.position));
-        }
         if skip_collision {
             placement.solid = false;
             placement.ladder = None;
@@ -1027,7 +1060,6 @@ pub(crate) fn write(
     }
     let mut result = Export {
         cache: cache_key.clone(),
-        model_labels,
         ..Export::default()
     };
     let mut unavailable = BTreeSet::new();
@@ -1112,6 +1144,7 @@ pub(crate) fn write(
                             &mut result.ladders,
                             &vmt_data,
                         )?;
+                        record_labels(&mut result, &asset, &instances);
                         add_asset(&mut result, asset, remaining, &vmt_data, root)?;
                         continue;
                     }
@@ -1136,8 +1169,16 @@ pub(crate) fn write(
                     .context("Missing scenery texture decoder")?;
 
                 let colored = detail_tints(mesh, &variant, config);
-                let (mut triangles, mut bindings, mut colors) =
-                    geometry(mesh, &variant, scale, model_id, part, config, &colored);
+                let (mut triangles, mut bindings, mut colors) = geometry(
+                    mesh,
+                    &variant,
+                    scale,
+                    model_id,
+                    part,
+                    config,
+                    &colored,
+                    &mesh.vertices,
+                );
                 if triangles.is_empty() {
                     continue;
                 }
@@ -1155,8 +1196,16 @@ pub(crate) fn write(
                     (looping, poses) = sequence.poses(mesh);
                     if poses.iter().any(|pose| &pose.1 != mesh) {
                         for (duration, pose) in poses {
-                            let (mut posed_triangles, pose_bindings, pose_colors) =
-                                geometry(&pose, &variant, scale, model_id, part, config, &colored);
+                            let (mut posed_triangles, pose_bindings, pose_colors) = geometry(
+                                &pose,
+                                &variant,
+                                scale,
+                                model_id,
+                                part,
+                                config,
+                                &colored,
+                                &mesh.vertices,
+                            );
                             merge_pose_materials(
                                 &mut posed_triangles,
                                 pose_bindings,
@@ -1167,6 +1216,9 @@ pub(crate) fn write(
                             frames.push((duration, posed_triangles));
                         }
                     }
+                }
+                if frames.iter().all(|frame| frame.1 == triangles) {
+                    frames.clear();
                 }
                 let fallback = common_texture_surface(
                     bindings.iter().filter_map(|binding| binding.texture),
@@ -1256,7 +1308,7 @@ pub(crate) fn write(
                     let texture = binding.texture;
                     let luminous = matches!(
                         (model_id, texture),
-                        (2255 | 3453 | 35878 | 38150, Some(110)) | (36492 | 38150, Some(111))
+                        (2255 | 3453 | 35878 | 38150, Some(110)) | (36492, Some(111))
                     );
                     let uses_palette = texture.is_none();
                     let available = texture.filter(|&id| {
@@ -1306,12 +1358,20 @@ pub(crate) fn write(
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
                         });
                     let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.
-                        * opacity_scale;
+                        * opacity_scale
+                        * if glass {
+                            config
+                                .glass_alpha
+                                .map_or(1., |opacity_byte| f32::from(opacity_byte) / 255.)
+                        } else {
+                            1.
+                        };
                     let is_sunray = matches!(model_id, 36742 | 36743);
                     let effects = match (model_id, texture) {
                         (24521, _) => "",
                         (25171 | 36462 | 41755, _) => "\"$nocull\" \"1\"\n",
-                        _ if glass || config.two_sided || is_sunray => "\"$nocull\" \"1\"\n",
+                        _ if glass => "\"$nocull\" \"1\"\n\"$nodecal\" \"0\"\n",
+                        _ if config.two_sided || is_sunray => "\"$nocull\" \"1\"\n",
                         _ => "",
                     };
                     let cutout = if model_id == 11549 {
@@ -1320,7 +1380,9 @@ pub(crate) fn write(
                         format!("\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if binding.transparency != 0 || config.opacity_scale.is_some() {
                         format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
-                    } else if alpha {
+                    } else if alpha
+                        && !texture.is_some_and(|id| config.opaque_textures.contains(&id))
+                    {
                         "\"$alphatest\" \"1\"\n\"$alphatestreference\" \"0.01\"\n".to_owned()
                     } else {
                         String::new()
@@ -1421,6 +1483,8 @@ pub(crate) fn write(
                         .2 >= 1.
                     {
                         CollisionComplexity::Auto
+                    } else if part_index == 1 {
+                        config.secondary_complexity.unwrap_or(config.complexity)
                     } else {
                         config.complexity
                     },
@@ -1429,9 +1493,9 @@ pub(crate) fn write(
                     prisms,
                 });
                 let animation = variant.animation.filter(|_| !frames.is_empty());
-                let render_alpha = if glass { config.glass_alpha } else { None };
-                let batch_nonsolid =
-                    animation.is_none() && (!skip_collision || render_alpha.is_none());
+                let render_alpha = None;
+                let batch_nonsolid = animation.is_none()
+                    && (!skip_collision || !glass || config.glass_alpha.is_none());
                 let batch_only = !preview_selected
                     && if part_solid {
                         can_batch_solid(animation, &vmt_data)
@@ -1451,6 +1515,7 @@ pub(crate) fn write(
                             frames: &frames,
                             looping,
                             materials: &vmt_data,
+                            exact_poses: config.exact_poses == Some(true),
                         }),
                         max_triangles,
                     )?;
@@ -1493,6 +1558,7 @@ pub(crate) fn write(
                     instances.iter().collect()
                 };
                 super::publish_texture_file(&metadata, &serde_json::to_vec(&asset)?)?;
+                record_labels(&mut result, &asset, &instances);
                 add_asset(&mut result, asset, remaining, &vmt_data, root)?;
             }
         }
@@ -1550,7 +1616,23 @@ pub(crate) fn write(
             )?;
         }
     }
+    result.model_labels = mem::take(&mut result.label_surfaces)
+        .into_iter()
+        .map(|((id, point), surfaces)| (id, point.map(f32::from_bits), surfaces))
+        .collect();
     Ok(result)
+}
+
+/// Track original model IDs even when the placements share one compiled model.
+fn record_labels(result: &mut Export, asset: &Asset, instances: &[Placement]) {
+    for place in instances {
+        let key = (place.model, place.position.map(f32::to_bits));
+        let _added = result
+            .label_surfaces
+            .entry(key)
+            .or_default()
+            .insert(asset.surface_prop.clone());
+    }
 }
 
 /// Publish one static regional model and its origin-relative spawn.

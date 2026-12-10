@@ -5,10 +5,16 @@ local terrainGlow;
 local sceneryGlow;
 ---@type ConVar?
 local modelLabels;
+---@type ConVar?
+local modelLabelDistance;
+---@type ConVar?
+local modelLabelSurface;
 if CLIENT then
     terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false);
     sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false);
     modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false);
+    modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "640", true, false);
+    modelLabelSurface = CreateClientConVar("garryscape_model_id_surface", "all", true, false);
     hook.Add("AddToolMenuCategories", "Garryscape.Settings", function()
         spawnmenu.AddToolCategory("Utilities", "Garryscape", "Garryscape");
     end);
@@ -18,6 +24,14 @@ if CLIENT then
             panel:CheckBox("Terrain glowing", "garryscape_glow_terrain");
             panel:CheckBox("Object glowing", "garryscape_glow_models");
             panel:CheckBox("Show model IDs", "garryscape_model_ids");
+            panel:NumSlider("Model ID draw distance", "garryscape_model_id_distance", 64, 4096, 0);
+            local surfaces = panel:ComboBox("Model ID surface property", "garryscape_model_id_surface");
+            local selected = modelLabelSurface and modelLabelSurface:GetString() or "all";
+            surfaces:AddChoice("All", "all", selected == "all");
+            for _, name in ipairs({"none", "concrete", "dirt", "glass", "grass", "gravel",
+                "sand", "solidmetal", "tile", "water", "wood"}) do
+                surfaces:AddChoice(name == "none" and "None" or name, name, selected == name);
+            end
             panel:CheckBox("Custom water shader", "garryscape_water_shader");
             panel:CheckBox("Water fog", "garryscape_water_fog");
             local sky = panel:ComboBox("Skybox", "garryscape_skybox");
@@ -57,8 +71,8 @@ hook.Add("CanTool", "Garryscape.ProtectTerrain", function(ply, trace, mode)
 end);
 
 if CLIENT then
-    ---@alias GarryscapeModelLabel {[1]: integer, [2]: number[]}
-    ---@type {position: Vector, text: string}[]
+    ---@alias GarryscapeModelLabel {[1]: integer, [2]: number[], [3]: string[]?}
+    ---@type {position: Vector, texts: table<string, string>}[]
     local labels = {};
     ---@type string[]
     local labelChunks = {};
@@ -81,12 +95,23 @@ if CLIENT then
         if not json then return; end
         local items = util.JSONToTable(json, true) --[[@as GarryscapeModelLabel[]?]];
         if not items then return; end
+        ---@type table<string, {position: Vector, texts: table<string, string>}>
+        local groups = {};
         for _, item in ipairs(items) do
             local pos = item[2];
-            labels[#labels + 1] = {
-                position = labelOrigin + Vector(pos[1], pos[2], pos[3]),
-                text = tostring(item[1])
-            };
+            local key = string.format("%.6f,%.6f,%.6f", pos[1], pos[2], pos[3]);
+            local group = groups[key];
+            if not group then
+                group = {position = labelOrigin + Vector(pos[1], pos[2], pos[3]), texts = {}};
+                groups[key] = group;
+                labels[#labels + 1] = group;
+            end
+            local surfaces = item[3] or {"none"};
+            surfaces[#surfaces + 1] = "all";
+            for _, soil in ipairs(surfaces) do
+                local previous = group.texts[soil];
+                group.texts[soil] = previous and previous .. ", " .. item[1] or tostring(item[1]);
+            end
         end
         receivedLabels = true;
     end);
@@ -94,41 +119,44 @@ if CLIENT then
     hook.Add("InitPostEntity", "Garryscape.ModelLabels", requestLabels);
 
     ---@param pos Vector
-    ---@param rotation Angle
     ---@param text string
-    local function drawModelLabel(pos, rotation, text)
-        cam.Start3D2D(pos, rotation, 0.24);
-        draw.SimpleTextOutlined(text, "DermaDefaultBold", 0, 0, color_white,
-            TEXT_ALIGN_CENTER, TEXT_ALIGN_BOTTOM, 1, color_black);
-        cam.End3D2D();
+    local function drawModelLabel(pos, text)
+        local point = pos:ToScreen();
+        if point.visible and point.x >= 0 and point.x <= ScrW() and point.y >= 0 and point.y <= ScrH() then
+            draw.SimpleTextOutlined(text, "DermaDefaultBold", math.Round(point.x), math.Round(point.y), color_white,
+                TEXT_ALIGN_CENTER, TEXT_ALIGN_BOTTOM, 1, color_black);
+        end
     end
 
-    hook.Add("PostDrawTranslucentRenderables", "Garryscape.ModelLabels", function(depth, sky)
-        if depth or sky or not modelLabels or not modelLabels:GetBool() then return; end
+    hook.Add("HUDPaint", "Garryscape.ModelLabels", function()
+        if not modelLabels or not modelLabels:GetBool() then return; end
         local eye = EyePos();
-        local rotation = Angle(0, EyeAngles().y - 90, 90);
+        local direction = EyeAngles():Forward();
+        local distance = modelLabelDistance and math.Clamp(modelLabelDistance:GetFloat(), 64, 4096) or 640;
+        local maxDistance = distance * distance;
+        local filter = modelLabelSurface and modelLabelSurface:GetString() or "all";
+        render.PushFilterMag(TEXFILTER.POINT);
+        render.PushFilterMin(TEXFILTER.POINT);
         if GetGlobalBool("GarryscapeModelPreview") then
             for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
                 local id = ent:GetNW2Int("GarryscapeModelId", -1);
-                if id >= 0 then
+                if id >= 0 and (filter == "all" or filter == ent:GetNW2String("GarryscapeSurfaceProp", "none")) then
                     local center = ent:OBBCenter();
                     local top = ent:LocalToWorld(Vector(center.x, center.y, ent:OBBMaxs().z + 8));
-                    drawModelLabel(top, rotation, tostring(id));
+                    if top:DistToSqr(eye) <= maxDistance then drawModelLabel(top, tostring(id)); end
                 end
             end
-            return;
-        end
-        if not GetGlobalBool("GarryscapeSceneryVisible") then return; end
-        local direction = EyeAngles():Forward();
-        local shown = 0;
-        for _, label in ipairs(labels) do
-            local delta = label.position - eye;
-            if delta:LengthSqr() <= 640 * 640 and delta:Dot(direction) > 0 then
-                drawModelLabel(label.position, rotation, label.text);
-                shown = shown + 1;
-                if shown >= 128 then break; end
+        elseif GetGlobalBool("GarryscapeSceneryVisible") then
+            for _, label in ipairs(labels) do
+                local text = label.texts[filter];
+                local delta = label.position - eye;
+                if text and delta:LengthSqr() <= maxDistance and delta:Dot(direction) > 0 then
+                    drawModelLabel(label.position, text);
+                end
             end
         end
+        render.PopFilterMin();
+        render.PopFilterMag();
     end);
 
     -- Non-solid scenery needs a cursor hit test, since world traces ignore it.

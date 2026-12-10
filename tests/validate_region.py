@@ -427,6 +427,16 @@ def validate(root: str | Path) -> None:
         (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
     )
     assert len(scenery_models) == len(scenery["models"])
+    if manifest["schema"] >= 53:
+        labels = scenery["modelLabels"]
+        original_models = {
+            int(Path(path).parent.name)
+            for path in scenery_models
+            if Path(path).parent.name.isdecimal()
+        }
+        assert {label[0] for label in labels} == original_models
+        assert len({(label[0], tuple(label[1])) for label in labels}) == len(labels)
+        assert all(label[2] for label in labels)
     if skip_collision:
         assert not scenery["ladders"]
         assert all(not model["solid"] for model in scenery_models.values())
@@ -552,7 +562,7 @@ def validate(root: str | Path) -> None:
     if region == "50_50" and not skip_collision:
         assert solid_batches
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
-        assert set(map(str, scenery["modelIds"])) <= collision_models.keys()
+        assert all(config != {"surfaceprop": []} for config in collision_models.values())
         nonsolid = [placement for placement in scenery["placements"] if not placement["solid"]]
         assert nonsolid
         for placement in nonsolid:
@@ -575,7 +585,7 @@ def validate(root: str | Path) -> None:
             for point in landmarks:
                 assert any(math.dist(point, vertex) < 0.05 for vertex in batch_vertices), point
         assert any(path.name.startswith("passable_") for _, path in solid_batches)
-        assert {25109, 36746}.isdisjoint(scenery["modelIds"])
+        assert {25109, 36746, 36748, 36753}.isdisjoint(scenery["modelIds"])
         for placement in scenery["placements"]:
             path = Path(placement["model"])
             if path.parent.name.isdecimal():

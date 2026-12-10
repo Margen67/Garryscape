@@ -952,6 +952,8 @@ pub(super) struct AnimatedScenery<'frames> {
     pub looping: bool,
     /// Material definitions for identifying opaque geometry.
     pub materials: &'frames [String],
+    /// Avoid rigid fitting for assets whose native deformations are visible.
+    pub exact_poses: bool,
 }
 
 /// Group opaque triangles by the material `StudioMDL` will actually draw.
@@ -1046,7 +1048,10 @@ fn write_scenery_animation(
         "Animated scenery exceeds the triangle limit of {cap}"
     );
     let animation_file = source.join("animation.dmx");
-    if let Some(document) = skeletal::encode(frames, names, looping) {
+    if let Some(document) = (!motion.exact_poses)
+        .then(|| skeletal::encode(frames, names, looping))
+        .flatten()
+    {
         fs::write(&animation_file, document)?;
         for entry in fs::read_dir(source)? {
             let file = entry?;

@@ -15,6 +15,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field model string
 ---@field solid boolean
 ---@field renderAlpha? integer
+---@field surfaceProp? string
 ---@class GarryscapeSceneryPlacement
 ---@field model string
 ---@field position number[]
@@ -171,6 +172,7 @@ local function spawnSingleModel(assets, selection)
             ent:SetPos(origin);
             ent:SetNW2Bool("GarryscapeScenery", true);
             ent:SetNW2Int("GarryscapeModelId", tonumber(path:match("/models/(%d+)/")) or -1);
+            ent:SetNW2String("GarryscapeSurfaceProp", entry.surfaceProp or "none");
             ent:SetKeyValue("solid", entry.solid and "6" or "0");
             ent:SetKeyValue("DefaultAnim", "idle");
             ent:Spawn();

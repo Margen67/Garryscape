@@ -404,8 +404,11 @@ impl Batch {
             outputs.push(relative);
         }
         let mut qc = format!(
-            "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n$mostlyopaque\n"
+            "$modelname \"garryscape/{path}/{stem}.mdl\"\n$cdmaterials \"models/garryscape/{path}/{stem}/\"\n"
         );
+        if surface != "glass" {
+            qc.push_str("$mostlyopaque\n");
+        }
         qc.push_str("$staticprop\n");
         for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
             let mut part = faces.to_vec();

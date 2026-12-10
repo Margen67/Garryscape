@@ -165,6 +165,106 @@ fn junction_loops(edges: &[Edge]) -> Vec<Loop> {
         .collect()
 }
 
+/// Cap each planar rim by filling between alternating crossings and preserving holes.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    reason = "interpolate the native boundary edges between scan rows"
+)]
+fn fill_horizontal_rings(
+    triangles: &mut Vec<Triangle>,
+    outlines: Vec<Loop>,
+    palette: impl Fn(usize) -> bool,
+) {
+    let mut levels = BTreeMap::<_, Vec<Loop>>::new();
+    for entry in outlines {
+        let height = entry.1.vertex.pos[2];
+        if entry
+            .0
+            .iter()
+            .all(|corner| (corner.vertex.pos[2] - height).abs() < 0.01)
+        {
+            levels.entry(height.to_bits()).or_default().push(entry);
+        }
+    }
+    for (height_bits, rings) in levels {
+        let height = f32::from_bits(height_bits);
+        let mut rows = Vec::new();
+        let mut edges = Vec::new();
+        for (ring, _, material) in rings {
+            for (from, to) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let start = from.vertex.pos;
+                let end = to.vertex.pos;
+                rows.push(start[1]);
+                if (end[1] - start[1]).abs() > 0.0001 {
+                    let [low, high] = if start[1] < end[1] {
+                        [start, end]
+                    } else {
+                        [end, start]
+                    };
+                    edges.push((low, high, material, from.vertex.uv));
+                }
+            }
+        }
+        rows.sort_unstable_by(f32::total_cmp);
+        rows.dedup_by(|left, right| (*left - *right).abs() < 0.0001);
+        for &[low, high] in rows.array_windows::<2>() {
+            let mid = low.midpoint(high);
+            let x_at = |start: [f32; 3], end: [f32; 3], row: f32| {
+                start[0] + (end[0] - start[0]) * (row - start[1]) / (end[1] - start[1])
+            };
+            let mut crossings: Vec<_> = edges
+                .iter()
+                .filter(|edge| mid > edge.0[1] && mid < edge.1[1])
+                .map(|&(start, end, material, uv)| {
+                    (
+                        x_at(start, end, mid),
+                        x_at(start, end, low),
+                        x_at(start, end, high),
+                        material,
+                        uv,
+                    )
+                })
+                .collect();
+            crossings.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+            let (pairs, unmatched) = crossings.as_chunks::<2>();
+            if !unmatched.is_empty() {
+                continue;
+            }
+            for &[left, right] in pairs {
+                let bottom_left = [left.1, low, height];
+                let top_left = [left.2, high, height];
+                let bottom_right = [right.1, low, height];
+                let top_right = [right.2, high, height];
+                for points in [
+                    [bottom_left, top_left, top_right],
+                    [bottom_left, top_right, bottom_right],
+                ] {
+                    if cross(points[0], points[1], points[2]) >= -0.0001 {
+                        continue;
+                    }
+                    let material = left.3;
+                    triangles.push(Triangle {
+                        vertices: points.map(|pos| Vertex {
+                            pos,
+                            normal: [0., 0., -1.],
+                            uv: if palette(material) {
+                                left.4
+                            } else {
+                                [pos[0] / 43.52, -pos[1] / 43.52]
+                            },
+                        }),
+                        material,
+                        water: false,
+                        underwater: false,
+                        overhead: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Append shallow planar caps with outward winding and a neighboring material.
 #[allow(
     clippy::float_arithmetic,
@@ -182,7 +282,10 @@ pub(super) fn close(
     let (mut bottom, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
     let planar = matches!(
         mode,
-        VisualCaps::AboveBase | VisualCaps::Nonvertical | VisualCaps::All
+        VisualCaps::AboveBase
+            | VisualCaps::Nonvertical
+            | VisualCaps::NonverticalAboveBase
+            | VisualCaps::All
     );
     let original_count = triangles.len();
     let mut sides = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
@@ -233,7 +336,8 @@ pub(super) fn close(
         )
         .collect();
     let mut outlines = Vec::new();
-    let junctions = planar && boundary.values().any(Option::is_none);
+    let junctions =
+        (planar || mode == VisualCaps::ClosedBottom) && boundary.values().any(Option::is_none);
     for start in starts.into_iter().filter(|_| !junctions) {
         let edge = boundary.remove(&start).flatten();
         let Some((first, mut next, material)) = edge else {
@@ -253,7 +357,10 @@ pub(super) fn close(
                     && (next.vertex.pos[axis] - side).abs() < 0.1
             })
         });
-        if outline.len() < 3 || (next.key != start && (planar || !on_module_edge)) {
+        if outline.len() < 3
+            || (next.key != start
+                && (planar || mode == VisualCaps::ClosedBottom || !on_module_edge))
+        {
             continue;
         }
         outlines.push((outline, first, material));
@@ -261,6 +368,34 @@ pub(super) fn close(
     if junctions {
         outlines = junction_loops(&open_edges);
     }
+    if mode == VisualCaps::ClosedBottom {
+        fill_horizontal_rings(triangles, outlines, palette);
+        return;
+    }
+    let lower_seam = if mode == VisualCaps::RaisedTwo {
+        outlines
+            .iter()
+            .filter_map(|item| {
+                let outline = &item.0;
+                let first = item.1;
+                let height = first.vertex.pos[2];
+                let area: f32 = outline[1..]
+                    .array_windows::<2>()
+                    .map(|&[left, right]| {
+                        cross(first.vertex.pos, left.vertex.pos, right.vertex.pos)
+                    })
+                    .sum();
+                (height > bottom + 1.
+                    && area < -1.
+                    && outline
+                        .iter()
+                        .all(|corner| (corner.vertex.pos[2] - height).abs() <= 1.))
+                .then_some(height)
+            })
+            .min_by(f32::total_cmp)
+    } else {
+        None
+    };
     for (outline, first, material) in outlines {
         let height = first.vertex.pos[2];
         if !planar
@@ -268,6 +403,7 @@ pub(super) fn close(
                 .iter()
                 .any(|corner| (corner.vertex.pos[2] - height).abs() > 1.)
                 || (mode == VisualCaps::Raised && height < bottom + 3.5)
+                || (mode == VisualCaps::RaisedTwo && height <= lower_seam.unwrap_or(bottom) + 1.)
                 || (matches!(mode, VisualCaps::Upper | VisualCaps::Top)
                     && height < bottom.midpoint(top)))
         {
@@ -315,12 +451,16 @@ pub(super) fn close(
             [0., 0., area.signum()]
         };
         if planar
-            && ((mode == VisualCaps::Nonvertical && normal[2].abs() <= 0.017_452_4)
+            && ((matches!(
+                mode,
+                VisualCaps::Nonvertical | VisualCaps::NonverticalAboveBase
+            ) && normal[2].abs() <= 0.017_452_4)
+                || (mode == VisualCaps::NonverticalAboveBase && normal[2] <= -0.98)
                 || outline.iter().any(|corner| {
                     let distance: f32 = (0..3)
                         .map(|i| (corner.vertex.pos[i] - first.vertex.pos[i]) * normal[i])
                         .sum();
-                    distance.abs() > 0.5
+                    distance.abs() > if mode == VisualCaps::All { 2. } else { 0.5 }
                 }))
         {
             continue;
@@ -349,7 +489,14 @@ pub(super) fn close(
             });
         }
     }
-    if !planar && triangles.len() == original_count {
+    if mode == VisualCaps::All && triangles.len() == original_count {
+        close(triangles, VisualCaps::Bottom, palette);
+        return;
+    }
+    if !planar
+        && triangles.len() == original_count
+        && !matches!(mode, VisualCaps::ClosedBottom | VisualCaps::RaisedTwo)
+    {
         back_horizontal_faces(triangles, mode, bottom, top);
     }
 }
@@ -389,7 +536,12 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
                     VisualCaps::Bottom => true,
                     VisualCaps::Raised => vertex.pos[2] > bottom + 3.5,
                     VisualCaps::Upper | VisualCaps::Top => vertex.pos[2] >= bottom.midpoint(top),
-                    VisualCaps::AboveBase | VisualCaps::Nonvertical | VisualCaps::All => false,
+                    VisualCaps::AboveBase
+                    | VisualCaps::Nonvertical
+                    | VisualCaps::NonverticalAboveBase
+                    | VisualCaps::ClosedBottom
+                    | VisualCaps::RaisedTwo
+                    | VisualCaps::All => false,
                 })
         })
         .map(|face| {
@@ -458,5 +610,43 @@ mod tests {
         assert!(mesh[10..]
             .iter()
             .all(|face| face.vertices[0].normal[2].is_sign_negative()));
+    }
+
+    #[test]
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "measure the exact projected area of the test rims"
+    )]
+    fn bottom_rims_leave_nested_holes_open() {
+        let rim = |points: [[f32; 2]; 4]| {
+            points.map(|[east, north]| {
+                Endpoint::from(Vertex {
+                    pos: [east, north, 0.],
+                    normal: [0., 0., -1.],
+                    uv: [0.; 2],
+                })
+            })
+        };
+        let outer = rim([[0., 0.], [4., 0.], [4., 4.], [0., 4.]]);
+        let inner = rim([[1., 1.], [1., 3.], [3., 3.], [3., 1.]]);
+        let [first_outer, ..] = outer;
+        let [first_inner, ..] = inner;
+        let mut faces = Vec::<Triangle>::new();
+        fill_horizontal_rings(
+            &mut faces,
+            vec![
+                (outer.to_vec(), first_outer, 0),
+                (inner.to_vec(), first_inner, 0),
+            ],
+            |_| false,
+        );
+        let area = faces
+            .iter()
+            .map(|face| {
+                let [first, middle, last] = face.vertices.map(|vertex| vertex.pos);
+                cross(first, middle, last).abs() * 0.5
+            })
+            .sum::<f32>();
+        assert!((area - 12.).abs() < 0.0001);
     }
 }
