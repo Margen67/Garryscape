@@ -30,6 +30,9 @@ t=out/ns/'materials/garryscape'/ns;t.mkdir(parents=True,exist_ok=True)
 model=f'models/garryscape/{ns}/regions/{key}/concrete.mdl'
 entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
 manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1, 'materialIds':[0]}
+if os.environ.get('TEST_UNUSED_SHADER'):
+    manifest['waterBounds']=[[0,0,0],[1,1,1]]
+    (m/'unused.vmt').write_text('\\n"$pixshader" "garryscape_unused_ps30"\\n')
 if os.environ.get('TEST_SCENERY'):
     assets=[]
     for model_id in (10,20):
@@ -171,6 +174,13 @@ exit 0
         return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
             args, env=env, cwd=self.path, check=False, text=True, capture_output=True
         )
+
+    def test_ignores_shaders_outside_the_installed_materials(self) -> None:
+        """Water bounds and an unshipped VMT do not require a shader build."""
+        self.env["TEST_UNUSED_SHADER"] = "1"
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.addon / "shaders").exists())
 
     def test_success_reuse_and_no_source_install(self) -> None:
         """Reuse a successful build and install only game files."""

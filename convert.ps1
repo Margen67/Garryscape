@@ -240,15 +240,31 @@ try {
         }
     }
     $models = @($manifest.models) + $installedScenery
+    $materials = "materials/models/garryscape/$region"
+    $terrainMaterials = @(
+        foreach ($index in $manifest.materialIds) {
+            "$materials/$index.vmt"
+            if ($manifest.materials -and $manifest.materials[$index].water) { "$materials/${index}_stock.vmt" }
+        }
+    )
+    $sceneryTextures = @($installedScenery.textures | Sort-Object -Unique)
+    $sceneryMaterials = @($installedScenery.materials | Sort-Object -Unique)
+    $requiredShaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $shaderPattern = '(?im)^\s*"\$(?:vertexshader|pixshader)"\s+"(garryscape_[a-z0-9_]+)"'
+    foreach ($relative in $terrainMaterials + $sceneryMaterials) {
+        $definition = [IO.File]::ReadAllText((Join-Path $namespaceOutput $relative))
+        foreach ($reference in [regex]::Matches($definition, $shaderPattern)) {
+            [void]$requiredShaders.Add($reference.Groups[1].Value)
+        }
+    }
     $shaderFiles = @()
-    if ($manifest.waterBounds) {
-        if (!$IsWindows) { throw 'Compiling the HD water shader requires Windows D3DCompile.' }
+    if ($requiredShaders.Count) {
+        if (!$IsWindows) { throw 'Compiling custom shaders requires Windows D3DCompile.' }
         $shaderDirectory = Join-Path $namespaceOutput 'shaders/fxc'
         [void][IO.Directory]::CreateDirectory($shaderDirectory)
-        $shaderSource = Join-Path $PSScriptRoot "shadersrc/$Name"
-        if (![IO.File]::Exists((Join-Path $shaderSource 'water_vs.hlsl'))) {
-            $shaderSource = Join-Path $PSScriptRoot 'shadersrc/2009scape'
-        }
+        $shaderRoot = Join-Path $PSScriptRoot 'shadersrc'
+        $namespaceShaders = Join-Path $shaderRoot $Name
+        $defaultShaders = Join-Path $shaderRoot '2009scape'
         $helperSource = Join-Path $PSScriptRoot 'tools/hlsl_compile.rs'
         $helperDirectory = Join-Path $Output 'tools'
         [void][IO.Directory]::CreateDirectory($helperDirectory)
@@ -256,9 +272,16 @@ try {
         try {
             $helper = Join-Path $helperDirectory 'hlsl_compile.exe'
             $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
-            foreach ($stage in 'vs', 'ps') {
-                $hlsl = Join-Path $shaderSource "water_$stage.hlsl"
-                $vcs = Join-Path $shaderDirectory "garryscape_water_${stage}30.vcs"
+            foreach ($nameOfShader in ($requiredShaders | Sort-Object)) {
+                if ($nameOfShader -cnotmatch '^garryscape_(?<source>[a-z0-9_]+)_(?<stage>vs|ps)30$') {
+                    throw "Unsupported custom shader reference: $nameOfShader"
+                }
+                $stage = $Matches.stage
+                $file = "$($Matches.source)_$stage.hlsl"
+                $hlsl = Join-Path $namespaceShaders $file
+                if (![IO.File]::Exists($hlsl)) { $hlsl = Join-Path $defaultShaders $file }
+                $shaderSource = [IO.Path]::GetDirectoryName($hlsl)
+                $vcs = Join-Path $shaderDirectory "$nameOfShader.vcs"
                 $shader = Get-Item -LiteralPath $vcs -ErrorAction SilentlyContinue
                 if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item -LiteralPath $hlsl).LastWriteTimeUtc -or
                     $shader.LastWriteTimeUtc -lt $helperModified) {
@@ -280,7 +303,7 @@ try {
                         finally { Pop-Location }
                     }
                     & $helper $hlsl "${stage}_3_0" $shaderSource --vcs $vcs
-                    if ($LASTEXITCODE -ne 0) { throw "HD water shader compilation failed for $hlsl." }
+                    if ($LASTEXITCODE -ne 0) { throw "Shader compilation failed for $hlsl." }
                 }
                 $shaderFiles += $vcs
             }
@@ -424,31 +447,22 @@ try {
                 }
             }
         }
-        $materials = "materials/models/garryscape/$region"
         $textures = "materials/garryscape/$Name"
         foreach ($texture in $manifest.sourceTextures) {
             $textureFile = "$textures/$texture.vtf"
             Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
         }
-        if ($manifest.waterBounds) {
+        if ($requiredShaders.Contains('garryscape_water_ps30')) {
             $noise = "$textures/_water_noise.vtf"
             Copy-Asset (Join-Path $namespaceOutput $noise) (Join-Path $staged $noise)
-            foreach ($shaderFile in $shaderFiles) {
-                Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
-            }
         }
-        if (!$manifest.materialIds.Count) { throw "No VMTs were generated for region $id." }
-        foreach ($index in $manifest.materialIds) {
-            $vmt = "$materials/$index.vmt"
+        foreach ($shaderFile in $shaderFiles) {
+            Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
+        }
+        if (!$terrainMaterials.Count) { throw "No VMTs were generated for region $id." }
+        foreach ($vmt in $terrainMaterials) {
             Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
-            $surface = if ($manifest.materials) { $manifest.materials[$index] }
-            if ($surface.water) {
-                $stockVmt = "$materials/${index}_stock.vmt"
-                Copy-Asset (Join-Path $namespaceOutput $stockVmt) (Join-Path $staged $stockVmt)
-            }
         }
-        $sceneryTextures = @($installedScenery.textures | Sort-Object -Unique)
-        $sceneryMaterials = @($installedScenery.materials | Sort-Object -Unique)
         if ($manifest.scenery) {
             $manifest.scenery.textures = $sceneryTextures
             $manifest.scenery.materials = $sceneryMaterials
