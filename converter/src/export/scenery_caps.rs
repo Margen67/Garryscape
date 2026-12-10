@@ -300,6 +300,46 @@ fn split_folded_outline(outline: &[Endpoint]) -> Option<[Vec<Endpoint>; 2]> {
     Some([points(0..length), points(length - 1..count + 1)])
 }
 
+/// Match a long boundary edge against shorter edges along the same straight segment.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    reason = "test and order junctions along directed boundary segments"
+)]
+fn match_segmented_edges(edges: &[Edge]) -> Vec<Edge> {
+    let points: BTreeMap<_, _> = edges
+        .iter()
+        .flat_map(|&(first, last, _)| [(first.key, first), (last.key, last)])
+        .collect();
+    let mut segments = BTreeMap::<_, Edge>::new();
+    for &(first, last, material) in edges {
+        let origin = glam::Vec3::from_array(first.vertex.pos);
+        let delta = glam::Vec3::from_array(last.vertex.pos) - origin;
+        let length_squared = delta.length_squared();
+        let mut splits: Vec<_> = points
+            .values()
+            .filter_map(|&point| {
+                let vector = glam::Vec3::from_array(point.vertex.pos) - origin;
+                let fraction = vector.dot(delta) / length_squared;
+                (fraction > 0.0001
+                    && fraction < 0.9999
+                    && (vector - delta * fraction).length_squared() < 0.000_004)
+                    .then_some((fraction, point))
+            })
+            .collect();
+        splits.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        let mut from = first;
+        for to in splits.into_iter().map(|(_, point)| point).chain([last]) {
+            if segments.remove(&(to.key, from.key)).is_none() {
+                let _previous = segments.insert((from.key, to.key), (from, to, material));
+            }
+            from = to;
+        }
+    }
+    segments.into_values().collect()
+}
+
 /// Append shallow planar caps with outward winding and a neighboring material.
 #[allow(
     clippy::float_arithmetic,
@@ -347,11 +387,14 @@ pub(super) fn close(
     }
     let mut boundary = BTreeMap::<[u32; 3], Option<(Endpoint, Endpoint, usize)>>::new();
     let mut incoming = BTreeSet::new();
-    let open_edges: Vec<_> = edges
+    let mut open_edges: Vec<_> = edges
         .into_values()
         .flatten()
         .filter(|edge| edge.0.key != edge.1.key)
         .collect();
+    if planar {
+        open_edges = match_segmented_edges(&open_edges);
+    }
     for &edge in &open_edges {
         let _end = incoming.insert(edge.1.key);
         let _edge = boundary
@@ -495,9 +538,7 @@ pub(super) fn close(
             })
         {
             outlines.extend(
-                (mode == VisualCaps::AboveBase)
-                    .then(|| split_folded_outline(&outline))
-                    .flatten()
+                split_folded_outline(&outline)
                     .into_iter()
                     .flatten()
                     .filter_map(|piece| {
@@ -585,18 +626,22 @@ fn back_exposed_slopes(
             {
                 return false;
             }
-            let center = from_fn(|axis| (first[axis] + second[axis] + third[axis]) / 3.);
-            !downsides.iter().any(|&[start, middle, end]| {
-                let weight_start = cross(middle, end, center);
-                let weight_middle = cross(end, start, center);
-                let weight_end = cross(start, middle, center);
-                if weight_start > 0. || weight_middle > 0. || weight_end > 0. {
-                    return false;
-                }
-                let height =
-                    (weight_start * start[2] + weight_middle * middle[2] + weight_end * end[2])
-                        / (weight_start + weight_middle + weight_end);
-                height <= center[2] + 0.01
+            // Check each corner's neighborhood so trim under the centroid cannot hide a gap.
+            let center: [f32; 3] = from_fn(|axis| (first[axis] + second[axis] + third[axis]) / 3.);
+            [first, second, third].into_iter().any(|corner| {
+                let sample = from_fn(|axis| corner[axis].midpoint(center[axis]));
+                !downsides.iter().any(|&[start, middle, end]| {
+                    let weight_start = cross(middle, end, sample);
+                    let weight_middle = cross(end, start, sample);
+                    let weight_end = cross(start, middle, sample);
+                    if weight_start > 0. || weight_middle > 0. || weight_end > 0. {
+                        return false;
+                    }
+                    let height =
+                        (weight_start * start[2] + weight_middle * middle[2] + weight_end * end[2])
+                            / (weight_start + weight_middle + weight_end);
+                    height <= sample[2] + 0.01
+                })
             })
         })
         .map(reverse_face)

@@ -459,36 +459,6 @@ fn pane_depth(points: impl Iterator<Item = [f32; 3]>) -> (usize, f32, f32) {
     (axis, f32::midpoint(extent[0], extent[1]), thickness(extent))
 }
 
-/// Extend a native texture projection across all shards of a thin pane.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::float_arithmetic,
-    clippy::suboptimal_flops,
-    clippy::indexing_slicing,
-    reason = "interpolate the original UVs in the two dimensions of the pane"
-)]
-fn pane_uv(
-    axis: usize,
-    [first, second, third]: [[f32; 3]; 3],
-    [start, next, last]: [[f32; 2]; 3],
-) -> Option<impl Fn([f32; 3]) -> [f32; 2]> {
-    let project = move |point: [f32; 3]| glam::Vec2::new(point[1 ^ axis], point[2]);
-    let origin = project(first);
-    let right = project(second) - origin;
-    let up = project(third) - origin;
-    let area = right.perp_dot(up);
-    (area.abs() > 0.0001).then_some(move |point| {
-        let offset = project(point) - origin;
-        let along = offset.perp_dot(up) / area;
-        let across = right.perp_dot(offset) / area;
-        array::from_fn(|channel| {
-            start[channel]
-                + along * (next[channel] - start[channel])
-                + across * (last[channel] - start[channel])
-        })
-    })
-}
-
 /// Render and collide with one material group of a mesh.
 #[derive(Clone, Copy)]
 enum Part {
@@ -676,7 +646,7 @@ fn geometry(
                 .map_or(point, |contour| conform(point, contour, scale * 0.5))
         })
         .collect();
-    let pane_layout = (glass == Some(true)).then(|| {
+    let pane_layout = (glass == Some(true) && !config.native_pane_sides).then(|| {
         pane_depth(
             mesh.faces
                 .iter()
@@ -684,17 +654,6 @@ fn geometry(
                 .flat_map(|face| face.indices.map(|index| points[index])),
         )
     });
-    let pane_projection = pane_layout
-        .filter(|&(_, _, depth)| config.consistent_pane_uv && depth < 1.)
-        .and_then(|(axis, _, _)| {
-            mesh.faces
-                .iter()
-                .filter(|face| (1..u8::MAX).contains(&face.transparency))
-                .find_map(|face| {
-                    pane_uv(axis, face.indices.map(|index| points[index]), face.uv?)
-                        .map(|project| (face.texture, project))
-                })
-        });
     let pane_bounds: Vec<_> = mesh
         .faces
         .iter()
@@ -755,12 +714,6 @@ fn geometry(
             continue;
         }
         if let Some((axis, center, depth)) = pane_layout {
-            if config.single_pane_side == Some(true)
-                && depth < 1.
-                && positions.iter().map(|pos| pos[axis]).sum::<f32>() / 3. > center
-            {
-                continue;
-            }
             if depth < 1. {
                 // Thin cache panes often have the same triangles on both faces.
                 // Draw each projected triangle once and keep both view sides visible.
@@ -876,20 +829,18 @@ fn geometry(
                 palette_uv
             } else if cabinet_pane {
                 planar_uv(point, native_normal)
-            } else if let Some(project) = pane_projection
-                .as_ref()
-                .filter(|entry| entry.0 == face.texture)
-                .map(|entry| &entry.1)
-            {
-                project(positions[index])
             } else if stool_seat && normal[2].abs() > 0.25 {
                 let [east, _, north] = point;
                 let [[min_east, max_east], [min_north, max_north]] = top_bounds;
-                [
+                let seat = [
                     (east - min_east) / (max_east - min_east).max(1.),
                     (max_north - north) / (max_north - min_north).max(1.),
+                ];
+                // Fit the octagonal seat inside the original texture's opaque growth rings.
+                [
+                    (seat[0] - 0.5).mul_add(0.8, 0.476_562_5),
+                    (seat[1] - 0.5).mul_add(0.8, 0.507_812_5),
                 ]
-                .map(|coord| (63. * coord + 0.5) / 64.)
             } else if let Some(uv) = face.uv {
                 uv[if variant.mirror && index != 0 {
                     3_usize - index
@@ -1417,6 +1368,7 @@ pub(crate) fn write(
                     let effects = match (model_id, texture) {
                         (24521, _) => "",
                         (25171 | 36462 | 41755, _) => "\"$nocull\" \"1\"\n",
+                        _ if glass && config.native_pane_sides => "\"$nodecal\" \"0\"\n",
                         _ if glass => "\"$nocull\" \"1\"\n\"$nodecal\" \"0\"\n",
                         _ if config.two_sided || is_sunray => "\"$nocull\" \"1\"\n",
                         _ => "",

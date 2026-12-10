@@ -170,11 +170,9 @@ pub(crate) struct ModelCollision {
     /// Keep these textures opaque even in animated variants.
     #[serde(default)]
     pub opaque_textures: Vec<u16>,
-    /// Use one representative side of a thin double-sided pane.
-    pub single_pane_side: Option<bool>,
-    /// Use one native UV projection across a planar pane with mismatched face UVs.
+    /// Keep independently textured exterior and interior faces on a thin pane.
     #[serde(default)]
-    pub consistent_pane_uv: bool,
+    pub native_pane_sides: bool,
     /// Override the collision shape of the secondary material group.
     pub secondary_complexity: Option<CollisionComplexity>,
     /// Export the exact native geometry for each changing pose.
