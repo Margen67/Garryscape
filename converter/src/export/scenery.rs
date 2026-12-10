@@ -421,6 +421,17 @@ fn conform([east, north, height]: [f32; 3], contour: ([i32; 4], i32), unit: f32)
     ]
 }
 
+/// Inherit a surface when every cache texture maps to the same physics material.
+fn common_texture_surface(
+    mut texture_ids: impl Iterator<Item = u16>,
+    surfaces: &BTreeMap<u16, String>,
+) -> Option<&String> {
+    let first = surfaces.get(&texture_ids.next()?)?;
+    texture_ids
+        .all(|id| surfaces.get(&id) == Some(first))
+        .then_some(first)
+}
+
 /// Transform one mesh variant and retain native cache texture assignments.
 /// Measure the span of a vertical pane along its thinnest horizontal axis.
 #[allow(
@@ -496,6 +507,96 @@ fn illustration_textures(mesh: &Mesh) -> BTreeSet<u16> {
         .collect()
 }
 
+/// Recognize color boundaries that are stronger than shading steps on one material.
+fn detail_contrast(first: u16, second: u16) -> bool {
+    let components = |color: u16| (color >> 10_i32, (color >> 7_i32) & 7, color & 127);
+    let (first_hue, first_sat, first_light) = components(first);
+    let (second_hue, second_sat, second_light) = components(second);
+    let hue_gap = first_hue.abs_diff(second_hue);
+    let hue_distance = hue_gap.min(64_u16.saturating_sub(hue_gap));
+    let light_distance = first_light.abs_diff(second_light);
+    light_distance >= 48
+        || (first_light.min(second_light) >= 12
+            && ((first_sat.min(second_sat) >= 4 && hue_distance >= 3)
+                || first_sat.abs_diff(second_sat) >= 4))
+}
+
+/// Preserve distinct authored colors without turning small shading differences into materials.
+fn detail_tints(mesh: &Mesh, variant: &Variant, config: &ModelCollision) -> BTreeSet<u16> {
+    let mut groups = BTreeMap::<u16, BTreeSet<u16>>::new();
+    let mut materials = BTreeSet::new();
+    for face in &mesh.faces {
+        let Some(native_id) = face.texture.filter(|_| face.transparency != u8::MAX) else {
+            continue;
+        };
+        let texture = variant
+            .textures
+            .get(&native_id)
+            .copied()
+            .unwrap_or(native_id);
+        let color = variant
+            .colors
+            .get(&face.color)
+            .copied()
+            .unwrap_or(face.color);
+        let explicit = config.tint_textures.contains(&texture);
+        let _material = materials.insert((
+            texture,
+            face.transparency,
+            explicit.then_some((color & !7) | 4),
+        ));
+        if face.transparency == 0 && !explicit {
+            let _tint = groups.entry(texture).or_default().insert(color);
+        }
+    }
+    let mut candidates = Vec::new();
+    for (texture, colors) in groups {
+        let hues = colors
+            .iter()
+            .map(|color| color >> 7_i32)
+            .collect::<BTreeSet<_>>();
+        let lightness = colors
+            .iter()
+            .map(|color| color & 127)
+            .collect::<BTreeSet<_>>();
+        let span = lightness
+            .last()
+            .zip(lightness.first())
+            .map_or(0, |(hi, lo)| hi.saturating_sub(*lo));
+        if colors.iter().any(|&first| {
+            colors
+                .range(first..)
+                .any(|&second| detail_contrast(first, second))
+        }) {
+            let extra = colors
+                .iter()
+                .map(|color| detail_tint(*color))
+                .collect::<BTreeSet<_>>()
+                .len()
+                .saturating_sub(1);
+            candidates.push((hues.len(), span, texture, extra));
+        }
+    }
+    candidates.sort_unstable_by(|left, right| right.cmp(left));
+    // Reserve one binding for untextured faces and limit the additional draw calls.
+    let mut remaining = super::scenery_batch::MATERIAL_LIMIT
+        .saturating_sub(materials.len().saturating_add(1))
+        .min(4);
+    let mut selected = BTreeSet::new();
+    for (_, _, texture, extra) in candidates {
+        if extra != 0 && extra <= remaining {
+            remaining = remaining.saturating_sub(extra);
+            let _added = selected.insert(texture);
+        }
+    }
+    selected
+}
+
+/// Retain native hue and saturation and group nearby lightness values.
+const fn detail_tint(color: u16) -> u16 {
+    (color & !15) | 8
+}
+
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -514,6 +615,7 @@ fn geometry(
     model: u16,
     part: Part,
     config: &ModelCollision,
+    colored: &BTreeSet<u16>,
 ) -> (Vec<Triangle>, Vec<Binding>, Vec<Vec<u16>>) {
     let glass = if let Part::Glass(pane) = part {
         Some(pane)
@@ -682,6 +784,11 @@ fn geometry(
                     texture
                         .filter(|id| config.tint_textures.contains(id))
                         .map(|_| (color & !7) | 4)
+                })
+                .or_else(|| {
+                    texture
+                        .filter(|id| face.transparency == 0 && colored.contains(id))
+                        .map(|_| detail_tint(color))
                 }),
         };
         let binding = bindings
@@ -929,6 +1036,11 @@ pub(crate) fn write(
     for (model_id, variants) in groups {
         let _: bool = result.model_ids.insert(model_id);
         let config = model_surfaces.get(&model_id).unwrap_or(&default_collision);
+        let opacity_scale = config.opacity_scale.unwrap_or(1.);
+        ensure!(
+            (0. ..=1.).contains(&opacity_scale),
+            "Invalid opacity scale for model {model_id}"
+        );
         let mut mesh_cache = None;
         let path = format!("{namespace}/models/{model_id}");
         let cache_id = model_id.to_string();
@@ -1023,8 +1135,9 @@ pub(crate) fn write(
                     .as_mut()
                     .context("Missing scenery texture decoder")?;
 
+                let colored = detail_tints(mesh, &variant, config);
                 let (mut triangles, mut bindings, mut colors) =
-                    geometry(mesh, &variant, scale, model_id, part, config);
+                    geometry(mesh, &variant, scale, model_id, part, config, &colored);
                 if triangles.is_empty() {
                     continue;
                 }
@@ -1043,7 +1156,7 @@ pub(crate) fn write(
                     if poses.iter().any(|pose| &pose.1 != mesh) {
                         for (duration, pose) in poses {
                             let (mut posed_triangles, pose_bindings, pose_colors) =
-                                geometry(&pose, &variant, scale, model_id, part, config);
+                                geometry(&pose, &variant, scale, model_id, part, config, &colored);
                             merge_pose_materials(
                                 &mut posed_triangles,
                                 pose_bindings,
@@ -1055,14 +1168,10 @@ pub(crate) fn write(
                         }
                     }
                 }
-                let single_texture = bindings
-                    .iter()
-                    .filter_map(|binding| binding.texture)
-                    .collect::<BTreeSet<_>>();
-                let fallback = (single_texture.len() == 1)
-                    .then(|| single_texture.first())
-                    .flatten()
-                    .and_then(|id| texture_surfaces.get(id));
+                let fallback = common_texture_surface(
+                    bindings.iter().filter_map(|binding| binding.texture),
+                    &texture_surfaces,
+                );
                 let native_surface = config
                     .surfaceprop
                     .get(part_index)
@@ -1196,7 +1305,8 @@ pub(crate) fn write(
                         && image.is_some_and(|rendered| {
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
                         });
-                    let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.;
+                    let opacity = f32::from(255_u8.saturating_sub(binding.transparency)) / 255.
+                        * opacity_scale;
                     let is_sunray = matches!(model_id, 36742 | 36743);
                     let effects = match (model_id, texture) {
                         (24521, _) => "",
@@ -1208,24 +1318,24 @@ pub(crate) fn write(
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if luminous {
                         format!("\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
-                    } else if binding.transparency != 0 {
+                    } else if binding.transparency != 0 || config.opacity_scale.is_some() {
                         format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if alpha {
                         "\"$alphatest\" \"1\"\n\"$alphatestreference\" \"0.01\"\n".to_owned()
                     } else {
                         String::new()
                     };
-                    let color = if texture.is_some() {
-                        model_tint(
+                    let color = texture.map_or_else(String::new, |id| {
+                        let samples = if model_id == 1699 || config.tint_textures.contains(&id) {
                             binding
                                 .color
                                 .as_ref()
-                                .map_or(face_colors.as_slice(), from_ref),
-                            image,
-                        )
-                    } else {
-                        String::new()
-                    };
+                                .map_or(face_colors.as_slice(), from_ref)
+                        } else {
+                            face_colors.as_slice()
+                        };
+                        model_tint(samples, image)
+                    });
                     let shader = if model_id == 11549 || model_id == 24521 || luminous || is_sunray
                     {
                         "UnlitGeneric"
@@ -1561,4 +1671,58 @@ fn add_asset(
     }
     export.models.push(asset);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{common_texture_surface, detail_tints, ModelCollision, Variant};
+    use crate::model::{Face, Mesh};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn keeps_distinct_colors_on_remapped_textures() {
+        let variant = Variant {
+            animation: None,
+            scale: [128; 3],
+            contour: None,
+            mirror: false,
+            colors: BTreeMap::new(),
+            textures: BTreeMap::from([(144, 216)]),
+        };
+        let mesh = Mesh {
+            vertices: Vec::new(),
+            vertex_groups: Vec::new(),
+            faces: [(144, 5904), (144, 9114), (63, 5400), (63, 5404)]
+                .into_iter()
+                .map(|(texture, color)| Face {
+                    indices: [0; 3],
+                    color,
+                    skin: None,
+                    transparency: 0,
+                    texture: Some(texture),
+                    mapping: None,
+                    uv: None,
+                })
+                .collect(),
+        };
+        assert!(detail_tints(&mesh, &variant, &ModelCollision::default())
+            .into_iter()
+            .eq([216]));
+    }
+
+    #[test]
+    fn only_inherits_a_surface_shared_by_all_textures() {
+        let surfaces = BTreeMap::from([
+            (123, String::from("sand")),
+            (128, String::from("sand")),
+            (595, String::from("wood")),
+        ]);
+        assert_eq!(
+            common_texture_surface([123, 128].into_iter(), &surfaces).map(String::as_str),
+            Some("sand")
+        );
+        for ids in [vec![123, 595], vec![123, 999], Vec::new()] {
+            assert!(common_texture_surface(ids.into_iter(), &surfaces).is_none());
+        }
+    }
 }

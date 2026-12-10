@@ -157,6 +157,8 @@ pub(crate) struct ModelCollision {
     pub two_sided: bool,
     /// Optional Source entity alpha for the model’s separate glass pane.
     pub glass_alpha: Option<u8>,
+    /// Multiply native face opacity for translucent models with overlapping layers.
+    pub opacity_scale: Option<f32>,
     /// Level boundaries of the visible mesh to close.
     pub visual_caps: Option<VisualCaps>,
 }

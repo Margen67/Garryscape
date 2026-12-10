@@ -189,13 +189,18 @@ Solid models use their surface property in the filename. Non-solid models use
 Bank booth glass and frames export as separate models with their own materials
 and baked collision. Staircase treads use separate baked convex hulls.
 Models share cache-ID VTFs with the terrain wherever they use the same texture.
+The exporter keeps strongly contrasting face colors on a shared texture in
+separate material groups, within the model material budget.
 
 Edit [collision/2009scape/models.json](../collision/2009scape/models.json) to control baked scenery
-collision. Each entry has a `surfaceprop` array. An empty array falls back to
-the model's single native texture in [collision/2009scape/textures.json](../collision/2009scape/textures.json)
-or to concrete. A two-part glass asset lists its frame surface first and glass
+collision. Each entry has a `surfaceprop` array. An empty array inherits a surface if all
+of the model part's texture IDs map to the same surface in
+[collision/2009scape/textures.json](../collision/2009scape/textures.json). Otherwise
+it uses concrete. A two-part glass asset lists its frame surface first and glass
 second. A `water` surface or `"solid": false` disables collision.
-Omit `solid` to use the cache's clipping flag.
+Omit `solid` to use the cache's clipping flag. Set `passableToPlayers` to
+override door detection for player movement. An optional `opacityScale` from 0
+to 1 multiplies native face opacity on models with layered transparency.
 
 Omit `complexity` for automatic collision. Options include `box`, `treads`,
 `leveltreads`, `profile`, `shell`, and `panels`. A collision `profile`

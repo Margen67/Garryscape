@@ -79,7 +79,7 @@ fn rotate([x, y, z]: [f32; 3], place: &Placement) -> [f32; 3] {
 }
 
 /// Maximum materials accepted by Garry's Mod's `StudioMDL`.
-const MATERIAL_LIMIT: usize = 64;
+pub(super) const MATERIAL_LIMIT: usize = 64;
 
 /// Match the transformed render mesh, using the compiled model's Source yaw.
 #[allow(
