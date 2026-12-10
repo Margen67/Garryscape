@@ -380,9 +380,12 @@ try {
     $maxPhysicsBytes = 800000
     $terrainPhysicsBytes = [long]0
     $terrainModelPaths = @($manifest.models.model)
+    $regionModelPrefix = "models/garryscape/$region/"
     foreach ($entry in $models) {
         if (!$entry.solid -or
-            ($entry.source -and $entry.model.StartsWith("models/garryscape/$region/", [StringComparison]::Ordinal))) { continue }
+            ($entry.source -and $entry.model.StartsWith($regionModelPrefix, [StringComparison]::Ordinal))) {
+            continue
+        }
         $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
         $physicsBytes = (Get-Item -LiteralPath "$stem.phy").Length
         if ($entry.model -cin $terrainModelPaths) {
