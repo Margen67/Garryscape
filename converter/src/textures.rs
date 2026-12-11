@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Offline revision-530 procedural textures. Fixed-point operations adapted from
 //! rs-map-viewer (BSD-2-Clause; see third_party/rs-map-viewer-LICENSE).
+mod bark;
+
 use crate::{binary::Reader, cache::Cache};
 use anyhow::{bail, ensure, Context as _, Result};
+use core::{error::Error, fmt};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
@@ -13,6 +16,29 @@ use std::{
     reason = "concrete alias has no generic bounds"
 )]
 type Image = Vec<[i32; 3]>;
+
+/// A valid texture feature the converter has not implemented.
+#[derive(Debug)]
+struct UnsupportedTextureOperation {
+    /// Description of the unsupported operation or field.
+    detail: String,
+}
+
+impl fmt::Display for UnsupportedTextureOperation {
+    #[allow(
+        clippy::min_ident_chars,
+        reason = "use the standard display formatter parameter name"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+#[allow(
+    clippy::missing_trait_methods,
+    reason = "the error has no underlying cause"
+)]
+impl Error for UnsupportedTextureOperation {}
 /// One procedural texture graph node.
 #[derive(Clone)]
 struct Op {
@@ -154,9 +180,49 @@ impl Textures {
         ensure!(self.active.insert(id), "Cyclic texture dependency {id}");
         let result = self.generate(cache, id);
         let _consumed = self.active.remove(&id);
-        let image = result.with_context(|| format!("Procedural texture {id}"))?;
+        let image = self.resolve_texture(id, result)?;
         let _previous = self.images.insert(id, image);
         Ok(())
+    }
+
+    /// Recover from missing operation support while retaining other decoding failures.
+    #[allow(clippy::print_stderr, reason = "warn about the affected cache texture")]
+    fn resolve_texture(&self, id: i32, result: Result<Texture>) -> Result<Texture> {
+        match result {
+            Err(error) if error.is::<UnsupportedTextureOperation>() => {
+                let index = usize::try_from(id)?;
+                let size = *self.sizes.get(index).context("Texture metadata missing")?;
+                let len = size
+                    .checked_mul(size)
+                    .context("Invalid texture dimensions")?;
+                eprintln!("Warning: procedural texture {id}: {error}; using neutral gray");
+                Ok(self.finish_texture(
+                    index,
+                    size,
+                    vec![[157, 157, 157, 255]; len],
+                    vec![[2048; 3]; len],
+                ))
+            }
+            other => other.with_context(|| format!("Procedural texture {id}")),
+        }
+    }
+
+    /// Attach native sampler metadata to an image and its fixed-point dependency pixels.
+    fn finish_texture(
+        &self,
+        index: usize,
+        size: usize,
+        pixels: Vec<[u8; 4]>,
+        dependency: Image,
+    ) -> Texture {
+        Texture {
+            pixels,
+            size,
+            dependency,
+            effect: self.effects.get(index).copied().unwrap_or(0),
+            brightness: self.brightness.get(index).copied().unwrap_or(0),
+            boost: self.boost.get(index).copied().unwrap_or(0),
+        }
     }
     /// Decode and evaluate one native procedural texture graph.
     #[allow(
@@ -223,7 +289,13 @@ impl Textures {
                     }
                     (10, 0) => {
                         let preset = r.u8()?;
-                        ensure!(preset == 0, "Gradient preset {preset} not yet supported");
+                        if preset != 0 {
+                            bail!(UnsupportedTextureOperation {
+                                detail: format!(
+                                    "Unsupported texture operation 10 gradient preset {preset}"
+                                ),
+                            });
+                        }
                         let count = r.u8()?;
                         let mut v = vec![];
                         for _ in 0..count {
@@ -255,6 +327,7 @@ impl Textures {
                     (17, 1..=2) => vec![i32::from(r.u8()?.cast_signed())],
                     (12, 0..=1 | 3)
                     | (27, 0 | 2)
+                    | (28, 0 | 6)
                     | (5 | 9, 0..=2)
                     | (0 | 21 | 22 | 23 | 38, 0)
                     | (4 | 7 | 20 | 34 | 15, 0..=1)
@@ -262,28 +335,33 @@ impl Textures {
                     | (19, 1)
                     | (34 | 15, 3..=6) => vec![i32::from(r.u8()?)],
                     (27, 1)
+                    | (28, 1..=5 | 7..=8)
                     | (4, 2..=7)
                     | (6 | 30, 0..=1)
                     | (15, 2)
                     | (19 | 36 | 39 | 18, 0)
                     | (32, 0..=2)
                     | (38, 1 | 3..=4) => vec![i32::from(r.u16()?)],
-                    _ => bail!("Unsupported texture operation {kind} field {f}"),
+                    _ => bail!(UnsupportedTextureOperation {
+                        detail: format!("Unsupported texture operation {kind} field {f}"),
+                    }),
                 };
                 let _previous = fields.insert(f, values);
             }
             let input_count = match kind {
-                0..=4 | 12 | 13 | 15 | 18 | 27 | 34 | 36 | 38 | 39 => 0_usize,
+                0..=4 | 12 | 13 | 15 | 18 | 27..=28 | 34 | 36 | 38 | 39 => 0_usize,
                 7 => 2_usize,
                 19 | 21 => 3_usize,
                 5 | 6 | 8..=10 | 17 | 20 | 22..=24 | 30 | 32 => 1_usize,
-                _ => bail!("Unsupported texture operation {kind}"),
+                _ => bail!(UnsupportedTextureOperation {
+                    detail: format!("Unsupported texture operation {kind}"),
+                }),
             };
             let inputs = core::iter::repeat_with(|| r.u8().map(|v| v as usize))
                 .take(input_count)
                 .collect::<Result<Vec<_>>>()?;
             let mono = match kind {
-                0 | 2 | 3 | 4 | 8 | 12 | 13 | 15 | 27 | 32 | 34 | 38 => true,
+                0 | 2 | 3 | 4 | 8 | 12 | 13 | 15 | 27..=28 | 32 | 34 | 38 => true,
                 6 => fields.get(&2).is_some_and(|v| v[0] == 1_i32),
                 7 => fields.get(&1).is_some_and(|v| v[0] == 1_i32),
                 19 => fields.get(&1).is_some_and(|v| v[0] == 1_i32),
@@ -336,14 +414,7 @@ impl Textures {
             }
         }
         eprintln!("Decoded procedural texture {id}: {} operations", ops.len());
-        Ok(Texture {
-            pixels,
-            size: n,
-            dependency,
-            effect: self.effects.get(id as usize).copied().unwrap_or(0),
-            brightness: self.brightness.get(id as usize).copied().unwrap_or(0),
-            boost: self.boost.get(id as usize).copied().unwrap_or(0),
-        })
+        Ok(self.finish_texture(id as usize, n, pixels, dependency))
     }
     /// Evaluate one graph node using native fixed-point arithmetic.
     #[allow(
@@ -603,6 +674,7 @@ impl Textures {
                     *o = scalar((i[0] + i[1] + i[2]) / 3_i32);
                 }
             }
+            28 => bark::render(op, &mut out, n)?,
             30 => {
                 let a = op.v(0, 1024);
                 let b = op.v(1, 3072);
@@ -632,7 +704,9 @@ impl Textures {
                 }
             }
             18 | 39 => out = sprite(cache, op, n)?,
-            n => bail!("Unsupported texture operation {n}"),
+            n => bail!(UnsupportedTextureOperation {
+                detail: format!("Unsupported texture operation {n}"),
+            }),
         }
         if op.mono {
             for p in &mut out {
@@ -1487,6 +1561,74 @@ fn lines(op: &Op, out: &mut Image, n: usize) -> Result<()> {
 )]
 mod tests {
     use super::*;
+    use crc32fast::Hasher;
+
+    #[test]
+    #[allow(
+        clippy::little_endian_bytes,
+        reason = "reference checksums use little-endian samples"
+    )]
+    fn bark_pattern_matches_native_texture_samples() {
+        let cache_608 = BTreeMap::from([
+            (0, vec![37_i32]),
+            (1, vec![614_i32]),
+            (2, vec![2_457_i32]),
+            (4, vec![1_638_i32]),
+        ]);
+        let mut minimum_corner_fade = cache_608.clone();
+        let _previous = minimum_corner_fade.insert(6, vec![1_i32]);
+        // Golden checksums of the RT4 monochrome output before the gamma and alpha pass.
+        for (fields, expected) in [
+            (BTreeMap::new(), [0x59b4_96ee, 0xcd40_b023]),
+            (cache_608, [0x7eaf_4f1b, 0x8324_f180]),
+            (minimum_corner_fade, [0x18b1_f921, 0xc0c3_619b]),
+        ] {
+            let op = Op {
+                kind: 28,
+                fields,
+                inputs: vec![],
+                mono: true,
+            };
+            for (size, checksum) in [64_usize, 128].into_iter().zip(expected) {
+                let mut output = vec![[0_i32; 3]; size * size];
+                bark::render(&op, &mut output, size).unwrap();
+                let mut hash = Hasher::new();
+                for [value, _, _] in output {
+                    hash.update(&value.to_le_bytes());
+                }
+                assert_eq!(hash.finalize(), checksum);
+            }
+        }
+    }
+
+    #[test]
+    fn only_unsupported_operations_use_a_placeholder() {
+        let textures = Textures {
+            images: BTreeMap::new(),
+            effects: vec![4],
+            opaque: vec![true],
+            sizes: vec![2],
+            brightness: vec![32],
+            boost: vec![16],
+            active: HashSet::new(),
+        };
+        let unsupported = UnsupportedTextureOperation {
+            detail: "Unsupported operation".into(),
+        };
+        let fallback = textures
+            .resolve_texture(0, Err(unsupported.into()))
+            .unwrap();
+        assert_eq!(fallback.pixels, [[157, 157, 157, 255]; 4]);
+        assert_eq!(fallback.dependency, [[2_048_i32; 3]; 4]);
+        assert_eq!(
+            (fallback.effect, fallback.brightness, fallback.boost),
+            (4, 32, 16)
+        );
+        assert!(textures
+            .resolve_texture(0, Err(anyhow::anyhow!("Invalid texture input")))
+            .is_err());
+    }
+
     #[test]
     fn perlin_respects_native_resolution_without_resizing() {
         let op = Op {

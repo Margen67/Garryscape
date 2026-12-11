@@ -8,3 +8,6 @@ Files: client/src/main/java/rt4/SceneGraph.java and FloType.java
 The upstream project distributes this code under the GNU Affero General
 Public License, version 3. The license text is included in ../LICENSE.
 The Rust translation and atlas control encoding use the same license.
+
+The procedural bark pattern in converter/src/textures/bark.rs is adapted
+from TextureOpBarkPattern.java at the same revision and uses the same license.

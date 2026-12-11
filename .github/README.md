@@ -67,8 +67,8 @@ The 2009Scape Server repository is not needed for this milestone.
 
 Coordinates are mandatory. `-Help` lists all options. The Rust CLI also supports
 `inspect-cache PATH`. Other regions may be requested, but 50/50 is the validation
-target; an unsupported procedural texture operation produces an explicit error
-rather than silently substituting a texture.
+target. An unsupported procedural texture operation prints a warning and uses a
+neutral gray placeholder for the affected texture.
 
 `-Distance 0` previews just the selected region. Each additional ring includes
 the sides and corners. Models and collision stay in their own region directories.
