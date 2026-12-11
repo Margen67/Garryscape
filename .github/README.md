@@ -49,6 +49,9 @@ The 2009Scape Server repository is not needed for this milestone.
 # Include the eight neighbors of 50/50 in the game and Blender previews:
 ./convert.ps1 regions 50 50 -Distance 1
 
+# Preview the same area without scenery or Waterleveler volumes:
+./convert.ps1 regions 50 50 -Distance 1 -TerrainOnly
+
 # Explicit paths and scale:
 ./convert.ps1 regions 50 50 -Cache 'C:/Users/marge/2009scape/cache/runescape' -Scale 0.68
 
@@ -71,6 +74,9 @@ rather than silently substituting a texture.
 the sides and corners. Models and collision stay in their own region directories.
 Open the selected region's `open_in_blender.py` to see the whole layout as
 separate collections, or load `garryscape` in the game to explore it.
+
+`-TerrainOnly` (`--terrain-only` in the Rust CLI) skips scenery and Waterleveler
+volumes. It keeps visible water, the terrain beneath it, and terrain collision.
 
 ## Output layout
 

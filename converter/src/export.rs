@@ -7,6 +7,7 @@ mod scenery_batch;
 mod scenery_caps;
 pub(crate) mod vtf;
 mod water;
+pub(crate) use self::collision::compiled_position;
 use crate::region::RegionMesh;
 use anyhow::{Context as _, Result};
 use core::{
@@ -135,6 +136,7 @@ pub(crate) fn write(
     shared_images: &Path,
     scenery: &scenery::Export,
     skip_collision: bool,
+    terrain_only: bool,
 ) -> Result<()> {
     let namespace_root = root;
     let root = namespace_root.join("modelsrc/regions").join(id);
@@ -184,7 +186,7 @@ pub(crate) fn write(
         max_triangles,
         skip_collision,
     )?;
-    let water_volumes = if skip_collision {
+    let water_volumes = if skip_collision || terrain_only {
         Vec::new()
     } else {
         water::volumes(baked)
@@ -198,7 +200,7 @@ pub(crate) fn write(
             "underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
-            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,
+            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,"terrainOnly":terrain_only,
             "scenery":scenery,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,

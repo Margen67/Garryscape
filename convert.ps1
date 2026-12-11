@@ -17,6 +17,7 @@ param(
     [string]$PreviewModel,
     [string]$Distance = '0',
     [switch]$PreviewOnly,
+    [switch]$TerrainOnly,
     [switch]$SkipCollision,
     [switch]$Rebuild,
     [Alias('h')][switch]$Help
@@ -383,6 +384,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
   -Distance N       Include N surrounding rings of regions, including diagonals (default: 0)
   -PreviewOnly      Export DMX, QC, materials and a Blender launcher without compiling or installing
+  -TerrainOnly      Export terrain and visible water without scenery or Waterleveler volumes
   -SkipCollision    Export terrain and scenery without physics or movement volumes
   -Rebuild          Regenerate converted assets
 Only terrain is implemented. Region coordinates are required.
@@ -407,6 +409,7 @@ try {
         throw 'Distance must be an integer from 0 to 255.'
     }
     if ($radius -gt 0 -and $PreviewModel) { throw '-PreviewModel requires -Distance 0.' }
+    if ($TerrainOnly -and $PreviewModel) { throw '-TerrainOnly cannot be used with -PreviewModel.' }
     # The compiled preview map has walls at +/-16352 Source units.
     if (!$PreviewOnly -and ($radius + 0.5) * 4096 * $Scale -ge 16352) {
         throw 'The requested preview extends beyond the Garryscape map walls. Use a smaller distance or -PreviewOnly.'
@@ -475,6 +478,7 @@ try {
         '--output', $Output
     )
     if ($radius) { $converterArgs += @('--distance', $radius) }
+    if ($TerrainOnly) { $converterArgs += '--terrain-only' }
     if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
     if ($SkipCollision) { $converterArgs += '--skip-collision' }
     if ($PreviewModel) { $converterArgs += @('--preview-model', $PreviewModel) }

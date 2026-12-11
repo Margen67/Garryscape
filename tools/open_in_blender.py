@@ -387,8 +387,8 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
     extent = 0.0
     for entry in regions:
         region_id = entry["id"]
-        east, north = entry["offset"]
-        extent = max(extent, abs(east), abs(north))
+        source_x, source_y = entry["offset"]
+        extent = max(extent, abs(source_x), abs(source_y))
         folder = region if region_id == anchor["region"] else region.parent / region_id
         data = (
             anchor
@@ -398,7 +398,7 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
             )
         )
         collection = bpy.data.collections.new(f"Garryscape {region_id}")
-        origin = unit @ Matrix.Translation((east, north, 0))
+        origin = unit @ Matrix.Translation((source_x, source_y, 0))
         for terrain in data["models"]:
             prop = terrain["surfaceProp"]
             place(collection, folder / "source" / prop, prop, origin)

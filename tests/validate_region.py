@@ -230,8 +230,11 @@ def validate(root: str | Path) -> None:
     manifest = json.loads((root / "manifest.json").read_text())
     namespace, region = manifest["namespace"], manifest["region"]
     skip_collision = manifest.get("skipCollision", False)
+    terrain_only = manifest.get("terrainOnly", False)
     water_volumes = manifest["waterVolumes"]
-    assert bool(water_volumes) == (not skip_collision and manifest["waterTriangles"] > 0)
+    assert bool(water_volumes) == (
+        not skip_collision and not terrain_only and manifest["waterTriangles"] > 0
+    )
     namespace_root = root.parents[2]
     assert len(manifest["trianglesPerFloor"]) == 4
     assert manifest["trianglesPerFloor"][0] > 0
@@ -422,6 +425,8 @@ def validate(root: str | Path) -> None:
         if texture_path.name == "_white":
             assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
     scenery = manifest["scenery"]
+    if terrain_only:
+        assert all(not value for value in scenery.values())
     scenery_models = {model["model"]: model for model in scenery["models"]}
     collision_models = json.loads(
         (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
@@ -559,7 +564,7 @@ def validate(root: str | Path) -> None:
             assert expected > 0
             actual = len(compiled_hulls((namespace_root / path.with_suffix(".phy")).read_bytes()))
             assert actual == expected, (path, actual, expected)
-    if region == "50_50" and not skip_collision:
+    if region == "50_50" and not skip_collision and not terrain_only:
         assert solid_batches
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
         assert all(

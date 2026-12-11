@@ -145,7 +145,7 @@ pub(super) fn write_models(
     clippy::float_arithmetic,
     reason = "quarter-turn coordinate conversion"
 )]
-pub(super) fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
     [-y, x, z]
 }
 

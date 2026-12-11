@@ -41,7 +41,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--distance 0] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--distance 0]\n      [--terrain-only] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\n--terrain-only skips scenery and Waterleveler volumes. An empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -139,6 +139,7 @@ fn run() -> Result<()> {
     let mut name = "2009scape".to_owned();
     let mut rebuild = false;
     let mut skip_collision = false;
+    let mut terrain_only = false;
     let mut preview_model = None;
     let mut distance = 0_u8;
     while let Some(arg) = args.next() {
@@ -149,6 +150,10 @@ fn run() -> Result<()> {
             }
             "--skip-collision" => {
                 skip_collision = true;
+                continue;
+            }
+            "--terrain-only" => {
+                terrain_only = true;
                 continue;
             }
             _ => {}
@@ -197,6 +202,10 @@ fn run() -> Result<()> {
         distance == 0 || preview_model.is_none(),
         "--preview-model requires --distance 0"
     );
+    ensure!(
+        !terrain_only || preview_model.is_none(),
+        "--terrain-only cannot be used with --preview-model"
+    );
     let namespace_root = output.join(&name);
     let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
     let conversion = Conversion {
@@ -207,6 +216,7 @@ fn run() -> Result<()> {
         max_triangles,
         scale,
         skip_collision,
+        terrain_only,
         rebuild,
         preview_model: preview_model.as_deref(),
         model_fingerprint,
@@ -245,7 +255,7 @@ struct PreviewRegion {
     coordinates: (u8, u8),
     /// Region directory name.
     id: String,
-    /// East and north translations from the center region.
+    /// Source X and Y translations from the center region.
     offset: [f32; 2],
 }
 
@@ -264,10 +274,12 @@ fn preview_regions(x: u8, y: u8, distance: u8, scale: f32) -> Result<Vec<Preview
             .context("Preview distance would extend region X outside 0..255")?;
         let region_y = u8::try_from(i16::from(y) + north)
             .context("Preview distance would extend region Y outside 0..255")?;
+        let [source_x, source_y, _] =
+            export::compiled_position([f32::from(east) * width, f32::from(north) * width, 0.]);
         Ok(PreviewRegion {
             coordinates: (region_x, region_y),
             id: format!("{region_x}_{region_y}"),
-            offset: [f32::from(east) * width, f32::from(north) * width],
+            offset: [source_x, source_y],
         })
     };
     let mut regions = vec![entry(0, 0)?];
@@ -297,6 +309,8 @@ struct Conversion<'paths> {
     scale: f32,
     /// Export visuals without movement or physics data.
     skip_collision: bool,
+    /// Export terrain geometry without scenery or Waterleveler volumes.
+    terrain_only: bool,
     /// Regenerate the source of each requested region.
     rebuild: bool,
     /// Optional selection for single-model previews.
@@ -327,12 +341,17 @@ fn convert_region(
         max_triangles,
         scale,
         skip_collision,
+        terrain_only,
         rebuild,
         preview_model,
         model_fingerprint,
     } = *conversion;
     cache.verified.clear();
-    let landscape = scenery::read_landscape(cache, cache_path, xtea_keys, x, y)?;
+    let scenery_data = if terrain_only {
+        None
+    } else {
+        Some(scenery::read_landscape(cache, cache_path, xtea_keys, x, y)?)
+    };
     let id = format!("{x}_{y}");
     let build = namespace_root.join("modelsrc/regions").join(&id);
     let legacy_regions = namespace_root.join("regions");
@@ -356,7 +375,7 @@ fn convert_region(
     let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
-    region_hash.update(&[x, y]);
+    region_hash.update(&[x, y, u8::from(terrain_only)]);
     if let Some(selection) = preview_model {
         region_hash.update(selection.as_bytes());
     }
@@ -385,20 +404,24 @@ fn convert_region(
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(cache, i32::from(x), i32::from(y))?;
     let baked = region::build(cache, &world, scale)?;
-    let placements = scenery::load(cache, &world, scale, landscape)?;
-    let scenery = export::scenery::write(
-        cache,
-        namespace_root,
-        name,
-        &id,
-        &shared_images,
-        model_fingerprint,
-        scale,
-        max_triangles,
-        skip_collision,
-        preview_model,
-        placements,
-    )?;
+    let scenery = if let Some(landscape) = scenery_data {
+        let placements = scenery::load(cache, &world, scale, landscape)?;
+        export::scenery::write(
+            cache,
+            namespace_root,
+            name,
+            &id,
+            &shared_images,
+            model_fingerprint,
+            scale,
+            max_triangles,
+            skip_collision,
+            preview_model,
+            placements,
+        )?
+    } else {
+        export::scenery::Export::default()
+    };
     export::write(
         &baked,
         namespace_root,
@@ -408,6 +431,7 @@ fn convert_region(
         &shared_images,
         &scenery,
         skip_collision,
+        terrain_only,
     )?;
     fs::write(
         build.join("cache-crcs.json"),
@@ -673,4 +697,36 @@ fn fingerprint(
         );
     }
     Ok(hash.finalize())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_regions;
+    use anyhow::{ensure, Result};
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "quarter-turns at scale 0.75 give exact offsets"
+    )]
+    fn preview_offsets_follow_compiled_terrain_axes() -> Result<()> {
+        let regions = preview_regions(50, 50, 1, 0.75)?;
+        ensure!(
+            regions.len() == 9,
+            "expected the center and eight neighbors"
+        );
+        for (id, expected) in [
+            ("50_50", [0., 0.]),
+            ("51_50", [0., 3072.]),
+            ("50_51", [-3072., 0.]),
+            ("49_49", [3072., -3072.]),
+        ] {
+            let region = regions.iter().find(|entry| entry.id == id);
+            ensure!(
+                region.map(|entry| entry.offset) == Some(expected),
+                "incorrect translation for {id}"
+            );
+        }
+        Ok(())
+    }
 }
