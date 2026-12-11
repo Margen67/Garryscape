@@ -1604,7 +1604,7 @@ pub(crate) fn write(
     let path = format!("{namespace}/regions/{region_id}");
     for (index, partition) in batches
         .nonsolid
-        .material_partitions()
+        .render_partitions(max_triangles)
         .into_iter()
         .enumerate()
     {

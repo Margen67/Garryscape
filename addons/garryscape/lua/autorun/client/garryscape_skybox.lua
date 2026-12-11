@@ -9,8 +9,8 @@ cvars.AddChangeCallback("garryscape_skybox", validateSkybox, "Garryscape.SkyboxM
 validateSkybox();
 if game.GetMap():lower() ~= "garryscape" then return; end
 
-local minimum = Vector(-12288, -12288, -14050);
-local maximum = Vector(12288, 12288, 6144);
+local minimum = Vector(-16352, -16352, -14050);
+local maximum = Vector(16352, 16352, 16352);
 local hookId = "Garryscape.Skybox";
 local function update()
     local color = colors[skybox:GetString()];

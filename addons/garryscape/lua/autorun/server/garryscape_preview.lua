@@ -34,6 +34,9 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field placements GarryscapeSceneryPlacement[]
 ---@field ladders? GarryscapeLadder[]
 ---@field models? GarryscapeTerrainModel[]
+---@class GarryscapePreviewNeighbor
+---@field id string
+---@field offset number[]
 ---@class GarryscapePreviewConfig
 ---@field models GarryscapeTerrainModel[]
 ---@field sourceBounds? number[][]
@@ -41,11 +44,46 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field skipCollision? boolean
 ---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
-local config = util.JSONToTable(manifest) --[[@as GarryscapePreviewConfig?]];
+---@field neighbors? GarryscapePreviewNeighbor[]
+local config = util.JSONToTable(manifest, true) --[[@as GarryscapePreviewConfig?]];
+---@type {config: GarryscapePreviewConfig, origin: Vector}[]
+local regions = {};
+---@type GarryscapeTerrainModel[]
+local previewAssets = {};
+if config then
+    regions[1] = {config = config, origin = origin};
+    for _, neighbor in ipairs(config.neighbors or {}) do
+        local data = file.Read("data/garryscape/regions/" .. neighbor.id .. ".json", "GAME") or "";
+        local region = util.JSONToTable(data, true) --[[@as GarryscapePreviewConfig?]];
+        if region then
+            regions[#regions + 1] = {
+                config = region,
+                origin = Vector(neighbor.offset[1], neighbor.offset[2], origin.z)
+            };
+        else
+            ErrorNoHalt("[Garryscape] Missing preview manifest for region " .. neighbor.id .. ".\n");
+        end
+    end
+    local height, extent = nil, 0;
+    for _, region in ipairs(regions) do
+        local bounds = region.config.sourceBounds;
+        if bounds and bounds[2] then
+            local top = tonumber(bounds[2][3]);
+            if top then height = math.max(height or top, top); end
+        end
+        extent = math.max(extent, math.abs(region.origin.x), math.abs(region.origin.y));
+        for _, entry in ipairs(region.config.scenery and region.config.scenery.models or {}) do
+            previewAssets[#previewAssets + 1] = entry;
+        end
+    end
+    if height or extent > 0 then
+        position = Vector(0, 0, math.min(16000, origin.z + (height or 0) + 1200 + extent * 2.75));
+    end
+end
 local function validatePreviewModel()
     local selection = previewModel:GetString():Trim():lower();
     if selection == "" or selection == "region" then return; end
-    for _, entry in ipairs(config and config.scenery and config.scenery.models or {}) do
+    for _, entry in ipairs(previewAssets) do
         if entry.model == selection or entry.model:match("/models/(%d+)/") == selection then return; end
     end
     ErrorNoHalt("[Garryscape] Model is unavailable in this addon: " .. selection .. "\n");
@@ -81,13 +119,6 @@ net.Receive("Garryscape.ModelLabels", function(messageBits, ply)
         net.Send(ply);
     end
 end);
-if config then
-    local bounds = config.sourceBounds;
-    if type(bounds) == "table" and type(bounds[2]) == "table" then
-        local height = tonumber(bounds[2][3]);
-        if height then position = Vector(0, 0, -12000 + height + 1200); end
-    end
-end
 
 hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
     timer.Simple(0, function()
@@ -127,7 +158,8 @@ local function removeWater()
 end
 
 ---@param volumes GarryscapeWaterVolume[]
-local function spawnWater(volumes)
+---@param regionOrigin Vector
+local function spawnWater(volumes, regionOrigin)
     waterApi = rawget(_G, "WLWater") --[[@as GarryscapeWaterleveler?]];
     if not waterApi or not waterApi.SpawnHullGroup then
         ErrorNoHalt("[Garryscape] Waterleveler hull groups are unavailable; terrain water has no volume.\n");
@@ -145,9 +177,9 @@ local function spawnWater(volumes)
             ---@type Vector[]
             local hull = {};
             for _, vertex in ipairs(volume.surface) do
-                local east, north = origin.x + vertex[1], origin.y + vertex[2];
-                hull[#hull + 1] = Vector(east, north, origin.z + vertex[3]);
-                hull[#hull + 1] = Vector(east, north, origin.z + volume.bottom);
+                local east, north = regionOrigin.x + vertex[1], regionOrigin.y + vertex[2];
+                hull[#hull + 1] = Vector(east, north, regionOrigin.z + vertex[3]);
+                hull[#hull + 1] = Vector(east, north, regionOrigin.z + volume.bottom);
             end
             hulls[#hulls + 1] = hull;
             index = index + 1;
@@ -262,34 +294,18 @@ local function spawnLadder(center, outward, heights)
     ladder:Activate();
 end
 
-local function spawnTerrain()
-    isolatedModel = nil;
-    removeWater();
-    for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
-        ent:Remove();
-    end
-
-    if not config or not config.models then
-        ErrorNoHalt("[Garryscape] Missing terrain preview manifest; convert the region again.\n");
-        return;
-    end
-    local selection = previewModel:GetString():Trim():lower();
-    if selection == "" then selection = config.previewModel or ""; end
-    local previewing = selection ~= "" and selection ~= "region";
-    SetGlobalBool("GarryscapeModelPreview", previewing);
-    SetGlobalBool("GarryscapeSceneryVisible", not previewing and spawnScenery:GetBool());
-    if previewing then
-        spawnSingleModel(config.scenery and config.scenery.models or {}, selection);
-        return;
-    end
-    for _, entry in ipairs(config.models) do
+---@param region GarryscapePreviewConfig
+---@param regionOrigin Vector
+---@param ladders {position: Vector, outward: Vector, heights: number[]}[]
+local function spawnRegion(region, regionOrigin, ladders)
+    for _, entry in ipairs(region.models) do
         local model = entry.model;
         if util.IsValidModel(model) then
             local ent = ents.Create("prop_dynamic_override");
             if IsValid(ent) then
                 ent:SetName("garryscape_terrain_preview");
                 ent:SetModel(model);
-                ent:SetPos(origin);
+                ent:SetPos(regionOrigin);
                 ent:SetNW2Bool("GarryscapeTerrain", true);
                 ent:SetKeyValue("solid", entry.solid and "6" or "0");
                 ent:Spawn();
@@ -299,20 +315,18 @@ local function spawnTerrain()
             ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");
         end
     end
-    if not config.skipCollision and config.waterVolumes and #config.waterVolumes > 0 then
-        spawnWater(config.waterVolumes);
+    if not region.skipCollision and region.waterVolumes and #region.waterVolumes > 0 then
+        spawnWater(region.waterVolumes, regionOrigin);
     end
-    if spawnScenery:GetBool() and config.scenery then
-        ---@type {ent: Entity, heights: number[]}[]
-        local ladders = {};
-        for _, entry in ipairs(config.scenery.placements) do
+    if spawnScenery:GetBool() and region.scenery then
+        for _, entry in ipairs(region.scenery.placements) do
             if util.IsValidModel(entry.model) then
                 local ent = ents.Create("prop_dynamic_override");
                 if IsValid(ent) then
                     local pos = entry.position;
                     ent:SetName("garryscape_terrain_preview");
                     ent:SetModel(entry.model);
-                    ent:SetPos(Vector(origin.x + pos[1], origin.y + pos[2], origin.z + pos[3]));
+                    ent:SetPos(Vector(regionOrigin.x + pos[1], regionOrigin.y + pos[2], regionOrigin.z + pos[3]));
                     local slope = entry.slope or {0, 0};
                     ent:SetAngles(Angle(slope[1], entry.yaw, slope[2]));
                     ent:SetNW2Bool("GarryscapeScenery", true);
@@ -326,20 +340,52 @@ local function spawnTerrain()
                     else
                         applyPaneAlpha(ent, entry.renderAlpha);
                     end
-                    if entry.ladder then ladders[#ladders + 1] = {ent = ent, heights = entry.ladder}; end
+                    if entry.ladder then
+                        ladders[#ladders + 1] = {
+                            position = ent:GetPos(), outward = ent:GetForward(), heights = entry.ladder
+                        };
+                    end
                 end
             else
                 ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");
             end
         end
-        for _, entry in ipairs(ladders) do
-            spawnLadder(entry.ent:GetPos(), entry.ent:GetForward(), entry.heights);
-        end
-        for _, entry in ipairs(config.scenery.ladders or {}) do
+        for _, entry in ipairs(region.scenery.ladders or {}) do
             local pos = entry.position;
-            local center = Vector(origin.x + pos[1], origin.y + pos[2], origin.z + pos[3]);
-            spawnLadder(center, Angle(0, entry.yaw, 0):Forward(), entry.heights);
+            ladders[#ladders + 1] = {
+                position = Vector(regionOrigin.x + pos[1], regionOrigin.y + pos[2], regionOrigin.z + pos[3]),
+                outward = Angle(0, entry.yaw, 0):Forward(), heights = entry.heights
+            };
         end
+    end
+end
+
+local function spawnTerrain()
+    isolatedModel = nil;
+    removeWater();
+    for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
+        ent:Remove();
+    end
+    if not config or not config.models then
+        ErrorNoHalt("[Garryscape] Missing terrain preview manifest; convert the region again.\n");
+        return;
+    end
+    local selection = previewModel:GetString():Trim():lower();
+    if selection == "" then selection = config.previewModel or ""; end
+    local previewing = selection ~= "" and selection ~= "region";
+    SetGlobalBool("GarryscapeModelPreview", previewing);
+    SetGlobalBool("GarryscapeSceneryVisible", not previewing and spawnScenery:GetBool());
+    if previewing then
+        spawnSingleModel(previewAssets, selection);
+        return;
+    end
+    ---@type {position: Vector, outward: Vector, heights: number[]}[]
+    local ladders = {};
+    for _, region in ipairs(regions) do
+        spawnRegion(region.config, region.origin, ladders);
+    end
+    for _, ladder in ipairs(ladders) do
+        spawnLadder(ladder.position, ladder.outward, ladder.heights);
     end
 end
 

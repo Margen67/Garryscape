@@ -10,8 +10,8 @@ line-length = 100
 select = ["ALL"]
 # Keep D211 (no blank line before class docs) and D212 (summary on the first line).
 ignore = [
-    "incorrect-blank-line-before-class",
-    "multi-line-summary-second-line",
+    "incorrect-blank-line-before-class-docstring",
+    "multiline-docstring-summary-on-first-line",
     "missing-trailing-comma", # Ruff's formatter controls trailing commas.
 ]
 

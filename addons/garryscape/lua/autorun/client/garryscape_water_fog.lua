@@ -9,24 +9,23 @@ if not manifest then return; end
 
 ---@class GarryscapeWaterFogConfig
 ---@field waterBounds? number[][]
+---@field neighbors? GarryscapePreviewNeighbor[]
 ---@field namespace string
 ---@field region string
 ---@field materials {water: boolean}[]
 ---@field models {model: string, surfaceProp: string}[]
-local region = util.JSONToTable(manifest) --[[@as GarryscapeWaterFogConfig?]];
+local region = util.JSONToTable(manifest, true) --[[@as GarryscapeWaterFogConfig?]];
 if not region then return; end
 
 local hookId = "Garryscape.WaterFog";
-local bounds = region.waterBounds;
-if not bounds then return; end
-local low, high = bounds[1], bounds[2];
-local center = Vector((low[1] + high[1]) / 2, (low[2] + high[2]) / 2, (low[3] + high[3]) / 2 - 12000);
-local half = Vector((high[1] - low[1]) / 2, (high[2] - low[2]) / 2, (high[3] - low[3]) / 2);
+---@type {center: Vector, half: Vector}[]
+local viewBounds = {};
 
 ---@param offset Vector
 ---@param normal Vector
+---@param half Vector
 ---@return boolean
-local function outsidePlane(offset, normal)
+local function outsidePlane(offset, normal, half)
     local extent = math.abs(normal.x) * half.x + math.abs(normal.y) * half.y + math.abs(normal.z) * half.z;
     return normal:Dot(offset) + extent < -1;
 end
@@ -37,18 +36,19 @@ local function waterInView()
         or not view.fov or view.fov <= 0 or view.fov >= 180 or not view.aspect or view.aspect <= 0 then
         return true;
     end
-    local offset = center - view.origin;
     local forward = view.angles:Forward();
-    if outsidePlane(offset, forward) then return false; end
-
     local horizontal = math.tan(math.rad(view.fov / 2));
     local vertical = horizontal / view.aspect;
     local right, up = view.angles:Right(), view.angles:Up();
     local width, height = forward * horizontal, forward * vertical;
-    return not (
-        outsidePlane(offset, width + right) or outsidePlane(offset, width - right)
-        or outsidePlane(offset, height + up) or outsidePlane(offset, height - up)
-    );
+    for _, bounds in ipairs(viewBounds) do
+        local offset = bounds.center - view.origin;
+        local half = bounds.half;
+        if not (outsidePlane(offset, forward, half) or outsidePlane(offset, width + right, half)
+            or outsidePlane(offset, width - right, half) or outsidePlane(offset, height + up, half)
+            or outsidePlane(offset, height - up, half)) then return true; end
+    end
+    return false;
 end
 
 ---@type {material: IMaterial, density: number}[]
@@ -57,19 +57,38 @@ local materials = {};
 local stockMaterials = {};
 ---@type table<string, boolean>
 local waterModels = {};
-for _, entry in ipairs(region.models) do
-    if entry.surfaceProp == "water" then waterModels[entry.model] = true; end
-end
-local directory = "models/garryscape/" .. region.namespace .. "/regions/" .. region.region .. "/";
-for index, surface in ipairs(region.materials) do
-    if surface.water then
-        local name = directory .. (index - 1);
-        stockMaterials[name] = name .. "_stock";
-        local material = Material(name);
-        local density = material:GetFloat("$c1_y");
-        if density then materials[#materials + 1] = {material = material, density = density}; end
+---@param config GarryscapeWaterFogConfig
+---@param east number
+---@param north number
+local function addRegion(config, east, north)
+    local bounds = config.waterBounds;
+    if not bounds then return; end
+    local low, high = bounds[1], bounds[2];
+    viewBounds[#viewBounds + 1] = {
+        center = Vector(east + (low[1] + high[1]) / 2, north + (low[2] + high[2]) / 2, (low[3] + high[3]) / 2 - 12000),
+        half = Vector((high[1] - low[1]) / 2, (high[2] - low[2]) / 2, (high[3] - low[3]) / 2)
+    };
+    for _, entry in ipairs(config.models) do
+        if entry.surfaceProp == "water" then waterModels[entry.model] = true; end
+    end
+    local directory = "models/garryscape/" .. config.namespace .. "/regions/" .. config.region .. "/";
+    for index, surface in ipairs(config.materials) do
+        if surface.water then
+            local name = directory .. (index - 1);
+            stockMaterials[name] = name .. "_stock";
+            local material = Material(name);
+            local density = material:GetFloat("$c1_y");
+            if density then materials[#materials + 1] = {material = material, density = density}; end
+        end
     end
 end
+addRegion(region, 0, 0);
+for _, neighbor in ipairs(region.neighbors or {}) do
+    local data = file.Read("data/garryscape/regions/" .. neighbor.id .. ".json", "GAME");
+    local config = data and util.JSONToTable(data, true) --[[@as GarryscapeWaterFogConfig?]];
+    if config then addRegion(config, neighbor.offset[1], neighbor.offset[2]); end
+end
+if #viewBounds == 0 then return; end
 
 ---@param ent Entity
 local function updateWaterModel(ent)

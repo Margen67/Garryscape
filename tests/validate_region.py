@@ -562,9 +562,11 @@ def validate(root: str | Path) -> None:
     if region == "50_50" and not skip_collision:
         assert solid_batches
         assert list(map(int, collision_models)) == sorted(map(int, collision_models))
-        assert all(config and config.get("surfaceprop", True) for config in collision_models.values())
         assert all(
-            config.get("solid") in (None, False, "passableToPlayers")
+            config and config.get("surfaceprop", True) for config in collision_models.values()
+        )
+        assert all(
+            config.get("solid") in {None, False, "passableToPlayers"}
             for config in collision_models.values()
         )
         nonsolid = [placement for placement in scenery["placements"] if not placement["solid"]]

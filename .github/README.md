@@ -46,6 +46,9 @@ The 2009Scape Server repository is not needed for this milestone.
 # Export for Blender, without running StudioMDL or installing anything:
 ./convert.ps1 regions 50 50 -PreviewOnly
 
+# Include the eight neighbors of 50/50 in the game and Blender previews:
+./convert.ps1 regions 50 50 -Distance 1
+
 # Explicit paths and scale:
 ./convert.ps1 regions 50 50 -Cache 'C:/Users/marge/2009scape/cache/runescape' -Scale 0.68
 
@@ -63,6 +66,11 @@ Coordinates are mandatory. `-Help` lists all options. The Rust CLI also supports
 `inspect-cache PATH`. Other regions may be requested, but 50/50 is the validation
 target; an unsupported procedural texture operation produces an explicit error
 rather than silently substituting a texture.
+
+`-Distance 0` previews just the selected region. Each additional ring includes
+the sides and corners. Models and collision stay in their own region directories.
+Open the selected region's `open_in_blender.py` to see the whole layout as
+separate collections, or load `garryscape` in the game to explore it.
 
 ## Output layout
 

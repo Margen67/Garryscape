@@ -81,6 +81,11 @@ fn rotate([x, y, z]: [f32; 3], place: &Placement) -> [f32; 3] {
 /// Maximum materials accepted by Garry's Mod's `StudioMDL`.
 pub(super) const MATERIAL_LIMIT: usize = 64;
 
+/// Conservative `StudioMDL` body count budget for a render batch.
+const BATCH_BODIES: usize = 20;
+/// Conservative `StudioMDL` triangle budget across all bodies of a render batch.
+const BATCH_TRIANGLES: usize = 160_000;
+
 /// Match the transformed render mesh, using the compiled model's Source yaw.
 #[allow(
     clippy::float_arithmetic,
@@ -318,17 +323,25 @@ impl Batch {
         Ok(collision)
     }
 
-    /// Partition render-only batches at `StudioMDL`'s material limit.
+    /// Partition render-only batches by material and total model geometry.
     #[allow(
         clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
         clippy::integer_division,
         clippy::integer_division_remainder_used,
-        reason = "face material indices are assigned by this batch"
+        reason = "face material indices are assigned by this batch and both chunk sizes are positive"
     )]
-    pub(super) fn material_partitions(self) -> Vec<Self> {
-        let mut batches = BTreeMap::<usize, Self>::new();
+    pub(super) fn render_partitions(self, cap: NonZeroUsize) -> Vec<Self> {
+        let triangle_budget = BATCH_TRIANGLES.min(cap.get().saturating_mul(BATCH_BODIES));
+        let mut material_totals = BTreeMap::<usize, usize>::new();
+        let mut batches = BTreeMap::<(usize, usize), Self>::new();
         for mut face in self.faces {
-            let batch = batches.entry(face.material / MATERIAL_LIMIT).or_default();
+            let group = face.material / MATERIAL_LIMIT;
+            let total = material_totals.entry(group).or_default();
+            let batch = batches
+                .entry((group, *total / triangle_budget))
+                .or_default();
+            *total = total.saturating_add(1);
             let material = &self.materials[face.material];
             face.material = *batch
                 .material_ids

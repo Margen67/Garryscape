@@ -24,7 +24,7 @@
   "1482": {"surfaceprop": ["dirt"], "complexity": "hull"},
   "1491": {"solid": false},
   "1550": {"surfaceprop": ["solidmetal"]},
-  "1570": {"surfaceprop": ["wood"], "complexity": "profile", "maxPieces": 3, "profile": {"sections": 3, "axis": "vertical"}, "collisionTextures": [80]},
+  "1570": {"surfaceprop": ["wood"], "complexity": "profile", "maxPieces": 3, "profile": {"sections": 3, "axis": "vertical"}, "collisionTextures": [80], "twoSidedTextures": [8]},
   "1571": {"surfaceprop": ["wood"]},
   "1599": {"surfaceprop": ["grass"]},
   "1605": {"surfaceprop": ["wood"]},

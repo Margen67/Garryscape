@@ -33,6 +33,7 @@ mod textures;
 mod xtea;
 
 use anyhow::{bail, ensure, Context as _, Result};
+use core::num::NonZeroUsize;
 use std::io::ErrorKind;
 use std::{
     fs,
@@ -40,7 +41,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--distance 0] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\nExports terrain and static scenery.\nAn empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -139,6 +140,7 @@ fn run() -> Result<()> {
     let mut rebuild = false;
     let mut skip_collision = false;
     let mut preview_model = None;
+    let mut distance = 0_u8;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--rebuild" => {
@@ -161,6 +163,11 @@ fn run() -> Result<()> {
             "--scale" => scale = parse_scale(&value)?,
             "--name" => name = value,
             "--preview-model" => preview_model = Some(value),
+            "--distance" => {
+                distance = value
+                    .parse()
+                    .context("Distance must be an integer from 0 to 255")?;
+            }
             "--max-triangles" => {
                 let minimum = export::dmx::MIN_TRIANGLES;
                 let maximum = export::dmx::MAX_TRIANGLES.get();
@@ -186,9 +193,147 @@ fn run() -> Result<()> {
     );
     let cache_path = cache_path.context("Set --cache or the UserProfile environment variable")?;
     let mut cache=cache::Cache::new(&cache_path).context("2009Scape cache not found; supply your revision-530 cache with --cache. No cache is downloaded.")?;
-    let landscape = scenery::read_landscape(&mut cache, &cache_path, xtea_keys.as_deref(), x, y)?;
-    let id = format!("{x}_{y}");
+    ensure!(
+        distance == 0 || preview_model.is_none(),
+        "--preview-model requires --distance 0"
+    );
     let namespace_root = output.join(&name);
+    let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
+    let conversion = Conversion {
+        cache_path: &cache_path,
+        xtea_keys: xtea_keys.as_deref(),
+        namespace_root: &namespace_root,
+        name: &name,
+        max_triangles,
+        scale,
+        skip_collision,
+        rebuild,
+        preview_model: preview_model.as_deref(),
+        model_fingerprint,
+    };
+    let regions = preview_regions(x, y, distance, scale)?;
+    for region in &regions {
+        let (east, north) = region.coordinates;
+        ensure!(
+            terrain::named_group(&mut cache, &format!("m{east}_{north}"))?.is_some(),
+            "Region {east}/{north} is absent from cache"
+        );
+    }
+    for region in &regions {
+        let (east, north) = region.coordinates;
+        convert_region(&mut cache, &conversion, east, north)
+            .with_context(|| format!("Converting region {east}/{north}"))?;
+    }
+    let preview = namespace_root.join(format!("modelsrc/regions/{x}_{y}/preview_regions.json"));
+    if distance == 0 {
+        match fs::remove_file(preview) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        fs::write(preview, serde_json::to_vec_pretty(&regions)?)?;
+    }
+    Ok(())
+}
+
+/// A region and its translation from the preview anchor in Source units.
+#[derive(serde::Serialize)]
+struct PreviewRegion {
+    /// Native map coordinates.
+    #[serde(skip)]
+    coordinates: (u8, u8),
+    /// Region directory name.
+    id: String,
+    /// East and north translations from the center region.
+    offset: [f32; 2],
+}
+
+/// Enumerate the requested square, keeping its anchor first.
+#[allow(
+    clippy::min_ident_chars,
+    clippy::float_arithmetic,
+    clippy::arithmetic_side_effects,
+    reason = "convert bounded relative region coordinates to Source units"
+)]
+fn preview_regions(x: u8, y: u8, distance: u8, scale: f32) -> Result<Vec<PreviewRegion>> {
+    let radius = i16::from(distance);
+    let width = 4096. * scale;
+    let entry = |east: i16, north: i16| -> Result<PreviewRegion> {
+        let region_x = u8::try_from(i16::from(x) + east)
+            .context("Preview distance would extend region X outside 0..255")?;
+        let region_y = u8::try_from(i16::from(y) + north)
+            .context("Preview distance would extend region Y outside 0..255")?;
+        Ok(PreviewRegion {
+            coordinates: (region_x, region_y),
+            id: format!("{region_x}_{region_y}"),
+            offset: [f32::from(east) * width, f32::from(north) * width],
+        })
+    };
+    let mut regions = vec![entry(0, 0)?];
+    for east in -radius..=radius {
+        for north in -radius..=radius {
+            if (east, north) != (0, 0) {
+                regions.push(entry(east, north)?);
+            }
+        }
+    }
+    Ok(regions)
+}
+
+/// Options shared across the separate exports of one preview.
+struct Conversion<'paths> {
+    /// Directory containing the native cache.
+    cache_path: &'paths Path,
+    /// Optional external landscape keys.
+    xtea_keys: Option<&'paths Path>,
+    /// Shared model and texture output directory.
+    namespace_root: &'paths Path,
+    /// Namespace used in Source asset paths.
+    name: &'paths str,
+    /// `StudioMDL` input budget per body.
+    max_triangles: NonZeroUsize,
+    /// Conversion scale shared across the preview.
+    scale: f32,
+    /// Export visuals without movement or physics data.
+    skip_collision: bool,
+    /// Regenerate the source of each requested region.
+    rebuild: bool,
+    /// Optional selection for single-model previews.
+    preview_model: Option<&'paths str>,
+    /// Inputs shared by reusable scenery and region outputs.
+    model_fingerprint: u32,
+}
+
+/// Convert a single region with its own source and cache marker.
+#[allow(
+    clippy::too_many_lines,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::min_ident_chars,
+    reason = "keep per-region cache and export stages together"
+)]
+fn convert_region(
+    cache: &mut cache::Cache,
+    conversion: &Conversion<'_>,
+    x: u8,
+    y: u8,
+) -> Result<()> {
+    let Conversion {
+        cache_path,
+        xtea_keys,
+        namespace_root,
+        name,
+        max_triangles,
+        scale,
+        skip_collision,
+        rebuild,
+        preview_model,
+        model_fingerprint,
+    } = *conversion;
+    cache.verified.clear();
+    let landscape = scenery::read_landscape(cache, cache_path, xtea_keys, x, y)?;
+    let id = format!("{x}_{y}");
     let build = namespace_root.join("modelsrc/regions").join(&id);
     let legacy_regions = namespace_root.join("regions");
     let legacy = legacy_regions.join(&id);
@@ -210,10 +355,9 @@ fn run() -> Result<()> {
     }
     let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
-    let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
     region_hash.update(&[x, y]);
-    if let Some(selection) = preview_model.as_deref() {
+    if let Some(selection) = preview_model {
         region_hash.update(selection.as_bytes());
     }
     let fingerprint = region_hash.finalize();
@@ -227,7 +371,7 @@ fn run() -> Result<()> {
                         == Some(env!("CARGO_PKG_VERSION"))
                     && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(fingerprint))
-                    && outputs_present(&build, &name, &id, &namespace_root)?
+                    && outputs_present(&build, name, &id, namespace_root)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -239,26 +383,26 @@ fn run() -> Result<()> {
         fs::remove_file(&marker)?;
     }
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
-    let world = terrain::World::load(&mut cache, i32::from(x), i32::from(y))?;
-    let baked = region::build(&mut cache, &world, scale)?;
-    let placements = scenery::load(&mut cache, &world, scale, landscape)?;
+    let world = terrain::World::load(cache, i32::from(x), i32::from(y))?;
+    let baked = region::build(cache, &world, scale)?;
+    let placements = scenery::load(cache, &world, scale, landscape)?;
     let scenery = export::scenery::write(
-        &mut cache,
-        &namespace_root,
-        &name,
+        cache,
+        namespace_root,
+        name,
         &id,
         &shared_images,
         model_fingerprint,
         scale,
         max_triangles,
         skip_collision,
-        preview_model.as_deref(),
+        preview_model,
         placements,
     )?;
     export::write(
         &baked,
-        &namespace_root,
-        &name,
+        namespace_root,
+        name,
         &id,
         max_triangles,
         &shared_images,
@@ -486,7 +630,7 @@ fn texture_files_current(manifest: &serde_json::Value, materials: &Path) -> Resu
 fn fingerprint(
     root: &Path,
     scale: f32,
-    max_triangles: core::num::NonZeroUsize,
+    max_triangles: NonZeroUsize,
     name: &str,
     skip_collision: bool,
 ) -> Result<u32> {

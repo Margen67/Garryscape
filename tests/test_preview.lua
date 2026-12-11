@@ -5,6 +5,7 @@
 local script = "addons/garryscape/lua/autorun/server/garryscape_preview.lua";
 net = {Receive = function() end};
 local hooks, timers, map, config, entities, errors, validModel;
+local neighborConfigs;
 local previewSelection = "";
 local onPreviewChange = function() end;
 cvars = {
@@ -107,16 +108,18 @@ game = {
 
 file = {
     Read = function(path, realm)
-        assert(path == "data/garryscape/terrain_preview.json" and realm == "GAME");
-        return "manifest";
+        assert(realm == "GAME");
+        if path == "data/garryscape/terrain_preview.json" then return "manifest"; end
+        assert(neighborConfigs[path]);
+        return path;
     end
 };
 
 util = {
     AddNetworkString = function() end,
     JSONToTable = function(value)
-        assert(value == "manifest");
-        return config;
+        if value == "manifest" then return config; end
+        return neighborConfigs[value];
     end,
     IsValidModel = function(model)
         assert(type(model) == "string");
@@ -172,8 +175,9 @@ local function player()
     };
 end
 
-local function reset(whichMap, manifest)
+local function reset(whichMap, manifest, neighbors)
     hooks, timers, map, config = {}, {}, whichMap, manifest;
+    neighborConfigs = neighbors or {};
     entities, errors, validModel = {}, {}, true;
     previewSelection = "";
     dofile(script);
@@ -236,6 +240,30 @@ assert(#entities == 0 and #errors == 1);
 validModel = true;
 hooks.InitPostEntity();
 assert(entities[1].model == "models/garryscape/2009scape/regions/50_50/concrete.mdl");
+local diagonalModel = "models/garryscape/530/regions/49_51/concrete.mdl";
+reset("garryscape", {
+    models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},
+    neighbors = {{id = "49_51", offset = {-2800, 2800}}}
+}, {
+    ["data/garryscape/regions/49_51.json"] = {
+        models = {{model = diagonalModel, solid = true}},
+        scenery = {placements = {{
+            model = "models/garryscape/530/models/4645/solidmetal.mdl",
+            position = {20, -40, 60},
+            yaw = 0,
+            solid = true
+        }}}
+    }
+});
+hooks.InitPostEntity();
+assert(#entities == 3 and entities[1].pos.x == 0 and entities[1].pos.y == 0);
+assert(entities[2].model == diagonalModel and entities[2].solid == "6");
+assert(entities[2].pos.x == -2800 and entities[2].pos.y == 2800 and entities[2].pos.z == -12000);
+assert(entities[3].pos.x == -2780 and entities[3].pos.y == 2760 and entities[3].pos.z == -11940);
+ply = player();
+hooks.PlayerSpawn(ply);
+flush();
+assert(ply.pos.x == 0 and ply.pos.y == 0 and ply.pos.z > -10400);
 local targetModel = "models/garryscape/530/models/4645/solidmetal.mdl";
 reset("garryscape", {
     models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},

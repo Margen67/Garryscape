@@ -129,6 +129,13 @@ class Manifest(TypedDict):
     scenery: Scenery
 
 
+class PreviewRegion(TypedDict):
+    """A region directory and its horizontal offset from the preview center."""
+
+    id: str
+    offset: tuple[float, float]
+
+
 def enable_importer() -> None:
     """Use the enabled add-on or load a checkout for this Blender session.
 
@@ -148,7 +155,7 @@ def enable_importer() -> None:
             raise
         message = "Install Blender Source Tools++ or set BLENDER_SOURCE_TOOLS to its checkout."
         raise RuntimeError(message) from error
-    register = cast("Callable[[], None]", getattr(addon, "register"))  # ruff: ignore[get-attr-with-constant]
+    register = cast("Callable[[], None]", addon.register)
     register()
 
 
@@ -320,15 +327,34 @@ def transform(placement: Placement) -> Matrix:
     )
 
 
+def frame_preview(extent: float) -> None:
+    """Frame the selected region and its neighbors in the saved viewport."""
+    distance = 100 + extent * 0.0254 * 2.5
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if isinstance(viewport := area.spaces.active, bpy.types.SpaceView3D):
+                viewport.shading.type = "MATERIAL"
+                viewport.clip_end = max(2000, distance * 4)
+                if view := viewport.region_3d:
+                    view.view_location = (0, 0, 1)
+                    view.view_distance = distance
+
+
 def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
-    """Import one region and optionally save the resulting Blender scene."""
+    """Import the selected preview and save its Blender scene."""
     args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     manifest = (Path(args[0]) if args else Path(__file__).with_name("manifest.json")).resolve(
         strict=True
     )
     region = manifest.parent
-    data = cast("Manifest", json.loads(manifest.read_text(encoding="utf-8")))
-    root = region.parents[2 if data["schema"] >= REGION_SOURCE_SCHEMA else 1]
+    anchor = cast("Manifest", json.loads(manifest.read_text(encoding="utf-8")))
+    root = region.parents[2 if anchor["schema"] >= REGION_SOURCE_SCHEMA else 1]
+    index = region / "preview_regions.json"
+    regions = (
+        cast("list[PreviewRegion]", json.loads(index.read_text(encoding="utf-8")))
+        if manifest.name == "manifest.json" and index.is_file()
+        else [PreviewRegion(id=anchor["region"], offset=(0, 0))]
+    )
     enable_importer()
     scene = cast("bpy.types.Scene", bpy.context.scene)
     if (eevee := scene.eevee) is not None:
@@ -338,12 +364,17 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
     if not bpy.data.filepath and {obj.name for obj in scene.objects} == {"Camera", "Cube", "Light"}:
         for obj in tuple(scene.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
-    collection = bpy.data.collections.new(f"Garryscape {data['region']}")
     materials: dict[tuple[str, int | None], bpy.types.Material] = {}
     images: dict[str, bpy.types.Image] = {}
     parts: dict[tuple[Path, int | None], list[tuple[bpy.types.Mesh, Matrix]]] = {}
 
-    def place(source: Path, name: str, matrix: Matrix, render_alpha: int | None = None) -> None:
+    def place(
+        collection: bpy.types.Collection,
+        source: Path,
+        name: str,
+        matrix: Matrix,
+        render_alpha: int | None = None,
+    ) -> None:
         key = (source, render_alpha)
         if key not in parts:
             parts[key] = load_parts(source, root, materials, images, render_alpha)
@@ -352,39 +383,46 @@ def main() -> None:  # ruff: ignore[complex-structure, too-many-locals]
             collection.objects.link(obj)
             obj.matrix_world = matrix @ alignment
 
-    for terrain in data["models"]:
-        prop = terrain["surfaceProp"]
-        place(region / "source" / prop, prop, Matrix.Identity(4))
-    scenery = data["scenery"]
-    sources = {entry["model"]: root / entry["source"] for entry in scenery["models"]}
-    for placement in scenery["placements"]:
-        if placement.get("collisionOnly"):
-            continue
-        model = placement["model"]
-        place(
-            sources[model],
-            Path(model).with_suffix("").as_posix(),
-            transform(placement),
-            placement.get("renderAlpha"),
-        )
-
-    # Match the existing preview's metres while keeping a common Source-space transform.
     unit = Matrix.Scale(0.0254, 4)
-    for obj in collection.objects:
-        obj.matrix_world = unit @ obj.matrix_world
-    scene.collection.children.link(collection)
+    extent = 0.0
+    for entry in regions:
+        region_id = entry["id"]
+        east, north = entry["offset"]
+        extent = max(extent, abs(east), abs(north))
+        folder = region if region_id == anchor["region"] else region.parent / region_id
+        data = (
+            anchor
+            if folder == region
+            else cast(
+                "Manifest", json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+            )
+        )
+        collection = bpy.data.collections.new(f"Garryscape {region_id}")
+        origin = unit @ Matrix.Translation((east, north, 0))
+        for terrain in data["models"]:
+            prop = terrain["surfaceProp"]
+            place(collection, folder / "source" / prop, prop, origin)
+        scenery = data["scenery"]
+        sources = {asset["model"]: root / asset["source"] for asset in scenery["models"]}
+        for placement in scenery["placements"]:
+            if placement.get("collisionOnly"):
+                continue
+            model = placement["model"]
+            place(
+                collection,
+                sources[model],
+                Path(model).with_suffix("").as_posix(),
+                origin @ transform(placement),
+                placement.get("renderAlpha"),
+            )
+        scene.collection.children.link(collection)
     cast("bpy.types.ViewLayer", bpy.context.view_layer).update()
-    for screen in bpy.data.screens:
-        for area in screen.areas:
-            if isinstance(viewport := area.spaces.active, bpy.types.SpaceView3D):
-                viewport.shading.type = "MATERIAL"
-                viewport.clip_end = 2000
-                if view := viewport.region_3d:
-                    view.view_location = (0, 0, 1)
-                    view.view_distance = 100
+    frame_preview(extent)
 
     destination = (
-        Path(args[1]).resolve() if len(args) > 1 else region / "preview" / f"{data['region']}.blend"
+        Path(args[1]).resolve()
+        if len(args) > 1
+        else region / "preview" / f"{anchor['region']}.blend"
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     _ = bpy.ops.wm.save_as_mainfile(filepath=str(destination))

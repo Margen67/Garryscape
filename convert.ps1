@@ -15,6 +15,7 @@ param(
     [string]$StudioMdl = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/bin/win64/studiomdl.exe',
     [string]$Addon = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod/addons/garryscape',
     [string]$PreviewModel,
+    [string]$Distance = '0',
     [switch]$PreviewOnly,
     [switch]$SkipCollision,
     [switch]$Rebuild,
@@ -67,145 +68,20 @@ function Copy-Asset {
     param([string]$Source, [string]$Destination)
 
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination))
-    [IO.File]::Copy($Source, $Destination)
+    if (![IO.File]::Exists($Destination)) { [IO.File]::Copy($Source, $Destination) }
 }
 
-if ($Help -or !$PSBoundParameters.Count) {
-    @'
-Usage: ./convert.ps1 regions X Y [options]
-  -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
-  -XteaKeys PATH    2009Scape or OpenRS2 JSON key file (default: search near the cache)
-  -Scale NUMBER     Model scale (0.68-0.8, default: 0.68)
-  -MaxTriangles N   Maximum triangles per DMX body (2400-10316, default: 10316)
-  -Name NAME        Namespace (default: 2009scape; empty string uses 530)
-  -Output PATH      Build and preview directory (default: output beside this script)
-  -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
-  -Addon PATH       Compiled model and material destination
-  -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
-  -PreviewOnly      Export DMX, QC, materials and a Blender launcher without compiling or installing
-  -SkipCollision    Export terrain and scenery without physics or movement volumes
-  -Rebuild          Regenerate converted assets
-Only terrain is implemented. Region coordinates are required.
-'@
-    exit 0
-}
-
-$sharedLock = $null
-try {
-    if ($Kind -cne 'regions') { throw 'Only regions are implemented.' }
-    if ($X -notmatch '^[0-9]{1,3}$' -or $Y -notmatch '^[0-9]{1,3}$') {
-        throw 'Specify the region: ./convert.ps1 regions 50 50'
-    }
-    if ([int]$X -gt 255 -or [int]$Y -gt 255) { throw 'Region coordinates must be 0..255.' }
-    $X = [int]$X
-    $Y = [int]$Y
-    if (![double]::IsFinite($Scale) -or $Scale -lt 0.68 -or $Scale -gt 0.8) {
-        throw 'Scale must be from 0.68 to 0.8 inclusive.'
-    }
-    $triangleLimit = 0
-    if (![int]::TryParse($MaxTriangles, [ref]$triangleLimit) -or $triangleLimit -lt 2400 -or $triangleLimit -gt 10316) {
-        throw 'Max triangles must be an integer from 2400 to 10316.'
-    }
-    if (!$Name) { $Name = '530' }
-    if ($Name -cnotmatch '^[a-z0-9_-]+$') {
-        throw 'Namespace must use lowercase letters, digits, hyphens or underscores.'
-    }
-    if (!$PSBoundParameters.ContainsKey('Cache') -and $env:USERPROFILE) {
-        $Cache = Join-Path $env:USERPROFILE '2009scape/cache/runescape'
-    }
-    if (!$Cache) { throw 'Set USERPROFILE or pass -Cache PATH.' }
-    $Cache = Get-FullPath $Cache
-    $Output = Get-FullPath $Output
-    $cacheFiles = @(
-        'main_file_cache.dat2'
-        'main_file_cache.dat2.dat'
-        'LIVE/main_file_cache.dat2'
-        'LIVE/main_file_cache.dat2.dat'
+function Invoke-RegionBuild {
+    param(
+        [string]$Id,
+        [string]$Staged,
+        [object[]]$Neighbors,
+        [double[]]$Offset,
+        [System.Collections.Generic.List[object]]$Labels,
+        [switch]$Anchor
     )
-    if (!($cacheFiles | Where-Object { Test-Path -LiteralPath (Join-Path $Cache $_) -PathType Leaf })) {
-        throw "2009Scape cache not found in $Cache. Supply your revision-530 cache with -Cache."
-    }
-    if (!$PreviewOnly) {
-        $StudioMdl = Get-FullPath $StudioMdl
-        if (!(Test-Path -LiteralPath $StudioMdl -PathType Leaf)) {
-            throw "StudioMDL not found at $StudioMdl. Use -PreviewOnly to export without it."
-        }
-    }
-    $cargo = Get-Command cargo -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
-    if (!$cargo) { throw 'Nightly Rust/Cargo is required. Install it from https://rustup.rs.' }
-    [void][IO.Directory]::CreateDirectory($Output)
-
-    $flagName = 'RUSTFLAGS'
-    $separator = ' '
-    if (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) {
-        $flagName = 'CARGO_ENCODED_RUSTFLAGS'
-        $separator = [string][char]31
-    }
-    $previousFlags = [Environment]::GetEnvironmentVariable($flagName)
-    Push-Location -LiteralPath $PSScriptRoot
-    try {
-        $flags = if ($previousFlags) { "$previousFlags$separator-Ctarget-cpu=native" } else { '-Ctarget-cpu=native' }
-        [Environment]::SetEnvironmentVariable($flagName, $flags)
-        & $cargo.Source build --locked --release --manifest-path (Join-Path $PSScriptRoot 'converter/Cargo.toml')
-        if ($LASTEXITCODE -ne 0) { throw "Cargo build failed (exit $LASTEXITCODE)." }
-    }
-    finally {
-        [Environment]::SetEnvironmentVariable($flagName, $previousFlags)
-        Pop-Location
-    }
-
-    $cli = Join-Path $PSScriptRoot 'converter/target/release/garryscape-convert'
-    if ($IsWindows) { $cli += '.exe' }
-    $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $converterArgs = @(
-        'regions', $X, $Y
-        '--cache', $Cache
-        '--scale', $scaleArg
-        '--max-triangles', $triangleLimit
-        '--name', $Name
-        '--output', $Output
-    )
-    if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
-    if ($SkipCollision) { $converterArgs += '--skip-collision' }
-    if ($PreviewModel) { $converterArgs += @('--preview-model', $PreviewModel) }
-    if ($Rebuild) { $converterArgs += '--rebuild' }
-    $namespaceOutput = Join-Path $Output $Name
-    [void][IO.Directory]::CreateDirectory($namespaceOutput)
-    $sharedLock = Lock-ModelLibrary (Join-Path $namespaceOutput 'compile.lock')
-    & $cli @converterArgs
-    if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
-
-    $id = "${X}_${Y}"
-    $region = "$Name/regions/$id"
-    $build = Join-Path $namespaceOutput "modelsrc/regions/$id"
-    if ($PreviewOnly) {
-        "Preview ready: $(Join-Path $build 'open_in_blender.py')"
-        exit 0
-    }
-
-    if (!$Addon) { throw 'Addon destination must not be empty.' }
-    if ($Addon -match '(^|[/\\])\.{1,2}[/\\]*$') { throw 'Unsafe addon destination.' }
-    $Addon = [IO.Path]::TrimEndingDirectorySeparator((Get-FullPath $Addon))
-    if ($Addon -eq [IO.Path]::GetPathRoot($Addon)) { throw 'Unsafe addon destination.' }
-    $existing = Get-Item -LiteralPath $Addon -Force -ErrorAction SilentlyContinue
-    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Addon destination must not be a symbolic link or junction.'
-    }
-    $canonicalAddon = Resolve-LinkedPath $Addon
-    foreach ($protected in $PSScriptRoot, $Output, $Cache) {
-        $canonicalProtected = Resolve-LinkedPath $protected
-        $separator = [IO.Path]::DirectorySeparatorChar
-        $addonPrefix = $canonicalAddon.TrimEnd($separator) + $separator
-        $protectedPrefix = $canonicalProtected.TrimEnd($separator) + $separator
-        $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-        $overlap = $protectedPrefix.StartsWith($addonPrefix, $comparison) -or
-        $addonPrefix.StartsWith($protectedPrefix, $comparison)
-        if ($overlap) {
-            throw "Addon destination would delete source, build or cache files: $Addon"
-        }
-    }
-
-    "Addon destination: $Addon"
+    $region = "$Name/regions/$Id"
+    $build = Join-Path $namespaceOutput "modelsrc/regions/$Id"
     $source = Join-Path $build 'source'
     $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
     if (!$manifest.models.Count) { throw "No models were generated for region $id." }
@@ -432,49 +308,235 @@ try {
         'Using compiled Source model.'
     }
 
+    if ($manifest.scenery) { $manifest.scenery.models = $installedScenery }
+    foreach ($entry in $models) {
+        $stem = $entry.model.Substring(0, $entry.model.Length - 4)
+        $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
+        foreach ($suffix in $shipped) {
+            $file = Join-Path $namespaceOutput "$stem$suffix"
+            if ([IO.File]::Exists($file)) {
+                Copy-Asset $file (Join-Path $staged "$stem$suffix")
+            }
+        }
+    }
+    $textures = "materials/garryscape/$Name"
+    foreach ($texture in $manifest.sourceTextures) {
+        $textureFile = "$textures/$texture.vtf"
+        Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
+    }
+    if ($requiredShaders.Contains('garryscape_water_ps30')) {
+        $noise = "$textures/_water_noise.vtf"
+        Copy-Asset (Join-Path $namespaceOutput $noise) (Join-Path $staged $noise)
+    }
+    foreach ($shaderFile in $shaderFiles) {
+        Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
+    }
+    if (!$terrainMaterials.Count) { throw "No VMTs were generated for region $id." }
+    foreach ($vmt in $terrainMaterials) {
+        Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
+    }
+
+    foreach ($texture in $sceneryTextures) {
+        if ($texture -cin $manifest.sourceTextures) { continue }
+        $textureFile = "$textures/$texture.vtf"
+        Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
+    }
+    foreach ($vmt in $sceneryMaterials) {
+        Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
+    }
+
+    if ($manifest.scenery -and $manifest.scenery.modelLabels) {
+        foreach ($label in $manifest.scenery.modelLabels) {
+            $pos = $label[1]
+            $translated = @(($pos[0] + $Offset[0]), ($pos[1] + $Offset[1]), $pos[2])
+            $Labels.Add(@($label[0], $translated, $label[2]))
+        }
+        $manifest.scenery.PSObject.Properties.Remove('modelLabels')
+    }
+    if ($manifest.scenery) {
+        $manifest.scenery.textures = $sceneryTextures
+        $manifest.scenery.materials = $sceneryMaterials
+    }
+    if ($Anchor) {
+        if ($PreviewModel) { $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel }
+        if ($Neighbors.Count) { $manifest | Add-Member -NotePropertyName neighbors -NotePropertyValue $Neighbors }
+        $previewManifest = Join-Path $Staged 'data/garryscape/terrain_preview.json'
+    }
+    else {
+        $previewManifest = Join-Path $Staged "data/garryscape/regions/$Id.json"
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
+    [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
+}
+
+if ($Help -or !$PSBoundParameters.Count) {
+    @'
+Usage: ./convert.ps1 regions X Y [options]
+  -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
+  -XteaKeys PATH    2009Scape or OpenRS2 JSON key file (default: search near the cache)
+  -Scale NUMBER     Model scale (0.68-0.8, default: 0.68)
+  -MaxTriangles N   Maximum triangles per DMX body (2400-10316, default: 10316)
+  -Name NAME        Namespace (default: 2009scape; empty string uses 530)
+  -Output PATH      Build and preview directory (default: output beside this script)
+  -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
+  -Addon PATH       Compiled model and material destination
+  -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
+  -Distance N       Include N surrounding rings of regions, including diagonals (default: 0)
+  -PreviewOnly      Export DMX, QC, materials and a Blender launcher without compiling or installing
+  -SkipCollision    Export terrain and scenery without physics or movement volumes
+  -Rebuild          Regenerate converted assets
+Only terrain is implemented. Region coordinates are required.
+'@
+    exit 0
+}
+
+$sharedLock = $null
+try {
+    if ($Kind -cne 'regions') { throw 'Only regions are implemented.' }
+    if ($X -notmatch '^[0-9]{1,3}$' -or $Y -notmatch '^[0-9]{1,3}$') {
+        throw 'Specify the region: ./convert.ps1 regions 50 50'
+    }
+    if ([int]$X -gt 255 -or [int]$Y -gt 255) { throw 'Region coordinates must be 0..255.' }
+    $X = [int]$X
+    $Y = [int]$Y
+    if (![double]::IsFinite($Scale) -or $Scale -lt 0.68 -or $Scale -gt 0.8) {
+        throw 'Scale must be from 0.68 to 0.8 inclusive.'
+    }
+    $radius = 0
+    if (![int]::TryParse($Distance, [ref]$radius) -or $radius -lt 0 -or $radius -gt 255) {
+        throw 'Distance must be an integer from 0 to 255.'
+    }
+    if ($radius -gt 0 -and $PreviewModel) { throw '-PreviewModel requires -Distance 0.' }
+    # The compiled preview map has walls at +/-16352 Source units.
+    if (!$PreviewOnly -and ($radius + 0.5) * 4096 * $Scale -ge 16352) {
+        throw 'The requested preview extends beyond the Garryscape map walls. Use a smaller distance or -PreviewOnly.'
+    }
+    $triangleLimit = 0
+    if (![int]::TryParse($MaxTriangles, [ref]$triangleLimit) -or $triangleLimit -lt 2400 -or $triangleLimit -gt 10316) {
+        throw 'Max triangles must be an integer from 2400 to 10316.'
+    }
+    if (!$Name) { $Name = '530' }
+    if ($Name -cnotmatch '^[a-z0-9_-]+$') {
+        throw 'Namespace must use lowercase letters, digits, hyphens or underscores.'
+    }
+    if (!$PSBoundParameters.ContainsKey('Cache') -and $env:USERPROFILE) {
+        $Cache = Join-Path $env:USERPROFILE '2009scape/cache/runescape'
+    }
+    if (!$Cache) { throw 'Set USERPROFILE or pass -Cache PATH.' }
+    $Cache = Get-FullPath $Cache
+    $Output = Get-FullPath $Output
+    $cacheFiles = @(
+        'main_file_cache.dat2'
+        'main_file_cache.dat2.dat'
+        'LIVE/main_file_cache.dat2'
+        'LIVE/main_file_cache.dat2.dat'
+    )
+    if (!($cacheFiles | Where-Object { Test-Path -LiteralPath (Join-Path $Cache $_) -PathType Leaf })) {
+        throw "2009Scape cache not found in $Cache. Supply your revision-530 cache with -Cache."
+    }
+    if (!$PreviewOnly) {
+        $StudioMdl = Get-FullPath $StudioMdl
+        if (!(Test-Path -LiteralPath $StudioMdl -PathType Leaf)) {
+            throw "StudioMDL not found at $StudioMdl. Use -PreviewOnly to export without it."
+        }
+    }
+    $cargo = Get-Command cargo -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (!$cargo) { throw 'Nightly Rust/Cargo is required. Install it from https://rustup.rs.' }
+    [void][IO.Directory]::CreateDirectory($Output)
+
+    $flagName = 'RUSTFLAGS'
+    $separator = ' '
+    if (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) {
+        $flagName = 'CARGO_ENCODED_RUSTFLAGS'
+        $separator = [string][char]31
+    }
+    $previousFlags = [Environment]::GetEnvironmentVariable($flagName)
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        $flags = if ($previousFlags) { "$previousFlags$separator-Ctarget-cpu=native" } else { '-Ctarget-cpu=native' }
+        [Environment]::SetEnvironmentVariable($flagName, $flags)
+        & $cargo.Source build --locked --release --manifest-path (Join-Path $PSScriptRoot 'converter/Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw "Cargo build failed (exit $LASTEXITCODE)." }
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable($flagName, $previousFlags)
+        Pop-Location
+    }
+
+    $cli = Join-Path $PSScriptRoot 'converter/target/release/garryscape-convert'
+    if ($IsWindows) { $cli += '.exe' }
+    $scaleArg = $Scale.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $converterArgs = @(
+        'regions', $X, $Y
+        '--cache', $Cache
+        '--scale', $scaleArg
+        '--max-triangles', $triangleLimit
+        '--name', $Name
+        '--output', $Output
+    )
+    if ($radius) { $converterArgs += @('--distance', $radius) }
+    if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
+    if ($SkipCollision) { $converterArgs += '--skip-collision' }
+    if ($PreviewModel) { $converterArgs += @('--preview-model', $PreviewModel) }
+    if ($Rebuild) { $converterArgs += '--rebuild' }
+    $namespaceOutput = Join-Path $Output $Name
+    [void][IO.Directory]::CreateDirectory($namespaceOutput)
+    $sharedLock = Lock-ModelLibrary (Join-Path $namespaceOutput 'compile.lock')
+    & $cli @converterArgs
+    if ($LASTEXITCODE -ne 0) { throw "Conversion failed (exit $LASTEXITCODE)." }
+
+    $id = "${X}_${Y}"
+    $build = Join-Path $namespaceOutput "modelsrc/regions/$id"
+    if ($PreviewOnly) {
+        "Preview ready: $(Join-Path $build 'open_in_blender.py')"
+        exit 0
+    }
+
+    $previewRegions = @(@{ id = $id; offset = @(0, 0) })
+    if ($radius) {
+        $previewRegions = @(Get-Content -LiteralPath (Join-Path $build 'preview_regions.json') -Raw | ConvertFrom-Json)
+    }
+
+    if (!$Addon) { throw 'Addon destination must not be empty.' }
+    if ($Addon -match '(^|[/\\])\.{1,2}[/\\]*$') { throw 'Unsafe addon destination.' }
+    $Addon = [IO.Path]::TrimEndingDirectorySeparator((Get-FullPath $Addon))
+    if ($Addon -eq [IO.Path]::GetPathRoot($Addon)) { throw 'Unsafe addon destination.' }
+    $existing = Get-Item -LiteralPath $Addon -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Addon destination must not be a symbolic link or junction.'
+    }
+    $canonicalAddon = Resolve-LinkedPath $Addon
+    foreach ($protected in $PSScriptRoot, $Output, $Cache) {
+        $canonicalProtected = Resolve-LinkedPath $protected
+        $separator = [IO.Path]::DirectorySeparatorChar
+        $addonPrefix = $canonicalAddon.TrimEnd($separator) + $separator
+        $protectedPrefix = $canonicalProtected.TrimEnd($separator) + $separator
+        $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+        $overlap = $protectedPrefix.StartsWith($addonPrefix, $comparison) -or
+        $addonPrefix.StartsWith($protectedPrefix, $comparison)
+        if ($overlap) {
+            throw "Addon destination would delete source, build or cache files: $Addon"
+        }
+    }
+
+    "Addon destination: $Addon"
     $parent = [IO.Path]::GetDirectoryName($Addon)
     [void][IO.Directory]::CreateDirectory($parent)
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
-        if ($manifest.scenery) { $manifest.scenery.models = $installedScenery }
-        foreach ($entry in $models) {
-            $stem = $entry.model.Substring(0, $entry.model.Length - 4)
-            $shipped = if ($entry.solid) { $suffixes } else { $suffixes -ne '.phy' }
-            foreach ($suffix in $shipped) {
-                $file = Join-Path $namespaceOutput "$stem$suffix"
-                if ([IO.File]::Exists($file)) {
-                    Copy-Asset $file (Join-Path $staged "$stem$suffix")
-                }
-            }
+        $labels = [System.Collections.Generic.List[object]]::new()
+        $neighbors = @($previewRegions | Select-Object -Skip 1)
+        foreach ($entry in $previewRegions) {
+            $isAnchor = $entry.id -ceq $id
+            Invoke-RegionBuild -Id $entry.id -Staged $staged -Offset $entry.offset `
+                -Labels $labels -Neighbors $neighbors -Anchor:$isAnchor
         }
-        $textures = "materials/garryscape/$Name"
-        foreach ($texture in $manifest.sourceTextures) {
-            $textureFile = "$textures/$texture.vtf"
-            Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
+        if ($labels.Count) {
+            $labelFile = Join-Path $staged 'data/garryscape/model_labels.json'
+            $labelJson = ConvertTo-Json -InputObject $labels.ToArray() -Depth 4 -Compress
+            [IO.File]::WriteAllText($labelFile, $labelJson)
         }
-        if ($requiredShaders.Contains('garryscape_water_ps30')) {
-            $noise = "$textures/_water_noise.vtf"
-            Copy-Asset (Join-Path $namespaceOutput $noise) (Join-Path $staged $noise)
-        }
-        foreach ($shaderFile in $shaderFiles) {
-            Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
-        }
-        if (!$terrainMaterials.Count) { throw "No VMTs were generated for region $id." }
-        foreach ($vmt in $terrainMaterials) {
-            Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
-        }
-        if ($manifest.scenery) {
-            $manifest.scenery.textures = $sceneryTextures
-            $manifest.scenery.materials = $sceneryMaterials
-        }
-        foreach ($texture in $sceneryTextures) {
-            if ($texture -cin $manifest.sourceTextures) { continue }
-            $textureFile = "$textures/$texture.vtf"
-            Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
-        }
-        foreach ($vmt in $sceneryMaterials) {
-            Copy-Asset (Join-Path $namespaceOutput $vmt) (Join-Path $staged $vmt)
-        }
+
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $luaFiles = @(
             'lua/autorun/client/garryscape_water_fog.lua'
@@ -485,16 +547,6 @@ try {
         foreach ($lua in $luaFiles) {
             Copy-Asset (Join-Path $PSScriptRoot "addons/garryscape/$lua") (Join-Path $staged $lua)
         }
-        $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
-        if ($PreviewModel) { $manifest | Add-Member -NotePropertyName previewModel -NotePropertyValue $PreviewModel }
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($previewManifest))
-        if ($manifest.scenery -and $manifest.scenery.modelLabels) {
-            $labelFile = Join-Path $staged 'data/garryscape/model_labels.json'
-            $labelJson = ConvertTo-Json -InputObject $manifest.scenery.modelLabels -Depth 4 -Compress
-            [IO.File]::WriteAllText($labelFile, $labelJson)
-            $manifest.scenery.PSObject.Properties.Remove('modelLabels')
-        }
-        [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         $previous = $null
         if ([IO.Directory]::Exists($Addon)) {
             $previous = Join-Path $parent "garryscape-previous-$([guid]::NewGuid())"
