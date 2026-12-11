@@ -104,22 +104,28 @@ fn corners(points: &[Point]) -> Vec<Point> {
     clippy::min_ident_chars,
     reason = "plane coordinates use standard axis notation"
 )]
-fn within_height(mut points: impl Iterator<Item = Point>, basis: [Point; 3]) -> bool {
+fn within_height(
+    mut points: impl Iterator<Item = Point>,
+    basis: [Point; 3],
+    max_slope: f64,
+) -> bool {
     let [a, b, c] = basis.map(|point| point.0.map(f64::from));
     let [ux, uy, uz] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let [vx, vy, vz] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
     // Keep source vertices within one Source unit of the candidate plane.
     let tolerance = nz.abs();
-    points.all(|point| {
-        let [x, y, z] = point.0.map(f64::from);
-        (nx * (x - a[0]) + ny * (y - a[1]) + nz * (z - a[2])).abs() <= tolerance
-    })
+    let rise = tolerance * max_slope;
+    (!max_slope.is_finite() || nx * nx + ny * ny <= rise * rise)
+        && points.all(|point| {
+            let [x, y, z] = point.0.map(f64::from);
+            (nx * (x - a[0]) + ny * (y - a[1]) + nz * (z - a[2])).abs() <= tolerance
+        })
 }
 
 /// Check convexity and bound the height error against all original vertices.
 #[allow(clippy::float_arithmetic, reason = "compare planar turn directions")]
-fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>) -> bool {
+fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>, max_slope: f64) -> bool {
     let mut vertices = BTreeSet::new();
     if !points.iter().all(|point| vertices.insert(point.key())) {
         return false;
@@ -128,7 +134,7 @@ fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>) -> bool {
     let &[first, second, third, ..] = outline.as_slice() else {
         return false;
     };
-    if outline.len() > 12 || !within_height(samples, [first, second, third]) {
+    if outline.len() > 12 || !within_height(samples, [first, second, third], max_slope) {
         return false;
     }
     let direction = turn(first, second, third).is_sign_positive();
@@ -242,7 +248,7 @@ fn merge_flat(polygons: &mut [Option<Vec<Point>>], samples: &[Vec<Point>]) {
                     else {
                         continue;
                     };
-                    if mergeable(&joined, joined.iter().copied()) {
+                    if mergeable(&joined, joined.iter().copied(), f64::INFINITY) {
                         let merged = corners(&joined);
                         boxes[index] = Some(bounds(&merged));
                         polygons[index] = Some(merged);
@@ -563,6 +569,18 @@ fn repartition_rectangles(polygons: &mut [Option<Vec<Point>>]) {
 }
 
 /// Coalesce adjacent faces while protecting material boundaries and holes.
+pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
+    merge_patches(triangles, f64::INFINITY)
+}
+
+/// Keep near-vertical terrain in native triangles. `StudioMDL` can stall
+/// when combining a steep merged polygon with a single ground support vertex.
+pub(super) fn ground_patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
+    const MAX_MERGED_SLOPE: f64 = 8.;
+    merge_patches(triangles, MAX_MERGED_SLOPE)
+}
+
+/// Coalesce adjacent faces up to the requested rise-to-run ratio.
 #[allow(
     clippy::indexing_slicing,
     reason = "edge indices originate from the current polygon list"
@@ -571,7 +589,7 @@ fn repartition_rectangles(polygons: &mut [Option<Vec<Point>>]) {
     clippy::too_many_lines,
     reason = "the two merge phases share the same edge index and update loop"
 )]
-pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
+fn merge_patches(triangles: &[Triangle], max_slope: f64) -> Vec<Vec<[f32; 3]>> {
     let mut polygons: Vec<_> = triangles
         .iter()
         .map(|triangle| Some(triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec()))
@@ -621,7 +639,7 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
                 };
                 let source = samples[index].iter().chain(&samples[other]).copied();
                 if (!rectangles_only || flat_rectangle(&joined, source.clone()))
-                    && mergeable(&joined, source)
+                    && mergeable(&joined, source, max_slope)
                 {
                     neighbors[index] = Some((joined, other));
                     removed[other] = true;
@@ -681,6 +699,33 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::Vertex;
+
+    #[test]
+    fn steep_ground_faces_keep_their_original_triangles() {
+        let ground = |rise| {
+            let [first, second, third, fourth] = [
+                [0., 0., 0.],
+                [44., 0., 0.],
+                [44., 44., rise],
+                [0., 44., rise],
+            ];
+            [[first, second, third], [first, third, fourth]].map(|face| Triangle {
+                vertices: face.map(|pos| Vertex {
+                    pos,
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                }),
+                material: 0,
+                water: false,
+                underwater: false,
+                overhead: false,
+            })
+        };
+        assert_eq!(ground_patches(&ground(20.)).len(), 1);
+        assert_eq!(ground_patches(&ground(680.)).len(), 2);
+        assert_eq!(patches(&ground(680.)).len(), 1);
+    }
 
     #[test]
     #[allow(

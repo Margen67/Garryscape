@@ -1563,7 +1563,7 @@ pub(super) fn write(
             .iter()
             .cloned()
             .partition(|triangle| triangle.overhead);
-        let ground_patches = super::physics::patches(&ground);
+        let ground_patches = super::physics::ground_patches(&ground);
         let overhead_patches = super::physics::patches(&overhead);
         let collision = collision_body(&ground_patches, &overhead_patches);
         counts = collision.counts();
