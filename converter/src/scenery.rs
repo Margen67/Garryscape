@@ -100,6 +100,8 @@ pub(crate) enum VisualCaps {
     AboveBase,
     /// Preserve vertical side seams.
     Nonvertical,
+    /// Back a thin sheet along its original surface, leaving its perimeter open.
+    ThinSheet,
     /// Preserve vertical seams and the grounded underside.
     NonverticalAboveBase,
     /// Fill only closed horizontal underside loops.
@@ -209,6 +211,10 @@ pub(crate) struct ModelCollision {
     pub exact_poses: Option<bool>,
     /// Level boundaries of the visible mesh to close.
     pub visual_caps: Option<VisualCaps>,
+    /// Maximum width of narrow visual seams to stitch, in cache model units.
+    pub visual_seam_width: Option<f32>,
+    /// Allow taller vertical seam strips where an edge meets the base.
+    pub visual_base_seam_height: Option<f32>,
 }
 
 impl ModelCollision {

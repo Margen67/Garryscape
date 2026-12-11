@@ -340,6 +340,180 @@ fn match_segmented_edges(edges: &[Edge]) -> Vec<Edge> {
     segments.into_values().collect()
 }
 
+/// Find open edges with their cap winding, plus the bounds of the original vertices.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "test the slope of edges for levels-only capping"
+)]
+fn weld_boundary(triangles: &[Triangle], slopes: bool) -> (Vec<Edge>, glam::Vec3, glam::Vec3) {
+    let mut welded = BTreeMap::new();
+    let mut low = glam::Vec3::splat(f32::INFINITY);
+    let mut high = glam::Vec3::splat(f32::NEG_INFINITY);
+    for face in triangles {
+        let [one, two, three] = face.vertices.map(Endpoint::from);
+        for [first, last] in [[one, two], [two, three], [three, one]] {
+            let point = glam::Vec3::from_array(first.vertex.pos);
+            low = low.min(point);
+            high = high.max(point);
+            if first.key == last.key || (!slopes && (point.z - last.vertex.pos[2]).abs() > 1.) {
+                continue;
+            }
+            let mut key = [first.key, last.key];
+            key.sort_unstable();
+            let _edge = welded
+                .entry(key)
+                .and_modify(|edge| *edge = None)
+                .or_insert(Some((last, first, face.material)));
+        }
+    }
+    (welded.into_values().flatten().collect(), low, high)
+}
+
+/// Bridge short distances between opposing open edges, without spanning a model's side borders.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    reason = "project and interpolate a narrow strip between boundary edges"
+)]
+pub(super) fn stitch(triangles: &mut Vec<Triangle>, width: f32, base_height: f32) {
+    let (boundary, low, high) = weld_boundary(triangles, true);
+    let edges = match_segmented_edges(&boundary);
+    let mut strips = Vec::new();
+    for (index, &(left, right, _)) in edges.iter().enumerate() {
+        let start = glam::Vec3::from_array(left.vertex.pos);
+        let delta = glam::Vec3::from_array(right.vertex.pos) - start;
+        let length = delta.length();
+        if length <= 0.01 {
+            continue;
+        }
+        let direction = delta / length;
+        for (mate, &(other_first, other_last, _)) in edges.iter().enumerate().skip(index + 1) {
+            let other = glam::Vec3::from_array(other_first.vertex.pos);
+            let other_delta = glam::Vec3::from_array(other_last.vertex.pos) - other;
+            let run = direction.dot(other_delta);
+            if run >= -0.995 * other_delta.length() {
+                continue;
+            }
+            let end = direction.dot(other - start);
+            let from = (end + run).max(0.);
+            let to = end.min(length);
+            let overlap = to - from;
+            if overlap <= 0.01 {
+                continue;
+            }
+            let first_span = [from / length, to / length];
+            let second_span = [(to - end) / run, (from - end) / run];
+            let first = [start + direction * from, start + direction * to];
+            let second = second_span.map(|fraction| other + other_delta * fraction);
+            let offsets = [first[0] - second[1], first[1] - second[0]];
+            let gap = offsets[0].length().max(offsets[1].length());
+            let meets_base = [first, second]
+                .iter()
+                .any(|edge| edge.iter().all(|point| (point.z - low.z).abs() <= 0.01));
+            let base_return = gap <= base_height
+                && meets_base
+                && offsets
+                    .iter()
+                    .all(|offset| offset.with_z(0.).length() <= 0.01);
+            if gap <= 0.01 || (!base_return && gap > width) || overlap < gap {
+                continue;
+            }
+            let at_module_side = (0..2).any(|axis| {
+                [low[axis], high[axis]].into_iter().any(|side| {
+                    first
+                        .into_iter()
+                        .chain(second)
+                        .all(|point| (point[axis] - side).abs() <= 0.01)
+                })
+            });
+            if !at_module_side {
+                strips.push((
+                    base_return,
+                    gap,
+                    overlap,
+                    index,
+                    mate,
+                    first_span,
+                    second_span,
+                ));
+            }
+        }
+    }
+    strips.sort_unstable_by(|left, right| {
+        right.0.cmp(&left.0).then_with(|| {
+            if left.0 {
+                right.2.total_cmp(&left.2)
+            } else {
+                left.1.total_cmp(&right.1)
+            }
+        })
+    });
+    let mut stitched = vec![Vec::<[f32; 2]>::new(); edges.len()];
+    for (_, _, _, index, mate, first, second) in strips {
+        let overlaps = |spans: &[[f32; 2]], [from, to]: [f32; 2]| {
+            spans
+                .iter()
+                .any(|&[begin, end]| from < end - 0.0001 && to > begin + 0.0001)
+        };
+        if overlaps(&stitched[index], first) || overlaps(&stitched[mate], second) {
+            continue;
+        }
+        append_strip(triangles, edges[index], edges[mate], first, second);
+        stitched[index].push(first);
+        stitched[mate].push(second);
+    }
+}
+
+/// Render both sides of the strip, preserving adjacent UVs where the materials match.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "subtract finite mesh positions to calculate a face normal"
+)]
+fn append_strip(
+    triangles: &mut Vec<Triangle>,
+    (left, right, material): Edge,
+    (other_left, other_right, other_material): Edge,
+    first_span: [f32; 2],
+    second_span: [f32; 2],
+) {
+    let interpolate = |from: Endpoint, to: Endpoint, fraction| Vertex {
+        pos: glam::Vec3::from_array(from.vertex.pos)
+            .lerp(glam::Vec3::from_array(to.vertex.pos), fraction)
+            .to_array(),
+        uv: glam::Vec2::from_array(from.vertex.uv)
+            .lerp(glam::Vec2::from_array(to.vertex.uv), fraction)
+            .to_array(),
+        normal: [0.; 3],
+    };
+    let [start, end] = first_span.map(|fraction| interpolate(left, right, fraction));
+    let [mut far_end, mut far_start] =
+        second_span.map(|fraction| interpolate(other_left, other_right, fraction));
+    if other_material != material {
+        far_end.uv = end.uv;
+        far_start.uv = start.uv;
+    }
+    for mut vertices in [[start, end, far_end], [start, far_end, far_start]] {
+        let [origin, middle, last] = vertices.map(|vertex| glam::Vec3::from_array(vertex.pos));
+        let normal = (middle - origin).cross(last - origin).normalize_or_zero();
+        if normal == glam::Vec3::ZERO {
+            continue;
+        }
+        for vertex in &mut vertices {
+            vertex.normal = normal.to_array();
+        }
+        let face = Triangle {
+            vertices,
+            material,
+            water: false,
+            underwater: false,
+            overhead: false,
+        };
+        triangles.push(reverse_face(&face));
+        triangles.push(face);
+    }
+}
+
 /// Append shallow planar caps with outward winding and a neighboring material.
 #[allow(
     clippy::float_arithmetic,
@@ -354,8 +528,11 @@ pub(super) fn close(
     mode: VisualCaps,
     palette: impl Fn(usize) -> bool,
 ) {
-    let mut edges = BTreeMap::<[[u32; 3]; 2], Option<(Endpoint, Endpoint, usize)>>::new();
-    let (mut bottom, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
+    if mode == VisualCaps::ThinSheet {
+        let backing: Vec<_> = triangles.iter().map(reverse_face).collect();
+        triangles.extend(backing);
+        return;
+    }
     let planar = matches!(
         mode,
         VisualCaps::AboveBase
@@ -364,34 +541,11 @@ pub(super) fn close(
             | VisualCaps::All
     );
     let original_count = triangles.len();
-    let mut sides = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
-    for triangle in triangles.iter() {
-        let [first, second, third] = triangle.vertices.map(Endpoint::from);
-        for [from, to] in [[first, second], [second, third], [third, first]] {
-            for (bounds, coord) in sides.iter_mut().zip(from.vertex.pos) {
-                bounds[0] = bounds[0].min(coord);
-                bounds[1] = bounds[1].max(coord);
-            }
-            bottom = bottom.min(from.vertex.pos[2]);
-            top = top.max(from.vertex.pos[2]);
-            if !planar && (from.vertex.pos[2] - to.vertex.pos[2]).abs() > 1. {
-                continue;
-            }
-            let mut key = [from.key, to.key];
-            key.sort_unstable();
-            let _edge = edges
-                .entry(key)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some((to, from, triangle.material)));
-        }
-    }
     let mut boundary = BTreeMap::<[u32; 3], Option<(Endpoint, Endpoint, usize)>>::new();
     let mut incoming = BTreeSet::new();
-    let mut open_edges: Vec<_> = edges
-        .into_values()
-        .flatten()
-        .filter(|edge| edge.0.key != edge.1.key)
-        .collect();
+    let (mut open_edges, low, high) = weld_boundary(triangles, planar);
+    let sides = [[low.x, high.x], [low.y, high.y]];
+    let (bottom, top) = (low.z, high.z);
     if planar {
         open_edges = match_segmented_edges(&open_edges);
     }
@@ -812,6 +966,7 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
                     VisualCaps::Upper | VisualCaps::Top => vertex.pos[2] >= bottom.midpoint(top),
                     VisualCaps::AboveBase
                     | VisualCaps::Nonvertical
+                    | VisualCaps::ThinSheet
                     | VisualCaps::NonverticalAboveBase
                     | VisualCaps::ClosedBottom
                     | VisualCaps::RaisedTwo
@@ -826,6 +981,35 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stitches_a_vertical_base_seam_and_keeps_the_module_side_open() {
+        let face = |positions: [[f32; 3]; 3]| Triangle {
+            vertices: positions.map(|pos| Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            }),
+            material: 0,
+            water: false,
+            underwater: false,
+            overhead: false,
+        };
+        let mut mesh = vec![
+            face([[0., -2., 0.], [8., -2., 0.], [8., 0., 0.]]),
+            face([[0., -2., 0.], [8., 0., 0.], [0., 0., 0.]]),
+            face([[0., -2., 2.], [0., 0., 2.], [8., 0., 2.]]),
+            face([[0., -2., 2.], [8., 0., 2.], [8., -2., 2.]]),
+            face([[0., 4., 0.], [8., 4., 0.], [8., 6., 0.]]),
+        ];
+        stitch(&mut mesh, 1., 2.);
+        let repair: Vec<_> = mesh.iter().skip(5).collect();
+        assert_eq!(repair.len(), 4);
+        assert!(repair
+            .iter()
+            .flat_map(|patch| patch.vertices)
+            .all(|vertex| { vertex.pos[1].abs() < f32::EPSILON }));
+    }
 
     #[test]
     #[allow(

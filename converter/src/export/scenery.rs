@@ -11,7 +11,7 @@ use crate::{
     textures::{Texture, Textures},
 };
 use anyhow::{ensure, Context as _, Result};
-use core::{array, mem, num::NonZeroUsize, slice::from_ref};
+use core::{array, iter::once, mem, num::NonZeroUsize, slice::from_ref};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -1295,9 +1295,18 @@ pub(crate) fn write(
                             .get(material)
                             .is_some_and(|binding| binding.texture.is_none())
                     };
-                    scenery_caps::close(&mut triangles, mode, palette);
-                    for frame in &mut frames {
-                        scenery_caps::close(&mut frame.1, mode, palette);
+                    for render_mesh in
+                        once(&mut triangles).chain(frames.iter_mut().map(|frame| &mut frame.1))
+                    {
+                        scenery_caps::close(render_mesh, mode, palette);
+                        if let Some(width) = config.visual_seam_width {
+                            let unit = scale * 0.5;
+                            scenery_caps::stitch(
+                                render_mesh,
+                                width * unit,
+                                config.visual_base_seam_height.unwrap_or_default() * unit,
+                            );
+                        }
                     }
                 }
                 let (render_bindings, render_colors) =
