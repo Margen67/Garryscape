@@ -6,7 +6,7 @@ use crate::{
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
-    scenery::{model_collision, CollisionComplexity, ModelCollision, Placement},
+    scenery::{model_collision, CollisionComplexity, ModelCollision, Placement, VisualCaps},
     terrain,
     textures::{Texture, Textures},
 };
@@ -398,6 +398,8 @@ struct Binding {
     transparency: u8,
     /// Preserve separate color groups when one texture serves different parts.
     color: Option<u16>,
+    /// The original texture calls for a backface, even if this variant replaces it.
+    backface: bool,
 }
 
 /// Add terrain height without rotating or shearing the horizontal footprint.
@@ -788,6 +790,9 @@ fn geometry(
             .unwrap_or(face.color);
         let material = Binding {
             texture,
+            backface: face
+                .texture
+                .is_some_and(|id| config.two_sided_textures.contains(&id)),
             transparency: if texture.is_some_and(|id| config.opaque_textures.contains(&id)) {
                 0
             } else {
@@ -1274,6 +1279,8 @@ pub(crate) fn write(
                         .for_each(turn);
                 }
                 let cap = config.visual_caps.filter(|_| !glass);
+                let back_whole_part = config.two_sided || (glass && !config.native_pane_sides);
+                let back_selected_textures = !config.two_sided_textures.is_empty();
                 let filtered_collision = config.collision_textures.as_ref().map(|textures| {
                     triangles
                         .iter()
@@ -1288,8 +1295,11 @@ pub(crate) fn write(
                 });
                 let collision_geometry = filtered_collision
                     .filter(|faces| !faces.is_empty())
-                    .or_else(|| cap.map(|_| triangles.clone()));
-                if let Some(mode) = cap {
+                    .or_else(|| {
+                        (cap.is_some() || back_whole_part || back_selected_textures)
+                            .then(|| triangles.clone())
+                    });
+                if cap.is_some() || back_whole_part || back_selected_textures {
                     let palette = |material: usize| {
                         bindings
                             .get(material)
@@ -1298,14 +1308,34 @@ pub(crate) fn write(
                     for render_mesh in
                         once(&mut triangles).chain(frames.iter_mut().map(|frame| &mut frame.1))
                     {
-                        scenery_caps::close(render_mesh, mode, palette);
-                        if let Some(width) = config.visual_seam_width {
-                            let unit = scale * 0.5;
-                            scenery_caps::stitch(
-                                render_mesh,
-                                width * unit,
-                                config.visual_base_seam_height.unwrap_or_default() * unit,
-                            );
+                        let native_count = render_mesh.len();
+                        if let Some(mode) = cap {
+                            if mode != VisualCaps::ThinSheet {
+                                scenery_caps::close(render_mesh, mode, palette);
+                            }
+                            if config.visual_seam_width.is_some()
+                                || config.visual_underside_width.is_some()
+                            {
+                                let unit = scale * 0.5;
+                                scenery_caps::stitch(
+                                    render_mesh,
+                                    config.visual_seam_width.unwrap_or_default() * unit,
+                                    config.visual_base_seam_height.unwrap_or_default() * unit,
+                                    config.visual_underside_width.unwrap_or_default() * unit,
+                                    palette,
+                                );
+                            }
+                            if mode == VisualCaps::ThinSheet {
+                                scenery_caps::close(render_mesh, mode, palette);
+                            }
+                        }
+                        if back_whole_part || back_selected_textures {
+                            scenery_caps::back_selected(render_mesh, native_count, |material| {
+                                back_whole_part
+                                    || bindings
+                                        .get(material)
+                                        .is_some_and(|binding| binding.backface)
+                            });
                         }
                     }
                 }
@@ -1374,14 +1404,7 @@ pub(crate) fn write(
                             1.
                         };
                     let is_sunray = matches!(model_id, 36742 | 36743);
-                    let effects = match (model_id, texture) {
-                        (24521, _) => "",
-                        (25171 | 36462 | 41755, _) => "\"$nocull\" \"1\"\n",
-                        _ if glass && config.native_pane_sides => "\"$nodecal\" \"0\"\n",
-                        _ if glass => "\"$nocull\" \"1\"\n\"$nodecal\" \"0\"\n",
-                        _ if config.two_sided || is_sunray => "\"$nocull\" \"1\"\n",
-                        _ => "",
-                    };
+                    let effects = if glass { "\"$nodecal\" \"0\"\n" } else { "" };
                     let cutout = if model_id == 11549 {
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if luminous {

@@ -193,6 +193,9 @@ pub(crate) struct ModelCollision {
     /// Preserve both sides of an authored decorative sheet.
     #[serde(default)]
     pub two_sided: bool,
+    /// Render both sides of faces using these native textures.
+    #[serde(default)]
+    pub two_sided_textures: Vec<u16>,
     /// Optional opacity multiplier for the model’s separate glass pane.
     pub glass_alpha: Option<u8>,
     /// Multiply native face opacity for translucent models with overlapping layers.
@@ -215,6 +218,8 @@ pub(crate) struct ModelCollision {
     pub visual_seam_width: Option<f32>,
     /// Allow taller vertical seam strips where an edge meets the base.
     pub visual_base_seam_height: Option<f32>,
+    /// Maximum width of a downward-facing return or open base corner to close.
+    pub visual_underside_width: Option<f32>,
 }
 
 impl ModelCollision {
