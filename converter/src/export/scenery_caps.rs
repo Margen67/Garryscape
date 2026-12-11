@@ -417,7 +417,10 @@ pub(super) fn close(
     let mut outlines = Vec::new();
     let junctions =
         (planar || mode == VisualCaps::ClosedBottom) && boundary.values().any(Option::is_none);
-    for start in starts.into_iter().filter(|_| !junctions) {
+    for start in starts
+        .into_iter()
+        .filter(|start| !junctions || !incoming.contains(start))
+    {
         let edge = boundary.remove(&start).flatten();
         let Some((first, mut next, material)) = edge else {
             continue;
@@ -437,14 +440,17 @@ pub(super) fn close(
             })
         });
         if outline.len() < 3
-            || (next.key != start && (mode == VisualCaps::ClosedBottom || !on_module_edge))
+            || (next.key != start
+                && (mode == VisualCaps::ClosedBottom
+                    || !on_module_edge
+                    || (junctions && open_edges.iter().any(|outgoing| outgoing.0.key == next.key))))
         {
             continue;
         }
         outlines.push((outline, first, material));
     }
     if junctions {
-        outlines = junction_loops(&open_edges);
+        outlines.extend(junction_loops(&open_edges));
     }
     if mode == VisualCaps::ClosedBottom {
         fill_horizontal_rings(triangles, outlines, palette);
@@ -614,7 +620,7 @@ fn back_exposed_slopes(
         .collect();
     let exposed: Vec<_> = triangles[..original_count]
         .iter()
-        .filter(|face| {
+        .flat_map(|face| {
             let [first, second, third] = face.vertices.map(|vertex| vertex.pos);
             if face.vertices[0].normal[2] <= 0.017_452_4
                 || (matches!(
@@ -624,29 +630,135 @@ fn back_exposed_slopes(
                     .iter()
                     .all(|point| point[2] <= bottom + 0.25))
             {
-                return false;
+                return Vec::new();
             }
-            // Check each corner's neighborhood so trim under the centroid cannot hide a gap.
-            let center: [f32; 3] = from_fn(|axis| (first[axis] + second[axis] + third[axis]) / 3.);
-            [first, second, third].into_iter().any(|corner| {
-                let sample = from_fn(|axis| corner[axis].midpoint(center[axis]));
-                !downsides.iter().any(|&[start, middle, end]| {
-                    let weight_start = cross(middle, end, sample);
-                    let weight_middle = cross(end, start, sample);
-                    let weight_end = cross(start, middle, sample);
-                    if weight_start > 0. || weight_middle > 0. || weight_end > 0. {
-                        return false;
-                    }
-                    let height =
-                        (weight_start * start[2] + weight_middle * middle[2] + weight_end * end[2])
-                            / (weight_start + weight_middle + weight_end);
-                    height <= sample[2] + 0.01
-                })
-            })
+            back_uncovered(face, &downsides)
         })
-        .map(reverse_face)
         .collect();
     triangles.extend(exposed);
+}
+
+/// Split a convex polygon along a signed plane, retaining its texture coordinates.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "interpolate the vertex at a plane crossing"
+)]
+fn split_polygon(
+    polygon: &[Vertex],
+    distance: impl Fn([f32; 3]) -> f32,
+) -> (Vec<Vertex>, Vec<Vertex>) {
+    let mut inside = Vec::new();
+    let mut outside = Vec::new();
+    let Some(&last) = polygon.last() else {
+        return (inside, outside);
+    };
+    let (mut previous, mut previous_distance) = (last, distance(last.pos));
+    for &current in polygon {
+        let signed = distance(current.pos);
+        if (signed <= 0.) != (previous_distance <= 0.) {
+            let fraction = previous_distance / (previous_distance - signed);
+            let pos = glam::Vec3::from_array(previous.pos)
+                .lerp(current.pos.into(), fraction)
+                .to_array();
+            let uv = glam::Vec2::from_array(previous.uv)
+                .lerp(current.uv.into(), fraction)
+                .to_array();
+            let crossing = Vertex { pos, uv, ..current };
+            inside.push(crossing);
+            outside.push(crossing);
+        }
+        if signed <= 0. {
+            inside.push(current);
+        } else {
+            outside.push(current);
+        }
+        previous = current;
+        previous_distance = signed;
+    }
+    (inside, outside)
+}
+
+/// Signed area of a convex polygon projected onto the floor.
+fn footprint_area(polygon: &[Vertex]) -> f32 {
+    let Some((anchor, rest)) = polygon.split_first() else {
+        return 0.;
+    };
+    rest.array_windows::<2>()
+        .map(|&[left, right]| cross(anchor.pos, left.pos, right.pos))
+        .sum()
+}
+
+/// Back only the part of each sheet visible through its missing underside.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::float_arithmetic,
+    clippy::indexing_slicing,
+    reason = "subtract projected underside coverage and triangulate the convex remainders"
+)]
+fn back_uncovered(face: &Triangle, covers: &[[[f32; 3]; 3]]) -> Vec<Triangle> {
+    let bounds = |points: [[f32; 3]; 3]| {
+        from_fn::<_, 2, _>(|axis| {
+            let [first, middle, last] = points.map(|point| point[axis]);
+            [first.min(middle).min(last), first.max(middle).max(last)]
+        })
+    };
+    let footprint = bounds(face.vertices.map(|vertex| vertex.pos));
+    let mut uncovered = vec![face.vertices.to_vec()];
+    for &[start, middle, end] in covers {
+        if uncovered.is_empty() {
+            break;
+        }
+        if footprint
+            .iter()
+            .zip(bounds([start, middle, end]))
+            .any(|(&[low, high], [other_low, other_high])| high <= other_low || low >= other_high)
+        {
+            continue;
+        }
+        let origin = glam::Vec3::from_array(start);
+        let normal =
+            (glam::Vec3::from_array(middle) - origin).cross(glam::Vec3::from_array(end) - origin);
+        let mut remaining = Vec::new();
+        for polygon in uncovered {
+            let (mut inside, outside) = split_polygon(&polygon, |point| {
+                0.01_f32.mul_add(
+                    normal.z,
+                    (glam::Vec3::from_array(point) - origin).dot(normal),
+                )
+            });
+            let mut pieces = vec![outside];
+            for [left, right] in [[start, middle], [middle, end], [end, start]] {
+                let (clipped, remainder) =
+                    split_polygon(&inside, |point| cross(left, right, point));
+                pieces.push(remainder);
+                inside = clipped;
+            }
+            if footprint_area(&inside) > 0.0001 {
+                remaining.extend(
+                    pieces
+                        .into_iter()
+                        .filter(|piece| footprint_area(piece) > 0.0001),
+                );
+            } else {
+                remaining.push(polygon);
+            }
+        }
+        uncovered = remaining;
+    }
+    let mut backing = Vec::new();
+    for polygon in &uncovered {
+        let Some((anchor, rest)) = polygon.split_first() else {
+            continue;
+        };
+        for &[left, right] in rest.array_windows::<2>() {
+            if cross(anchor.pos, left.pos, right.pos) > 0.0001 {
+                let mut patch = face.clone();
+                patch.vertices = [*anchor, left, right];
+                backing.push(reverse_face(&patch));
+            }
+        }
+    }
+    backing
 }
 
 /// Reverse the rendering side of one face without changing its material or UVs.
@@ -714,6 +826,34 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "assert approximate area after clipping the projected face"
+    )]
+    fn underside_backing_excludes_existing_coverage() {
+        let face = Triangle {
+            vertices: [[0., 0., 2.], [4., 0., 2.], [0., 4., 2.]].map(|pos| Vertex {
+                pos,
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            }),
+            material: 0,
+            water: false,
+            underwater: false,
+            overhead: false,
+        };
+        let cover = [[0., 0., 0.], [0., 2., 0.], [2., 0., 0.]];
+        let area: f32 = back_uncovered(&face, &[cover])
+            .iter()
+            .map(|patch| {
+                let [start, middle, end] = patch.vertices.map(|vertex| vertex.pos);
+                -cross(start, middle, end) * 0.5
+            })
+            .sum();
+        assert!((area - 6.).abs() < 0.0001);
+    }
 
     #[test]
     #[allow(

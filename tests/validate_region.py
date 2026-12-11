@@ -595,10 +595,18 @@ def validate(root: str | Path) -> None:
             if path.parent.name.isdecimal():
                 assert scenery_models[placement["model"]].get("animation") is not None
         ladders = scenery["ladders"]
-        assert len(ladders) == 10
+        hatch_ladder_positions = {
+            tuple(position) for model_id, position, _ in scenery["modelLabels"] if model_id == 36677
+        }
+        assert len(hatch_ladder_positions) == 2
+        assert len(ladders) == 12
         for ladder in ladders:
             bottom, top = ladder["heights"]
             assert len(ladder["position"]) == 3
+            if tuple(ladder["position"]) in hatch_ladder_positions:
+                assert math.isclose(bottom, -224 * scale * 0.5, rel_tol=1e-6)
+                assert math.isclose(top, 120 * scale * 0.5, rel_tol=1e-6)
+                continue
             assert math.isclose(bottom, 0)
             assert any(
                 math.isclose(top, scale * 0.5 * height, rel_tol=1e-6) for height in (120, 240)
@@ -614,6 +622,8 @@ def validate(root: str | Path) -> None:
                 (36660, "concrete"): 1,
                 (36792, "wood"): 2,
                 (36662, "concrete"): 2,
+                (36595, "concrete"): 4,
+                (36595, "glass"): 3,
                 (36728, "concrete"): 4,
                 (36728, "glass"): 1,
                 (36731, "concrete"): 2,

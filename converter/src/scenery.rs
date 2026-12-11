@@ -218,6 +218,7 @@ impl ModelCollision {
             && !self.surfaceprop.iter().any(|prop| prop == "water")
             && (cache_solid
                 || self.solid == Some(SolidMode::PassableToPlayers)
+                || self.ladder.is_some()
                 || self.surfaceprop.iter().any(|prop| prop != "default"))
     }
 }
@@ -729,10 +730,11 @@ pub(crate) fn load(
                         slope,
                         contour,
                         solid: model_config.map_or(solid, |config| config.solid_for(solid)),
-                        passable_to_players: model_config
-                            .and_then(|config| config.solid)
-                            .map(|mode| mode == SolidMode::PassableToPlayers)
-                            .or(def.door)
+                        passable_to_players: model_config.is_some_and(|config| {
+                            config.ladder.is_some()
+                                || config.solid == Some(SolidMode::PassableToPlayers)
+                        }) || def
+                            .door
                             .unwrap_or_else(|| shape <= 3 && door_models.contains(&model)),
                         ladder: model_config
                             .and_then(|config| config.ladder)
