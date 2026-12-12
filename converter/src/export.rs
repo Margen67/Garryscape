@@ -206,15 +206,36 @@ pub(crate) fn write(
         }))?,
     )?;
     remove_legacy_preview_textures(&preview, id)?;
-    fs::write(
-        root.join("open_in_blender.py"),
-        include_bytes!("../../tools/open_in_blender.py"),
-    )?;
+    write_preview_launcher(&root)?;
     println!(
         "Blender preview: {}",
         root.join("open_in_blender.py").display()
     );
     println!("Source inputs: {}", source.display());
+    Ok(())
+}
+
+/// Keep the requested coordinate as the preview origin when its terrain is absent.
+pub(crate) fn write_empty_preview_anchor(root: &Path, namespace: &str, id: &str) -> Result<()> {
+    fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": OUTPUT_SCHEMA,
+            "namespace": namespace,
+            "region": id,
+            "models": [],
+            "scenery": scenery::Export::default(),
+        }))?,
+    )?;
+    write_preview_launcher(root)
+}
+
+/// Copy the Blender launcher alongside its preview manifest.
+fn write_preview_launcher(root: &Path) -> Result<()> {
+    fs::write(
+        root.join("open_in_blender.py"),
+        include_bytes!("../../tools/open_in_blender.py"),
+    )?;
     Ok(())
 }
 

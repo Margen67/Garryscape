@@ -264,6 +264,28 @@ ply = player();
 hooks.PlayerSpawn(ply);
 flush();
 assert(ply.pos.x == 0 and ply.pos.y == 0 and ply.pos.z > -10400);
+reset("garryscape", {
+    models = {},
+    neighbors = {
+        {id = "49_51", offset = {-2800, -2800}},
+        {id = "51_49", offset = {2800, 2800}}
+    }
+}, {
+    ["data/garryscape/regions/49_51.json"] = {
+        models = {{model = diagonalModel, solid = true}}
+    },
+    ["data/garryscape/regions/51_49.json"] = {
+        models = {{model = "models/garryscape/530/regions/51_49/concrete.mdl", solid = true}}
+    }
+});
+hooks.InitPostEntity();
+assert(#entities == 2 and #errors == 0);
+assert(entities[1].pos.x == -2800 and entities[1].pos.y == -2800);
+assert(entities[2].pos.x == 2800 and entities[2].pos.y == 2800);
+ply = player();
+hooks.PlayerSpawn(ply);
+flush();
+assert(ply.pos.x == 0 and ply.pos.y == 0, "missing center keeps the requested preview origin");
 local targetModel = "models/garryscape/530/models/4645/solidmetal.mdl";
 reset("garryscape", {
     models = {{model = "models/garryscape/530/regions/50_50/concrete.mdl", solid = true}},

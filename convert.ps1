@@ -491,14 +491,16 @@ try {
 
     $id = "${X}_${Y}"
     $build = Join-Path $namespaceOutput "modelsrc/regions/$id"
+    $previewRegions = @(@{ id = $id; offset = @(0, 0) })
+    $previewIndex = Join-Path $build 'preview_regions.json'
+    if (Test-Path -LiteralPath $previewIndex) {
+        $previewRegions = @(Get-Content -LiteralPath $previewIndex -Raw | ConvertFrom-Json)
+    }
+    if (!$previewRegions.Count) { exit 0 }
+
     if ($PreviewOnly) {
         "Preview ready: $(Join-Path $build 'open_in_blender.py')"
         exit 0
-    }
-
-    $previewRegions = @(@{ id = $id; offset = @(0, 0) })
-    if ($radius) {
-        $previewRegions = @(Get-Content -LiteralPath (Join-Path $build 'preview_regions.json') -Raw | ConvertFrom-Json)
     }
 
     if (!$Addon) { throw 'Addon destination must not be empty.' }
@@ -529,11 +531,17 @@ try {
     $staged = Join-Path $parent ".garryscape-install.$([guid]::NewGuid())"
     try {
         $labels = [System.Collections.Generic.List[object]]::new()
-        $neighbors = @($previewRegions | Select-Object -Skip 1)
+        $neighbors = @($previewRegions | Where-Object { $_.id -cne $id })
         foreach ($entry in $previewRegions) {
             $isAnchor = $entry.id -ceq $id
             Invoke-RegionBuild -Id $entry.id -Staged $staged -Offset $entry.offset `
                 -Labels $labels -Neighbors $neighbors -Anchor:$isAnchor
+        }
+        if ($neighbors.Count -eq $previewRegions.Count) {
+            $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
+            $manifest | Add-Member -NotePropertyName neighbors -NotePropertyValue $neighbors
+            $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
+            [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         }
         if ($labels.Count) {
             $labelFile = Join-Path $staged 'data/garryscape/model_labels.json'

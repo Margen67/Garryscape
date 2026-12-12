@@ -221,27 +221,34 @@ fn run() -> Result<()> {
         preview_model: preview_model.as_deref(),
         model_fingerprint,
     };
-    let regions = preview_regions(x, y, distance, scale)?;
-    for region in &regions {
+    let mut regions = Vec::new();
+    for region in preview_regions(x, y, distance, scale)? {
         let (east, north) = region.coordinates;
-        ensure!(
-            terrain::named_group(&mut cache, &format!("m{east}_{north}"))?.is_some(),
-            "Region {east}/{north} is absent from cache"
-        );
-    }
-    for region in &regions {
-        let (east, north) = region.coordinates;
+        if terrain::named_group(&mut cache, &format!("m{east}_{north}"))?.is_none() {
+            eprintln!("Warning: region {east}/{north} is absent from cache; skipping");
+            continue;
+        }
         convert_region(&mut cache, &conversion, east, north)
             .with_context(|| format!("Converting region {east}/{north}"))?;
+        regions.push(region);
     }
-    let preview = namespace_root.join(format!("modelsrc/regions/{x}_{y}/preview_regions.json"));
-    if distance == 0 {
+    let id = format!("{x}_{y}");
+    let build = namespace_root.join("modelsrc/regions").join(&id);
+    let preview = build.join("preview_regions.json");
+    if distance == 0 && !regions.is_empty() {
         match fs::remove_file(preview) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     } else {
+        fs::create_dir_all(&build)?;
+        if regions
+            .first()
+            .is_some_and(|region| region.coordinates != (x, y))
+        {
+            export::write_empty_preview_anchor(&build, &name, &id)?;
+        }
         fs::write(preview, serde_json::to_vec_pretty(&regions)?)?;
     }
     Ok(())

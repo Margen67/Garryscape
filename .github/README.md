@@ -72,6 +72,7 @@ neutral gray placeholder for the affected texture.
 
 `-Distance 0` previews just the selected region. Each additional ring includes
 the sides and corners. Models and collision stay in their own region directories.
+Missing cache regions print a warning and leave gaps at their original positions.
 Open the selected region's `open_in_blender.py` to see the whole layout as
 separate collections, or load `garryscape` in the game to explore it.
 
