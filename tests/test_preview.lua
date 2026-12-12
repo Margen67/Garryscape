@@ -6,6 +6,7 @@ local script = "addons/garryscape/lua/autorun/server/garryscape_preview.lua";
 net = {Receive = function() end};
 local hooks, timers, map, config, entities, errors, validModel;
 local neighborConfigs;
+local activeTerrainRadius;
 local previewSelection = "";
 local onPreviewChange = function() end;
 cvars = {
@@ -20,12 +21,16 @@ cvars = {
 ---@return Vector
 ---@diagnostic disable-next-line: name-style-check
 function Vector(x, y, z)
-    return {
+    return setmetatable({
         x, y, z,
         x = x,
         y = y,
         z = z
-    } --[[@as Vector]];
+    }, {
+        __add = function(left, right)
+            return Vector(left.x + right.x, left.y + right.y, left.z + right.z);
+        end
+    }) --[[@as Vector]];
 end
 
 ---@param p number
@@ -80,6 +85,8 @@ hook = {
 };
 
 timer = {
+    Remove = function() end,
+    Create = function() end,
     Simple = function(delay, fn)
         assert(delay == 0);
         timers[#timers + 1] = fn;
@@ -91,6 +98,10 @@ timer = {
 ---@return ConVar
 ---@diagnostic disable-next-line: name-style-check
 function CreateConVar(name, default)
+    if name == "garryscape_terrain_draw_distance" then
+        assert(default == "5");
+        return {GetInt = function() return 5; end} --[[@as ConVar]];
+    end
     if name == "garryscape_preview_model" then
         assert(default == "");
         return {
@@ -134,6 +145,15 @@ function SetGlobalBool(key, value)
     assert(key == "GarryscapeModelPreview" or key == "GarryscapeSceneryVisible");
     assert(type(value) == "boolean");
 end
+FCVAR_ARCHIVE, FCVAR_REPLICATED = 128, 8192;
+bit = {bor = function() return 8320; end};
+concommand = {Add = function() end};
+SetGlobalFloat = function() end;
+SetGlobalVector = function() end;
+SetGlobalInt = function(key, value)
+    assert(key == "GarryscapeTerrainRadius");
+    activeTerrainRadius = value;
+end;
 MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
 ents = {
@@ -340,4 +360,23 @@ config.skipCollision = true;
 hooks.PostCleanupMap();
 flush();
 assert(next(waterIds) == nil and waterSpawnCount == 4);
-print("PASS: terrain spawning/cleanup, map guard, missing-model diagnostic, teleport and noclip");
+
+local function checkStreamingRadius(scale, expected)
+    local regionSize = 4096 * scale;
+    local fifthRing = "models/garryscape/2009scape/regions/55_50/concrete.mdl";
+    reset("garryscape", {
+        models = {{model = "models/garryscape/2009scape/regions/50_50/concrete.mdl", solid = false}},
+        neighbors = {{id = "55_50", offset = {0, 5 * regionSize}}},
+        regionSize = regionSize,
+        skipCollision = true,
+        terrainOnly = true
+    }, {
+        ["data/garryscape/regions/55_50.json"] = {models = {{model = fifthRing, solid = false}}}
+    });
+    hooks.InitPostEntity();
+    assert(activeTerrainRadius == expected);
+    assert(#entities == (expected == 5 and 2 or 1));
+end
+checkStreamingRadius(0.68, 5);
+checkStreamingRadius(0.8, 4);
+print("PASS: terrain spawning/cleanup, map guard, teleport, noclip and scale-dependent streaming radius");

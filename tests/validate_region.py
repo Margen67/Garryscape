@@ -15,7 +15,9 @@ Point = tuple[float, float, float]
 Face = tuple[int, int, int]
 
 
-def parse_dmx(path: Path, max_triangles: int | None) -> tuple[set[str], list[Point], list[Face]]:
+def parse_dmx(
+    path: Path, max_triangles: int | None, face_materials: list[str] | None = None
+) -> tuple[set[str], list[Point], list[Face]]:
     """Validate DMX element references and return their IDs.
 
     Returns:
@@ -82,6 +84,12 @@ def parse_dmx(path: Path, max_triangles: int | None) -> tuple[set[str], list[Poi
             faces.extend(
                 (indices[i], indices[i + 1], indices[i + 2]) for i in range(0, len(indices), 4)
             )
+            if face_materials is not None:
+                material = fields["material"][1]
+                assert isinstance(material, str)
+                name = elements[material][1]["mtlName"][1]
+                assert isinstance(name, str)
+                face_materials.extend([name] * (len(indices) // 4))
     assert all(0 <= index < len(positions) for face in faces for index in face)
     assert sum(kind == "DmeMesh" for kind, _ in elements.values()) == 1
     return set(elements), positions, faces
@@ -244,12 +252,29 @@ def validate(root: str | Path) -> None:
         (Path(__file__).resolve().parents[1] / "overrides/2009scape/textures.json").read_text()
     )
     liquids = {"water", "slime"}
+    liquid_material_ids = {
+        str(index) for index in manifest["materialIds"] if manifest["materials"][index]["water"]
+    }
     expected = set()
     for index in manifest["materialIds"]:
         surface = manifest["materials"][index]
         prop = mapping.get(str(surface["texture"]), "concrete")
-        expected.add(surface.get("liquid", "concrete" if prop in liquids else prop))
+        expected.add(surface.get("liquid", prop))
     assert {entry["surfaceProp"] for entry in manifest["models"]} == expected
+    for volume in water_volumes:
+        top = volume["surface"]
+        bottom = volume["bottom"]
+        assert 3 <= len(top) <= 126
+        assert len({point[2] for point in top}) == 1
+        assert bottom == math.floor(bottom)
+        assert bottom < top[0][2]
+        assert volume["liquid"] in expected & liquids
+    if region == "48_48" and water_volumes:
+        assert len(water_volumes) == 2
+    if bounds := manifest["waterBounds"]:
+        mins, maxs = bounds
+        assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
+        assert mins[2] == math.floor(mins[2])
     compiled = (root / "compiled.json").is_file() and (root / "compiled.json").read_bytes() == (
         root / "complete.json"
     ).read_bytes()
@@ -266,19 +291,26 @@ def validate(root: str | Path) -> None:
         source = root / "source" / prop
         paths = sorted(source.glob("reference_*.dmx"))
         ids: set[str] = set()
-        render_area = 0.0
+        solid_area = 0.0
+        solid_triangles = 0
         for path in paths:
-            group, points, faces = parse_dmx(path, max_triangles)
+            face_materials: list[str] = []
+            group, points, faces = parse_dmx(path, max_triangles, face_materials)
             terrain_vertices.extend(points)
             render_triangles += len(faces)
             assert len(faces) <= max_triangles
-            render_area += projected_area(points, faces)
-            if model["solid"]:
-                collision_triangles += len(faces)
+            solid_faces = [
+                face
+                for face, material in zip(faces, face_materials, strict=True)
+                if material not in liquid_material_ids
+            ]
+            solid_triangles += len(solid_faces)
+            solid_area += projected_area(points, solid_faces)
             assert not ids.intersection(group), "DMX bodies share UUIDs within a model"
             ids.update(group)
         qc = (source / "model.qc").read_text()
-        assert (f"$surfaceprop {prop}\n" in qc) == (not skip_collision and prop not in liquids)
+        assert model["solid"] == (not skip_collision and solid_triangles > 0)
+        assert (f"$surfaceprop {prop}\n" in qc) == model["solid"]
         underside_paths = sorted(source.glob("underside_*.dmx"))
         for underside_path in underside_paths:
             group, _, faces = parse_dmx(underside_path, max_triangles)
@@ -288,34 +320,19 @@ def validate(root: str | Path) -> None:
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(underside_paths)
         mdl = namespace_root / model["model"]
         physics = mdl.with_suffix(".phy")
-        if skip_collision or prop in liquids:
-            assert model["solid"] is False
+        if not model["solid"]:
             assert "$collisionmodel" not in qc
             assert not (source / "collision.dmx").exists()
             if compiled:
                 assert not physics.exists()
-        if prop in liquids:
-            if water_volumes:
-                for volume in water_volumes:
-                    top = volume["surface"]
-                    bottom = volume["bottom"]
-                    assert 3 <= len(top) <= 126
-                    assert len({point[2] for point in top}) == 1
-                    assert bottom == math.floor(bottom)
-                    assert bottom < top[0][2]
-                    assert volume["liquid"] in expected & liquids
-                if region == "48_48":
-                    assert len(water_volumes) == 2
-            mins, maxs = manifest["waterBounds"]
-            assert all(lo < hi for lo, hi in zip(mins, maxs, strict=True))
-            assert mins[2] == math.floor(mins[2])
-            if compiled:
+            if compiled and bounds and solid_triangles == 0:
                 positions = compiled_positions(mdl.with_suffix(".vvd"))
                 axes = list(zip(*positions, strict=True))
+                mins, maxs = bounds
                 assert all(round(mins[axis], 2) <= min(axes[axis]) for axis in range(3))
                 assert all(round(maxs[axis], 2) >= max(axes[axis]) for axis in range(3))
-        elif not skip_collision:
-            assert model["solid"] is True
+        else:
+            collision_triangles += solid_triangles
             assert '$collisionmodel "collision.dmx"' in qc
             pieces = re.search(r"(?m)^\s*\$maxconvexpieces (\d+)$", qc)
             assert pieces
@@ -361,7 +378,7 @@ def validate(root: str | Path) -> None:
                     vertex_index = bottom + 1
             assert face_index == len(faces)
             assert vertex_index == len(vertices)
-            assert math.isclose(projected_area(vertices, top_faces), render_area, rel_tol=1e-6)
+            assert math.isclose(projected_area(vertices, top_faces), solid_area, rel_tol=1e-6)
             if compiled:
                 positions = compiled_positions(mdl.with_suffix(".vvd"))
                 assert top_vertices.issubset(positions), f"{prop} collision is misaligned"
@@ -415,8 +432,7 @@ def validate(root: str | Path) -> None:
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
-        if prop in liquids:
-            prop = "concrete"
+        prop = surface.get("liquid", prop)
         if skip_collision or surface["water"]:
             assert '"$surfaceprop"' not in vmt
         else:

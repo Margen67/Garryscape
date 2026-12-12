@@ -421,14 +421,18 @@ local function spawnRegion(region, regionOrigin, ladders)
 end
 
 local streamTimer = "Garryscape.StreamTerrain";
--- Inside faces of the bottom and top brushes in mapsrc/garryscape.vmf.
-local mapBottom, mapTop = -16352, 16352;
+-- Inside faces of the world brushes in mapsrc/garryscape.vmf.
+local mapHalfWidth, mapBottom, mapTop = 16352, -16352, 16352;
 
 ---@param regionSize number
 ---@param skipCollision boolean
 ---@param distance ConVar
 local function startTerrainStreaming(regionSize, skipCollision, distance)
     local half = regionSize / 2;
+    local maxRadius = math.ceil((mapHalfWidth - half) / regionSize) - 1;
+    local function streamRadius()
+        return math.min(distance:GetInt(), maxRadius);
+    end
     local function tileIndex(coordinate)
         return math.floor((coordinate + half) / regionSize);
     end
@@ -512,6 +516,7 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
         centerX, centerY, oldRadius = x, y, radius;
         active = nextActive;
         SetGlobalVector("GarryscapeTerrainOffset", Vector(-x * regionSize, -y * regionSize, 0));
+        SetGlobalInt("GarryscapeTerrainRadius", radius);
     end
 
     local function terrainGround(x, y)
@@ -538,10 +543,10 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
         ply:SetLocalVelocity(vector_origin);
     end
 
-    update(0, 0, distance:GetInt());
+    update(0, 0, streamRadius());
     timer.Create(streamTimer, 0.1, 0, function()
         local lead = player.GetHumans()[1];
-        local x, y, radius = centerX, centerY, distance:GetInt();
+        local x, y, radius = centerX, centerY, streamRadius();
         if IsValid(lead) and lead:Alive() then
             local current = lead:GetPos();
             x, y = x + tileIndex(current.x), y + tileIndex(current.y);

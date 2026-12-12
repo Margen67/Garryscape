@@ -45,9 +45,8 @@ local function waterInView()
     local width, height = forward * horizontal, forward * vertical;
     local shift, limit = vector_origin, math.huge;
     if region.terrainOnly and region.regionSize then
-        local radius = GetConVar("garryscape_terrain_draw_distance");
         shift = GetGlobalVector("GarryscapeTerrainOffset");
-        limit = (radius and radius:GetInt() or 5) * region.regionSize + 1;
+        limit = GetGlobalInt("GarryscapeTerrainRadius", 5) * region.regionSize + 1;
     end
     for _, bounds in ipairs(viewBounds) do
         if math.abs(bounds.origin.x + shift.x) <= limit and math.abs(bounds.origin.y + shift.y) <= limit then

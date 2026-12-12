@@ -1591,11 +1591,11 @@ pub(super) fn write(
     region_path: &str,
     surface_prop: &str,
     max_triangles: NonZeroUsize,
-    skip_collision: bool,
+    solid: bool,
 ) -> Result<super::collision::CollisionCounts> {
     let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n");
     let liquid = super::collision::is_liquid(surface_prop);
-    if !skip_collision && !liquid {
+    if solid {
         writeln!(qc, "$surfaceprop {surface_prop}")?;
     }
     if liquid {
@@ -1631,9 +1631,10 @@ pub(super) fn write(
         writeln!(qc, "$body underside_{index} \"underside_{index}.dmx\"")?;
     }
     let mut counts = super::collision::CollisionCounts::default();
-    if !liquid && !skip_collision {
+    if solid {
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
             .iter()
+            .filter(|triangle| !triangle.water)
             .cloned()
             .partition(|triangle| triangle.overhead);
         let ground_patches = super::physics::ground_patches(&ground);

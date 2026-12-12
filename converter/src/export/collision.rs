@@ -45,11 +45,7 @@ pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
                 "Invalid surface property {prop:?} for texture {}",
                 surface.texture
             );
-            if is_liquid(prop) {
-                "concrete"
-            } else {
-                prop.as_str()
-            }
+            prop.as_str()
         } else {
             if missing.insert(surface.texture) {
                 eprintln!(
@@ -125,17 +121,11 @@ pub(super) fn write_models(
         let model = format!("garryscape/{region_path}/{prop}");
         let source = root.join("source").join(prop);
         fs::create_dir_all(&source)?;
-        let collision = super::dmx::write(
-            &triangles,
-            &source,
-            region_path,
-            prop,
-            max_triangles,
-            skip_collision,
-        )?;
+        let solid = !skip_collision && triangles.iter().any(|face| !face.water);
+        let collision =
+            super::dmx::write(&triangles, &source, region_path, prop, max_triangles, solid)?;
         counts.vertices = counts.vertices.saturating_add(collision.vertices);
         counts.triangles = counts.triangles.saturating_add(collision.triangles);
-        let solid = !is_liquid(prop) && !skip_collision;
         models.push(TerrainModel {
             model: format!("models/{model}.mdl"),
             surface_prop: prop.to_owned(),
@@ -186,7 +176,10 @@ fn water_bounds(triangles: Vec<&Triangle>, baked: &RegionMesh) -> WaterBounds {
 
 #[cfg(test)]
 mod tests {
-    use super::CollisionCounts;
+    use super::{surface_props, CollisionCounts};
+    use crate::region::{RegionMesh, Surface};
+    use anyhow::{ensure, Result};
+    use std::collections::BTreeMap;
 
     #[test]
     #[allow(clippy::unwrap_used, reason = "the exact limit must be accepted")]
@@ -201,5 +194,31 @@ mod tests {
         counts.vertices = 20_000;
         counts.triangles = 10_001;
         assert!(counts.check("Model").is_err());
+    }
+
+    #[test]
+    fn solid_terrain_keeps_its_mapped_slime_surface_property() -> Result<()> {
+        let mesh = RegionMesh {
+            triangles: Vec::new(),
+            scale: 1.,
+            images: BTreeMap::new(),
+            tiles: 0,
+            bounds: [[0.; 3]; 2],
+            plane_triangles: [0; 4],
+            underwater_triangles: 0,
+            materials: vec![Surface {
+                tint: [1.; 4],
+                texture: 651,
+                water: false,
+                liquid: None,
+                water_color: None,
+                scale: 1.,
+            }],
+        };
+        ensure!(
+            surface_props(&mesh)? == ["slime"],
+            "mapped slime property changed"
+        );
+        Ok(())
     }
 }

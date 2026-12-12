@@ -129,7 +129,7 @@ pub(crate) struct Surface {
     pub texture: i32,
     /// Whether this surface uses the water shader.
     pub water: bool,
-    /// Waterleveler contents type for a liquid surface.
+    /// Surface property identified by a liquid texture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liquid: Option<&'static str>,
     /// Native water distance tint, when applicable.
@@ -304,17 +304,13 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         continue;
                     }
                     let texture = textures.images.get(&floor.texture);
-                    let liquid = if uw {
-                        None
-                    } else {
-                        match overrides.get(&floor.texture).map(String::as_str) {
-                            Some("slime") => Some("slime"),
-                            Some("water") => Some("water"),
-                            _ if texture.is_some_and(|t| t.effect == 4) => Some("water"),
-                            _ => None,
-                        }
+                    let liquid = match overrides.get(&floor.texture).map(String::as_str) {
+                        Some("slime") => Some("slime"),
+                        Some("water") => Some("water"),
+                        _ if texture.is_some_and(|t| t.effect == 4) => Some("water"),
+                        _ => None,
                     };
-                    let water = liquid.is_some();
+                    let water = !uw && liquid.is_some();
                     let mut tint = floor.tint(texture);
                     if water {
                         tint[3] = 0.55;

@@ -126,11 +126,14 @@ volumes. Water visuals and scenery animations are still exported. Use
 Edit the region texture-to-surface mapping in [overrides/2009scape/textures.json](../overrides/2009scape/textures.json).
 Effect 4 identifies HD water automatically. A texture override can also mark
 water or slime. The model uses the cache texture, and Waterleveler receives the
-matching liquid type.
+matching liquid type. Solid underwater terrain retains its surface property.
 
 `./convert.ps1 regions 50 50 -Distance 5 -TerrainOnly` prepares the terrain
-streaming prototype. The server loads the configured radius around the first
-player and shifts the players and loaded terrain together at region boundaries.
+streaming prototype. An installed preview automatically uses terrain-only
+streaming when its requested grid exceeds the map bounds. The server loads the
+configured radius around the first player and caps it at the number of whole
+region rings that fit at the chosen scale. Players and loaded terrain shift
+together at region boundaries.
 One invisible rectangular blocker fills each missing region from the bottom
 of the map to the skybox. The Garryscape settings default to
 five regions for terrain and 2000 Source units for scenery. Set the terrain

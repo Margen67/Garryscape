@@ -435,7 +435,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -StudioMdl PATH   GMod's bin/win64/studiomdl.exe
   -Addon PATH       Compiled model and material destination
   -PreviewModel ID  Spawn a single installed scenery model on the garryscape map
-  -Distance N       Include N surrounding rings of regions, including diagonals (default: 0)
+  -Distance N       Include N surrounding rings of regions (default: 0). Oversized installs stream terrain.
   -PreviewOnly      Export DMX, QC, materials and a Blender launcher without compiling or installing
   -TerrainOnly      Export terrain and visible water without scenery or Waterleveler volumes
   -SkipCollision    Export terrain and scenery without physics or movement volumes
@@ -464,8 +464,10 @@ try {
     if ($radius -gt 0 -and $PreviewModel) { throw '-PreviewModel requires -Distance 0.' }
     if ($TerrainOnly -and $PreviewModel) { throw '-TerrainOnly cannot be used with -PreviewModel.' }
     # The compiled preview map has walls at +/-16352 Source units.
-    if (!$PreviewOnly -and ($radius + 0.5) * 4096 * $Scale -ge 16352) {
-        throw 'The requested preview extends beyond the Garryscape map walls. Use a smaller distance or -PreviewOnly.'
+    $regionSize = 4096 * $Scale
+    if (!$PreviewOnly -and !$TerrainOnly -and ($radius + 0.5) * $regionSize -ge 16352) {
+        Write-Warning 'The requested region grid exceeds the Garryscape map bounds. Enabling terrain-only streaming.'
+        $TerrainOnly = $true
     }
     $triangleLimit = 0
     if (![int]::TryParse($MaxTriangles, [ref]$triangleLimit) -or $triangleLimit -lt 2400 -or $triangleLimit -gt 10316) {
@@ -609,7 +611,7 @@ try {
             $manifest | Add-Member -NotePropertyName neighbors -NotePropertyValue $neighbors
             $manifest | Add-Member -NotePropertyName terrainOnly -NotePropertyValue ([bool]$TerrainOnly)
             $manifest | Add-Member -NotePropertyName skipCollision -NotePropertyValue ([bool]$SkipCollision)
-            $manifest | Add-Member -NotePropertyName regionSize -NotePropertyValue (4096 * $Scale)
+            $manifest | Add-Member -NotePropertyName regionSize -NotePropertyValue $regionSize
             $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
             [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         }

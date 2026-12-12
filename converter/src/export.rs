@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 54;
+pub(crate) const OUTPUT_SCHEMA: u64 = 55;
 
 /// Publish a complete image so previews never read a partially written shared texture.
 fn publish_texture_file(path: &Path, bytes: &[u8]) -> Result<()> {
