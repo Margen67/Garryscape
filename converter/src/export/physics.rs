@@ -576,7 +576,7 @@ pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
 /// Keep near-vertical terrain in native triangles. `StudioMDL` can stall
 /// when combining a steep merged polygon with a single ground support vertex.
 pub(super) fn ground_patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
-    const MAX_MERGED_SLOPE: f64 = 8.;
+    const MAX_MERGED_SLOPE: f64 = 6.;
     merge_patches(triangles, MAX_MERGED_SLOPE)
 }
 
@@ -723,6 +723,7 @@ mod tests {
             })
         };
         assert_eq!(ground_patches(&ground(20.)).len(), 1);
+        assert_eq!(ground_patches(&ground(332.)).len(), 2);
         assert_eq!(ground_patches(&ground(680.)).len(), 2);
         assert_eq!(patches(&ground(680.)).len(), 1);
     }
