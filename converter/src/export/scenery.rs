@@ -6,7 +6,9 @@ use crate::{
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
-    scenery::{model_collision, CollisionComplexity, ModelCollision, Placement, VisualCaps},
+    scenery::{
+        model_collision, CollisionComplexity, ModelCollision, Placement, SolidMode, VisualCaps,
+    },
     terrain,
     textures::{Texture, Textures},
 };
@@ -113,7 +115,6 @@ impl Batches {
         asset: &Asset,
         geometry: BatchGeometry,
         instances: &'placement [Placement],
-        ladders: &mut Vec<Ladder>,
         materials: &[String],
     ) -> Result<Vec<&'placement Placement>> {
         let triangles = &geometry.triangles;
@@ -125,13 +126,6 @@ impl Batches {
             geometry.collision,
         ));
         for place in instances {
-            if let Some(heights) = place.ladder {
-                ladders.push(Ladder {
-                    position: place.position,
-                    yaw: place.yaw,
-                    heights,
-                });
-            }
             let [east, north, _] = place.position;
             let cell = [east, north].map(|coord| (coord / 512.).floor() as i32);
             let batches = self
@@ -268,7 +262,7 @@ pub(crate) struct Export {
     models: Vec<Asset>,
     /// Scenery placements in the region.
     placements: Vec<Instance>,
-    /// Climb entities for scenery whose visual and collision geometry is batched.
+    /// Climb entities independent of the ladder's rendered model.
     ladders: Vec<Ladder>,
     /// Paths of Source materials required by the scene.
     materials: Vec<String>,
@@ -1041,10 +1035,32 @@ pub(crate) fn write(
     library_lock.lock()?;
     let mut decoder = None;
     let mut groups = BTreeMap::new();
+    let mut result = Export {
+        cache: cache_key.clone(),
+        ..Export::default()
+    };
     for mut placement in placements {
         if skip_collision {
             placement.solid = false;
             placement.ladder = None;
+        } else {
+            if let Some(heights) = placement.ladder {
+                result.ladders.push(Ladder {
+                    position: placement.position,
+                    yaw: placement.yaw,
+                    heights,
+                });
+            }
+            // Cache doors and climbable ladders already allow passage. Only
+            // explicit overrides need separate collision for other interactions.
+            if preview_model.is_none()
+                && placement.passable_to_players
+                && !model_surfaces
+                    .get(&placement.model)
+                    .is_some_and(|config| config.solid == Some(SolidMode::PassableToPlayers))
+            {
+                placement.solid = false;
+            }
         }
         let key = Variant {
             animation: placement.animation,
@@ -1061,10 +1077,6 @@ pub(crate) fn write(
             .or_insert_with(Vec::new)
             .push(placement);
     }
-    let mut result = Export {
-        cache: cache_key.clone(),
-        ..Export::default()
-    };
     let mut unavailable = BTreeSet::new();
     let mut batches = Batches::default();
     let mut sequences = BTreeMap::new();
@@ -1139,13 +1151,8 @@ pub(crate) fn write(
                     let batch_geometry = source_dir.join("batch.json");
                     if batch_geometry.is_file() {
                         let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
-                        let remaining = batches.add_solid(
-                            &asset,
-                            geometry,
-                            &instances,
-                            &mut result.ladders,
-                            &vmt_data,
-                        )?;
+                        let remaining =
+                            batches.add_solid(&asset, geometry, &instances, &vmt_data)?;
                         record_labels(&mut result, &asset, &instances);
                         add_asset(&mut result, asset, remaining, &vmt_data, root)?;
                         continue;
@@ -1572,13 +1579,7 @@ pub(crate) fn write(
                         &source_dir.join("batch.json"),
                         &serde_json::to_vec(&geometry)?,
                     )?;
-                    batches.add_solid(
-                        &asset,
-                        geometry,
-                        &instances,
-                        &mut result.ladders,
-                        &vmt_data,
-                    )?
+                    batches.add_solid(&asset, geometry, &instances, &vmt_data)?
                 } else if batch_nonsolid {
                     batches
                         .nonsolid_textures

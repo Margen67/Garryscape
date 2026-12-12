@@ -453,8 +453,8 @@ fn batch_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
     Some(mesh)
 }
 
-/// Use a prism for elongated flat ground rectangles that can stall `StudioMDL`
-/// when baked with a single support vertex.
+/// Use a prism for wide or elongated flat ground rectangles. A single support
+/// vertex under these faces can stall or crash `StudioMDL`.
 #[allow(
     clippy::float_arithmetic,
     clippy::float_cmp,
@@ -462,6 +462,7 @@ fn batch_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
 )]
 fn needs_ground_prism(polygon: &[[f32; 3]]) -> bool {
     const MAX_PYRAMID_ASPECT: f32 = 16.;
+    const MAX_PYRAMID_SPAN: f32 = 2048.;
     let &[first, second, third, fourth] = polygon else {
         return false;
     };
@@ -477,7 +478,8 @@ fn needs_ground_prism(polygon: &[[f32; 3]]) -> bool {
     }
     let [width, length] = [maxs[0] - mins[0], maxs[1] - mins[1]];
     let short_side = width.min(length);
-    short_side > 0. && width.max(length) > short_side * MAX_PYRAMID_ASPECT
+    let long_side = width.max(length);
+    short_side > 0. && (long_side > MAX_PYRAMID_SPAN || long_side > short_side * MAX_PYRAMID_ASPECT)
 }
 
 /// Bake ground and overhead patches into convex collision hulls.
@@ -1630,18 +1632,26 @@ mod tests {
         reason = "the fixture uses exactly representable coordinates"
     )]
     fn long_flat_ground_keeps_its_top_as_one_prism() {
-        let rectangle = |width| vec![[0., 0., 0.], [width, 0., 0.], [width, 4., 0.], [0., 4., 0.]];
-        let strip = rectangle(124.);
-        let prism = collision_body(from_ref(&strip), &[]);
-        assert_eq!(prism.pieces, 1);
-        assert_eq!(prism.vertices.len(), 8);
-        assert!(prism.vertices.iter().take(4).eq(&strip));
-        assert!(prism
-            .vertices
-            .iter()
-            .skip(4)
-            .all(|&[_, _, height]| height == -0.5));
-        assert_eq!(collision_body(&[rectangle(16.)], &[]).vertices.len(), 5);
+        let rectangle = |width, depth| {
+            vec![
+                [0., 0., 0.],
+                [width, 0., 0.],
+                [width, depth, 0.],
+                [0., depth, 0.],
+            ]
+        };
+        for patch in [rectangle(124., 4.), rectangle(2742., 653.)] {
+            let prism = collision_body(from_ref(&patch), &[]);
+            assert_eq!(prism.pieces, 1);
+            assert_eq!(prism.vertices.len(), 8);
+            assert!(prism.vertices.iter().take(4).eq(&patch));
+            assert!(prism
+                .vertices
+                .iter()
+                .skip(4)
+                .all(|&[_, _, height]| height == -0.5));
+        }
+        assert_eq!(collision_body(&[rectangle(16., 4.)], &[]).vertices.len(), 5);
     }
 
     #[test]

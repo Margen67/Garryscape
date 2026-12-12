@@ -9,10 +9,25 @@ cvars.AddChangeCallback("garryscape_skybox", validateSkybox, "Garryscape.SkyboxM
 validateSkybox();
 if game.GetMap():lower() ~= "garryscape" then return; end
 
-local minimum = Vector(-16352, -16352, -14050);
-local maximum = Vector(16352, 16352, 16352);
 local hookId = "Garryscape.Skybox";
+local floorOrigin = Vector(0, 0, -14050);
+local floorSize = 32704;
+-- Linear RGB equivalent of the tan floor color for the painted sky shader.
+local paintedTan = Vector(0.57758, 0.43415, 0.23074);
+
+---@param ent Entity
+local function paintSky(ent)
+    if ent:GetClass() ~= "env_skypaint" then return; end
+    local tint = skybox:GetString() == "tan" and paintedTan or vector_origin;
+    -- The client-side SkyPaint material proxy reads TopColor and BottomColor from these slots.
+    ent:SetDTVector(0, tint);
+    ent:SetDTVector(1, tint);
+end
+
 local function update()
+    for _, ent in ipairs(ents.FindByClass("env_skypaint")) do
+        paintSky(ent);
+    end
     local color = colors[skybox:GetString()];
     if not color then
         hook.Remove("PostDrawOpaqueRenderables", hookId);
@@ -21,10 +36,10 @@ local function update()
     hook.Add("PostDrawOpaqueRenderables", hookId, function(depth, drawingSkybox, drawing3DSkybox)
         if depth or (drawingSkybox and drawing3DSkybox) then return; end
         render.SetColorMaterial();
-        render.CullMode(MATERIAL_CULLMODE_CW);
-        render.DrawBox(vector_origin, angle_zero, minimum, maximum, color);
-        render.CullMode(MATERIAL_CULLMODE_CCW);
+        render.DrawQuadEasy(floorOrigin, vector_up, floorSize, floorSize, color, 0);
     end);
 end
 cvars.AddChangeCallback("garryscape_skybox", update, hookId);
+hook.Add("InitPostEntity", hookId, update);
+hook.Add("NetworkEntityCreated", hookId, paintSky);
 update();
