@@ -83,8 +83,6 @@ pub(super) const MATERIAL_LIMIT: usize = 64;
 
 /// Conservative `StudioMDL` body count budget for a render batch.
 const BATCH_BODIES: usize = 20;
-/// Conservative `StudioMDL` triangle budget across all bodies of a render batch.
-const BATCH_TRIANGLES: usize = 160_000;
 
 /// Match the transformed render mesh, using the compiled model's Source yaw.
 #[allow(
@@ -332,7 +330,10 @@ impl Batch {
         reason = "face material indices are assigned by this batch and both chunk sizes are positive"
     )]
     pub(super) fn render_partitions(self, cap: NonZeroUsize) -> Vec<Self> {
-        let triangle_budget = BATCH_TRIANGLES.min(cap.get().saturating_mul(BATCH_BODIES));
+        let triangle_budget = cap
+            .get()
+            .min(dmx::MAX_UNWELDED_TRIANGLES)
+            .saturating_mul(BATCH_BODIES);
         let mut material_totals = BTreeMap::<usize, usize>::new();
         let mut batches = BTreeMap::<(usize, usize), Self>::new();
         for mut face in self.faces {
@@ -423,7 +424,7 @@ impl Batch {
             qc.push_str("$mostlyopaque\n");
         }
         qc.push_str("$staticprop\n");
-        for (index, faces) in self.faces.chunks(cap.get()).enumerate() {
+        for (index, faces) in dmx::render_bodies(&self.faces, cap).enumerate() {
             let mut part = faces.to_vec();
             for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
                 let [east, north, height] = vertex.pos;

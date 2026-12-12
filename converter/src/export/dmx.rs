@@ -17,7 +17,7 @@ use core::{
     num::NonZeroUsize,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     hash::DefaultHasher,
     path::Path,
@@ -26,6 +26,8 @@ use std::{
 pub(crate) const MIN_TRIANGLES: usize = 2400;
 /// Highest allowed and default triangle count per DMX body.
 pub(crate) const MAX_TRIANGLES: NonZeroUsize = NonZeroUsize::new(10316).unwrap();
+/// Safe body size when every corner has different vertex attributes.
+pub(super) const MAX_UNWELDED_TRIANGLES: usize = 7000;
 /// Keyvalues2 model-format DMX text builder.
 struct Dmx {
     /// Accumulated DMX document.
@@ -108,9 +110,55 @@ impl Dmx {
         self.text.push_str("]\n");
     }
 }
-/// Serialize native triangles as a root-bound DMX mesh body.
+/// Index identical terrain corners before handing the body to `StudioMDL`.
 pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
-    named_body(triangles, number, &[], false)
+    named_body(triangles, number, &[], true)
+}
+
+/// The attributes that must agree to share a DMX vertex.
+#[rustc_unchecked_type_alias]
+type VertexKey = (usize, [u32; 3], [u32; 3], [u32; 2]);
+
+/// Make the same vertex key during partitioning and serialization.
+fn vertex_key(material: usize, vertex: Vertex) -> VertexKey {
+    (
+        material,
+        vertex.pos.map(f32::to_bits),
+        vertex.normal.map(f32::to_bits),
+        vertex.uv.map(f32::to_bits),
+    )
+}
+
+/// Keep static render bodies within both the requested triangle limit and
+/// the vertex count verified to import reliably in `StudioMDL`.
+pub(super) fn render_bodies(
+    mut remaining: &[Triangle],
+    max_triangles: NonZeroUsize,
+) -> impl Iterator<Item = &[Triangle]> {
+    const MAX_VERTICES: usize = MAX_UNWELDED_TRIANGLES * 3;
+    iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let mut count = remaining.len().min(max_triangles.get());
+        if count > MAX_UNWELDED_TRIANGLES {
+            let mut vertices = HashSet::with_capacity(MAX_VERTICES);
+            for (index, triangle) in remaining.iter().take(count).enumerate() {
+                vertices.extend(
+                    triangle
+                        .vertices
+                        .map(|vertex| vertex_key(triangle.material, vertex)),
+                );
+                if vertices.len() > MAX_VERTICES {
+                    count = index;
+                    break;
+                }
+            }
+        }
+        let (body, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some(body)
+    })
 }
 
 /// Write a DMX body with explicit material names.
@@ -126,12 +174,7 @@ pub(super) fn named_body(
     for triangle in triangles {
         let indices = triangle.vertices.map(|vertex| {
             if weld {
-                let key = (
-                    triangle.material,
-                    vertex.pos.map(f32::to_bits),
-                    vertex.normal.map(f32::to_bits),
-                    vertex.uv.map(f32::to_bits),
-                );
+                let key = vertex_key(triangle.material, vertex);
                 *vertex_indices.entry(key).or_insert_with(|| {
                     let index = vertices.len();
                     vertices.push(vertex);
@@ -1337,7 +1380,7 @@ pub(super) fn write_scenery(
         write_scenery_animation(source, &mut qc, &motion, names, max_triangles)?;
     } else {
         qc.push_str("$staticprop\n");
-        for (index, chunk) in triangles.chunks(max_triangles.get()).enumerate() {
+        for (index, chunk) in render_bodies(triangles, max_triangles).enumerate() {
             fs::write(
                 source.join(format!("reference_{index}.dmx")),
                 named_body(chunk, index, names, true),
@@ -1571,14 +1614,14 @@ pub(super) fn write(
                 triangle
             }),
     );
-    let bodies = triangles.chunks(max_triangles.get());
-    let body_count = bodies.len();
-    for (i, chunk) in bodies.enumerate() {
+    let mut body_count = 0;
+    for (i, chunk) in render_bodies(triangles, max_triangles).enumerate() {
         fs::write(source.join(format!("reference_{i}.dmx")), body(chunk, i))?;
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
+        body_count = i.saturating_add(1);
     }
     qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");
-    for (index, chunk) in underside.chunks(max_triangles.get()).enumerate() {
+    for (index, chunk) in render_bodies(&underside, max_triangles).enumerate() {
         let body_index = body_count.saturating_add(index);
         fs::write(
             source.join(format!("underside_{index}.dmx")),
