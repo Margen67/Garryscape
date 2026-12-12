@@ -30,6 +30,7 @@ mod region;
 mod scenery;
 mod terrain;
 mod textures;
+mod world_data;
 mod xtea;
 
 use anyhow::{bail, ensure, Context as _, Result};
@@ -41,7 +42,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 /// Command-line usage and supported options.
-const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--scale 0.68] [--name 2009scape] [--max-triangles 10316] [--distance 0]\n      [--terrain-only] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\n--terrain-only skips scenery and Waterleveler volumes. An empty --name uses the revision number (530).";
+const HELP:&str="Garryscape offline converter\n\n  garryscape-convert regions <x> <y> [--cache PATH] [--output PATH] [--xtea-keys PATH]\n      [--world-config PATH] [--scale 0.68] [--name 2009scape] [--max-triangles 10316]\n      [--distance 0] [--terrain-only] [--skip-collision] [--rebuild]\n  garryscape-convert inspect-cache <native-cache-directory>\n\n--terrain-only skips scenery and Waterleveler volumes. An empty --name uses the revision number (530).";
 #[allow(
     clippy::print_stderr,
     reason = "the CLI reports errors and decoding progress to stderr"
@@ -134,6 +135,7 @@ fn run() -> Result<()> {
     let mut cache_path = profile.map(|p| PathBuf::from(p).join("2009scape/cache/runescape"));
     let mut output = PathBuf::from("output");
     let mut xtea_keys: Option<PathBuf> = None;
+    let mut world_config: Option<PathBuf> = None;
     let mut scale = 0.68_f32;
     let mut max_triangles = export::dmx::MAX_TRIANGLES;
     let mut name = "2009scape".to_owned();
@@ -165,6 +167,7 @@ fn run() -> Result<()> {
             "--cache" => cache_path = Some(value.into()),
             "--output" => output = value.into(),
             "--xtea-keys" => xtea_keys = Some(value.into()),
+            "--world-config" => world_config = Some(value.into()),
             "--scale" => scale = parse_scale(&value)?,
             "--name" => name = value,
             "--preview-model" => preview_model = Some(value),
@@ -208,6 +211,15 @@ fn run() -> Result<()> {
     );
     let namespace_root = output.join(&name);
     let model_fingerprint = fingerprint(&cache_path, scale, max_triangles, &name, skip_collision)?;
+    let server_data = if terrain_only {
+        world_data::WorldData::default()
+    } else {
+        world_config
+            .as_deref()
+            .map(world_data::WorldData::load)
+            .transpose()?
+            .unwrap_or_default()
+    };
     let conversion = Conversion {
         cache_path: &cache_path,
         xtea_keys: xtea_keys.as_deref(),
@@ -220,6 +232,7 @@ fn run() -> Result<()> {
         rebuild,
         preview_model: preview_model.as_deref(),
         model_fingerprint,
+        server_data: &server_data,
     };
     let mut regions = Vec::new();
     for region in preview_regions(x, y, distance, scale)? {
@@ -245,7 +258,7 @@ fn run() -> Result<()> {
         fs::create_dir_all(&build)?;
         if regions
             .first()
-            .is_some_and(|region| region.coordinates != (x, y))
+            .is_none_or(|region| region.coordinates != (x, y))
         {
             export::write_empty_preview_anchor(&build, &name, &id)?;
         }
@@ -324,6 +337,8 @@ struct Conversion<'paths> {
     preview_model: Option<&'paths str>,
     /// Inputs shared by reusable scenery and region outputs.
     model_fingerprint: u32,
+    /// Optional installed 2009Scape music zones and spawn locations.
+    server_data: &'paths world_data::WorldData,
 }
 
 /// Convert a single region with its own source and cache marker.
@@ -352,6 +367,7 @@ fn convert_region(
         rebuild,
         preview_model,
         model_fingerprint,
+        server_data,
     } = *conversion;
     cache.verified.clear();
     let scenery_data = if terrain_only {
@@ -383,6 +399,7 @@ fn convert_region(
     fs::create_dir_all(&build)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
     region_hash.update(&[x, y, u8::from(terrain_only)]);
+    region_hash.update(server_data.checksum().to_string().as_bytes());
     if let Some(selection) = preview_model {
         region_hash.update(selection.as_bytes());
     }
@@ -411,9 +428,9 @@ fn convert_region(
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(cache, i32::from(x), i32::from(y))?;
     let baked = region::build(cache, &world, scale)?;
-    let scenery = if let Some(landscape) = scenery_data {
-        let placements = scenery::load(cache, &world, scale, landscape)?;
-        export::scenery::write(
+    let (scenery, ambience) = if let Some(landscape) = scenery_data {
+        let scene = scenery::load(cache, &world, scale, landscape)?;
+        let scenery = export::scenery::write(
             cache,
             namespace_root,
             name,
@@ -424,11 +441,13 @@ fn convert_region(
             max_triangles,
             skip_collision,
             preview_model,
-            placements,
-        )?
+            scene.placements,
+        )?;
+        (scenery, scene.ambience)
     } else {
-        export::scenery::Export::default()
+        (export::scenery::Export::default(), Vec::new())
     };
+    let preview = server_data.region(&world, scale, ambience);
     export::write(
         &baked,
         namespace_root,
@@ -437,6 +456,7 @@ fn convert_region(
         max_triangles,
         &shared_images,
         &scenery,
+        &preview,
         skip_collision,
         terrain_only,
     )?;

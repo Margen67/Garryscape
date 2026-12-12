@@ -129,6 +129,9 @@ pub(crate) struct Surface {
     pub texture: i32,
     /// Whether this surface uses the water shader.
     pub water: bool,
+    /// Waterleveler contents type for a liquid surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liquid: Option<&'static str>,
     /// Native water distance tint, when applicable.
     #[serde(rename = "waterColor", skip_serializing_if = "Option::is_none")]
     pub water_color: Option<[f32; 3]>,
@@ -202,6 +205,8 @@ pub(crate) struct RegionMesh {
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
 pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<RegionMesh> {
+    let overrides: BTreeMap<i32, String> =
+        serde_json::from_str(include_str!("../../overrides/2009scape/textures.json"))?;
     let under = cache
         .group(2, 1)?
         .into_iter()
@@ -299,7 +304,17 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         continue;
                     }
                     let texture = textures.images.get(&floor.texture);
-                    let water = texture.is_some_and(|t| t.effect == 4) && !uw;
+                    let liquid = if uw {
+                        None
+                    } else {
+                        match overrides.get(&floor.texture).map(String::as_str) {
+                            Some("slime") => Some("slime"),
+                            Some("water") => Some("water"),
+                            _ if texture.is_some_and(|t| t.effect == 4) => Some("water"),
+                            _ => None,
+                        }
+                    };
+                    let water = liquid.is_some();
                     let mut tint = floor.tint(texture);
                     if water {
                         tint[3] = 0.55;
@@ -308,6 +323,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                         tint,
                         texture: floor.texture,
                         water,
+                        liquid,
                         water_color: water.then(|| {
                             [16_i32, 8_i32, 0_i32]
                                 .map(|shift| ((floor.water_color >> shift) & 255) as f32 / 255.)

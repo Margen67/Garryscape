@@ -1022,7 +1022,7 @@ pub(crate) fn write(
     let model_surfaces = model_collision()?;
     let default_collision = ModelCollision::default();
     let texture_surfaces: BTreeMap<u16, String> =
-        serde_json::from_str(include_str!("../../../collision/2009scape/textures.json"))?;
+        serde_json::from_str(include_str!("../../../overrides/2009scape/textures.json"))?;
     let cache_key = format!("{fingerprint:08x}");
     let images = root.join("materials/garryscape").join(namespace);
     fs::create_dir_all(&images)?;

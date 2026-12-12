@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 53;
+pub(crate) const OUTPUT_SCHEMA: u64 = 54;
 
 /// Publish a complete image so previews never read a partially written shared texture.
 fn publish_texture_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -135,6 +135,7 @@ pub(crate) fn write(
     max_triangles: NonZeroUsize,
     shared_images: &Path,
     scenery: &scenery::Export,
+    world: &crate::world_data::RegionPreview,
     skip_collision: bool,
     terrain_only: bool,
 ) -> Result<()> {
@@ -200,8 +201,9 @@ pub(crate) fn write(
             "underwaterTriangles":baked.underwater_triangles,
             "nativeSurfaceTriangles":baked.triangles.iter().filter(|t|!t.underwater).count(),
             "waterTriangles":baked.triangles.iter().filter(|t|t.water).count(),
-            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,"terrainOnly":terrain_only,
+            "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,"terrainOnly":terrain_only,"regionSize":4096. * baked.scale,
             "scenery":scenery,
+            "world":world,
             "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,
     )?;
@@ -364,12 +366,13 @@ fn write_native_materials(
         if let Some([fog_red, fog_green, fog_blue]) = surface.water_color {
             let uv_scale = surface.scale / 1024.;
             let distance_scale = 2. / baked.scale;
+            let ripple = u8::from(surface.liquid == Some("water"));
             fs::write(
                 materials.join(format!("{index}.vmt")),
                 format_vmt(&format!(
                     r#""screenspace_general_8tex"
 {{
-"$basetexture" "garryscape/{namespace}/_water_noise"
+"$basetexture" "garryscape/{namespace}/{texture}"
 "$vertexshader" "garryscape_water_vs30"
 "$pixshader" "garryscape_water_ps30"
 "$vertextransform" "1"
@@ -380,6 +383,7 @@ fn write_native_materials(
 "$depthtest" "1"
 "$cull" "1"
 "$texture1" "_rt_ResolvedFullFrameDepth"
+"$texture2" "garryscape/{namespace}/_water_noise"
 "$linearread_texture1" "1"
 "$linearread_basetexture" "1"
 "$linearwrite" "1"
@@ -388,6 +392,10 @@ fn write_native_materials(
 "$c0_z" "{fog_blue}"
 "$c0_w" "{uv_scale}"
 "$c1_y" "{distance_scale}"
+"$c1_z" "{ripple}"
+"$c2_x" "{red}"
+"$c2_y" "{green}"
+"$c2_z" "{blue}"
 "Proxies"
 {{
     "LinearRamp"

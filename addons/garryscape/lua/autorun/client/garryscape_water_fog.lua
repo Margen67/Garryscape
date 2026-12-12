@@ -12,13 +12,15 @@ if not manifest then return; end
 ---@field neighbors? GarryscapePreviewNeighbor[]
 ---@field namespace string
 ---@field region string
+---@field terrainOnly? boolean
+---@field regionSize? number
 ---@field materials {water: boolean}[]
 ---@field models {model: string, surfaceProp: string}[]
 local region = util.JSONToTable(manifest, true) --[[@as GarryscapeWaterFogConfig?]];
 if not region then return; end
 
 local hookId = "Garryscape.WaterFog";
----@type {center: Vector, half: Vector}[]
+---@type {center: Vector, half: Vector, origin: Vector}[]
 local viewBounds = {};
 
 ---@param offset Vector
@@ -41,12 +43,20 @@ local function waterInView()
     local vertical = horizontal / view.aspect;
     local right, up = view.angles:Right(), view.angles:Up();
     local width, height = forward * horizontal, forward * vertical;
+    local shift, limit = vector_origin, math.huge;
+    if region.terrainOnly and region.regionSize then
+        local radius = GetConVar("garryscape_terrain_draw_distance");
+        shift = GetGlobalVector("GarryscapeTerrainOffset");
+        limit = (radius and radius:GetInt() or 5) * region.regionSize + 1;
+    end
     for _, bounds in ipairs(viewBounds) do
-        local offset = bounds.center - view.origin;
-        local half = bounds.half;
-        if not (outsidePlane(offset, forward, half) or outsidePlane(offset, width + right, half)
-            or outsidePlane(offset, width - right, half) or outsidePlane(offset, height + up, half)
-            or outsidePlane(offset, height - up, half)) then return true; end
+        if math.abs(bounds.origin.x + shift.x) <= limit and math.abs(bounds.origin.y + shift.y) <= limit then
+            local offset = bounds.center + shift - view.origin;
+            local half = bounds.half;
+            if not (outsidePlane(offset, forward, half) or outsidePlane(offset, width + right, half)
+                or outsidePlane(offset, width - right, half) or outsidePlane(offset, height + up, half)
+                or outsidePlane(offset, height - up, half)) then return true; end
+        end
     end
     return false;
 end
@@ -66,10 +76,11 @@ local function addRegion(config, east, north)
     local low, high = bounds[1], bounds[2];
     viewBounds[#viewBounds + 1] = {
         center = Vector(east + (low[1] + high[1]) / 2, north + (low[2] + high[2]) / 2, (low[3] + high[3]) / 2 - 12000),
-        half = Vector((high[1] - low[1]) / 2, (high[2] - low[2]) / 2, (high[3] - low[3]) / 2)
+        half = Vector((high[1] - low[1]) / 2, (high[2] - low[2]) / 2, (high[3] - low[3]) / 2),
+        origin = Vector(east, north, 0)
     };
     for _, entry in ipairs(config.models) do
-        if entry.surfaceProp == "water" then waterModels[entry.model] = true; end
+        if entry.surfaceProp == "water" or entry.surfaceProp == "slime" then waterModels[entry.model] = true; end
     end
     local directory = "models/garryscape/" .. config.namespace .. "/regions/" .. config.region .. "/";
     for index, surface in ipairs(config.materials) do

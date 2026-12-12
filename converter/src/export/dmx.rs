@@ -1594,10 +1594,11 @@ pub(super) fn write(
     skip_collision: bool,
 ) -> Result<super::collision::CollisionCounts> {
     let mut qc=format!("$modelname \"garryscape/{region_path}/{surface_prop}.mdl\"\n$cdmaterials \"models/garryscape/{region_path}/\"\n$staticprop\n");
-    if !skip_collision {
+    let liquid = super::collision::is_liquid(surface_prop);
+    if !skip_collision && !liquid {
         writeln!(qc, "$surfaceprop {surface_prop}")?;
     }
-    if surface_prop == "water" {
+    if liquid {
         qc.push_str("$mostlyopaque\n");
     }
     let mut underside = Vec::new();
@@ -1630,7 +1631,7 @@ pub(super) fn write(
         writeln!(qc, "$body underside_{index} \"underside_{index}.dmx\"")?;
     }
     let mut counts = super::collision::CollisionCounts::default();
-    if surface_prop != "water" && !skip_collision {
+    if !liquid && !skip_collision {
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
             .iter()
             .cloned()

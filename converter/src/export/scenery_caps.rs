@@ -423,7 +423,7 @@ pub(super) fn stitch(
             };
             let other_delta = other_limit - other;
             let run = direction.dot(other_delta);
-            if run >= -0.995 * other_delta.length() {
+            if run >= -0.985 * other_delta.length() {
                 continue;
             }
             let end = direction.dot(other - start);
@@ -634,8 +634,10 @@ fn cap_base_corners(triangles: &mut Vec<Triangle>, width: f32, palette: impl Fn(
         }
         let [start_x, start_y, height] = first.vertex.pos;
         let [end_x, end_y, _] = end.vertex.pos;
-        let on_x = |value: f32| (value - low.x).abs().min((value - high.x).abs()) <= 0.01;
-        let on_y = |value: f32| (value - low.y).abs().min((value - high.y).abs()) <= 0.01;
+        // Trim can protrude slightly beyond the base of a modular wall.
+        let side_tolerance = (width * 0.1).clamp(0.01, 1.);
+        let on_x = |value: f32| (value - low.x).abs().min((value - high.x).abs()) <= side_tolerance;
+        let on_y = |value: f32| (value - low.y).abs().min((value - high.y).abs()) <= side_tolerance;
         let candidate_corner = [
             (on_x(start_x) && on_y(end_y), [start_x, end_y, height]),
             (on_y(start_y) && on_x(end_x), [end_x, start_y, height]),
@@ -1031,6 +1033,7 @@ fn perimeter_material(
 
 /// Back sloped sheets whose underside is open, keeping their original footprint and UVs.
 #[allow(
+    clippy::arithmetic_side_effects,
     clippy::float_arithmetic,
     clippy::indexing_slicing,
     clippy::suboptimal_flops,
@@ -1051,7 +1054,10 @@ fn back_exposed_slopes(
         .iter()
         .flat_map(|face| {
             let [first, second, third] = face.vertices.map(|vertex| vertex.pos);
-            if face.vertices[0].normal[2] <= 0.017_452_4
+            let origin = glam::Vec3::from_array(first);
+            let normal = (glam::Vec3::from_array(second) - origin)
+                .cross(glam::Vec3::from_array(third) - origin);
+            if normal.z <= normal.length() * 0.017_452_4
                 || (matches!(
                     mode,
                     VisualCaps::AboveBase | VisualCaps::NonverticalAboveBase

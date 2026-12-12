@@ -241,11 +241,15 @@ def validate(root: str | Path) -> None:
     max_triangles = manifest.get("maxTriangles", 2400)
     model_root = f"models/garryscape/{namespace}/regions/{region}"
     mapping = json.loads(
-        (Path(__file__).resolve().parents[1] / "collision/2009scape/textures.json").read_text()
+        (Path(__file__).resolve().parents[1] / "overrides/2009scape/textures.json").read_text()
     )
-    assert {entry["surfaceProp"] for entry in manifest["models"]} == {
-        mapping.get(str(surface["texture"]), "concrete") for surface in manifest["materials"]
-    }
+    liquids = {"water", "slime"}
+    expected = set()
+    for index in manifest["materialIds"]:
+        surface = manifest["materials"][index]
+        prop = mapping.get(str(surface["texture"]), "concrete")
+        expected.add(surface.get("liquid", "concrete" if prop in liquids else prop))
+    assert {entry["surfaceProp"] for entry in manifest["models"]} == expected
     compiled = (root / "compiled.json").is_file() and (root / "compiled.json").read_bytes() == (
         root / "complete.json"
     ).read_bytes()
@@ -274,7 +278,7 @@ def validate(root: str | Path) -> None:
             assert not ids.intersection(group), "DMX bodies share UUIDs within a model"
             ids.update(group)
         qc = (source / "model.qc").read_text()
-        assert (f"$surfaceprop {prop}\n" in qc) != skip_collision
+        assert (f"$surfaceprop {prop}\n" in qc) == (not skip_collision and prop not in liquids)
         underside_paths = sorted(source.glob("underside_*.dmx"))
         for underside_path in underside_paths:
             group, _, faces = parse_dmx(underside_path, max_triangles)
@@ -284,13 +288,13 @@ def validate(root: str | Path) -> None:
         assert len(re.findall(r"^\$body ", qc, re.MULTILINE)) == len(paths) + len(underside_paths)
         mdl = namespace_root / model["model"]
         physics = mdl.with_suffix(".phy")
-        if skip_collision or prop == "water":
+        if skip_collision or prop in liquids:
             assert model["solid"] is False
             assert "$collisionmodel" not in qc
             assert not (source / "collision.dmx").exists()
             if compiled:
                 assert not physics.exists()
-        if prop == "water":
+        if prop in liquids:
             if water_volumes:
                 for volume in water_volumes:
                     top = volume["surface"]
@@ -299,6 +303,7 @@ def validate(root: str | Path) -> None:
                     assert len({point[2] for point in top}) == 1
                     assert bottom == math.floor(bottom)
                     assert bottom < top[0][2]
+                    assert volume["liquid"] in expected & liquids
                 if region == "48_48":
                     assert len(water_volumes) == 2
             mins, maxs = manifest["waterBounds"]
@@ -307,8 +312,8 @@ def validate(root: str | Path) -> None:
             if compiled:
                 positions = compiled_positions(mdl.with_suffix(".vvd"))
                 axes = list(zip(*positions, strict=True))
-                assert all(round(mins[axis], 2) == min(axes[axis]) for axis in range(2))
-                assert all(round(maxs[axis], 2) == max(axes[axis]) for axis in range(3))
+                assert all(round(mins[axis], 2) <= min(axes[axis]) for axis in range(3))
+                assert all(round(maxs[axis], 2) >= max(axes[axis]) for axis in range(3))
         elif not skip_collision:
             assert model["solid"] is True
             assert '$collisionmodel "collision.dmx"' in qc
@@ -389,7 +394,9 @@ def validate(root: str | Path) -> None:
         vmt = (materials / f"{index}.vmt").read_text()
         if surface["water"]:
             assert vmt.startswith('"screenspace_general_8tex"\n')
-            assert f'"$basetexture" "garryscape/{namespace}/_water_noise"' in vmt
+            base = f'"$basetexture" "garryscape/{namespace}/{surface["texture"]}"'
+            assert base in vmt
+            assert f'"$texture2" "garryscape/{namespace}/_water_noise"' in vmt
             assert '"$alphablend" "1"' in vmt
             assert '"$alpha_blend" "1"' in vmt
             assert '"$depthtest" "1"' in vmt
@@ -398,6 +405,7 @@ def validate(root: str | Path) -> None:
             stock_vmt = (materials / f"{index}_stock.vmt").read_text()
             assert stock_vmt.startswith('"VertexLitGeneric"\n')
             assert '"$translucent" "1"' in stock_vmt
+            assert base in stock_vmt
             volume = (textures / "_water_noise.vtf").read_bytes()
             assert struct.unpack_from("<HH", volume, 16) == (64, 64)
             assert struct.unpack_from("<H", volume, 63) == (64,)
@@ -407,6 +415,8 @@ def validate(root: str | Path) -> None:
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
+        if prop in liquids:
+            prop = "concrete"
         if skip_collision or surface["water"]:
             assert '"$surfaceprop"' not in vmt
         else:
@@ -429,7 +439,7 @@ def validate(root: str | Path) -> None:
         assert all(not value for value in scenery.values())
     scenery_models = {model["model"]: model for model in scenery["models"]}
     collision_models = json.loads(
-        (Path(__file__).resolve().parents[1] / "collision/2009scape/models.json").read_text()
+        (Path(__file__).resolve().parents[1] / "overrides/2009scape/models.json").read_text()
     )
     assert len(scenery_models) == len(scenery["models"])
     if manifest["schema"] >= 53:

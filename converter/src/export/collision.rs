@@ -33,17 +33,23 @@ impl TerrainModel {
 #[allow(clippy::print_stderr, reason = "report missing cache texture mappings")]
 pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
     let mapping: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../../collision/2009scape/textures.json"))?;
+        serde_json::from_str(include_str!("../../../overrides/2009scape/textures.json"))?;
     let mut missing = BTreeSet::new();
     let mut props = Vec::with_capacity(baked.materials.len());
     for surface in &baked.materials {
-        let prop = if let Some(prop) = mapping.get(&surface.texture) {
+        let prop = if let Some(liquid) = surface.liquid {
+            liquid
+        } else if let Some(prop) = mapping.get(&surface.texture) {
             ensure!(
                 !prop.is_empty() && prop.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_'),
                 "Invalid surface property {prop:?} for texture {}",
                 surface.texture
             );
-            prop.as_str()
+            if is_liquid(prop) {
+                "concrete"
+            } else {
+                prop.as_str()
+            }
         } else {
             if missing.insert(surface.texture) {
                 eprintln!(
@@ -86,6 +92,11 @@ impl CollisionCounts {
 #[derive(Serialize)]
 pub(super) struct WaterBounds([[f32; 3]; 2]);
 
+/// Source surface properties that represent a Waterleveler volume.
+pub(super) fn is_liquid(prop: &str) -> bool {
+    matches!(prop, "water" | "slime")
+}
+
 /// Write model and collision assets grouped by surface property.
 #[allow(
     clippy::print_stderr,
@@ -107,7 +118,8 @@ pub(super) fn write_models(
         groups.entry(prop).or_default().push(triangle.clone());
     }
     let mut models = Vec::new();
-    let mut water = None;
+    let water_triangles: Vec<_> = baked.triangles.iter().filter(|face| face.water).collect();
+    let water = (!water_triangles.is_empty()).then(|| water_bounds(water_triangles, baked));
     let mut counts = CollisionCounts::default();
     for (prop, triangles) in groups {
         let model = format!("garryscape/{region_path}/{prop}");
@@ -123,10 +135,7 @@ pub(super) fn write_models(
         )?;
         counts.vertices = counts.vertices.saturating_add(collision.vertices);
         counts.triangles = counts.triangles.saturating_add(collision.triangles);
-        let solid = prop != "water" && !skip_collision;
-        if prop == "water" {
-            water = Some(water_bounds(&triangles, baked));
-        }
+        let solid = !is_liquid(prop) && !skip_collision;
         models.push(TerrainModel {
             model: format!("models/{model}.mdl"),
             surface_prop: prop.to_owned(),
@@ -151,10 +160,10 @@ pub(crate) fn compiled_position([x, y, z]: [f32; 3]) -> [f32; 3] {
 
 /// Enclose the water triangles above the underwater terrain.
 #[allow(clippy::float_arithmetic, reason = "bounds are in Source units")]
-fn water_bounds(triangles: &[Triangle], baked: &RegionMesh) -> WaterBounds {
+fn water_bounds(triangles: Vec<&Triangle>, baked: &RegionMesh) -> WaterBounds {
     let mut mins = [f32::INFINITY; 3];
     let mut maxs = [f32::NEG_INFINITY; 3];
-    for vertex in triangles.iter().flat_map(|triangle| triangle.vertices) {
+    for vertex in triangles.into_iter().flat_map(|triangle| triangle.vertices) {
         for ((min, max), coord) in mins
             .iter_mut()
             .zip(&mut maxs)

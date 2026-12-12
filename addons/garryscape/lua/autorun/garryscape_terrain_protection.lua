@@ -14,11 +14,11 @@ local sceneryDrawDistance;
 local labelDistanceMinimum, labelDistanceMaximum = 64, 4096;
 local sceneryDistanceMaximum = 32768;
 local surfaceOptions = {"all", "none", "concrete", "dirt", "glass", "grass", "gravel",
-    "sand", "solidmetal", "tile", "water", "wood"};
+    "sand", "slime", "snow", "solidmetal", "tile", "water", "wood"};
 if CLIENT then
     terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false, "", 0, 1);
     sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false, "", 0, 1);
-    sceneryDrawDistance = CreateClientConVar("garryscape_scenery_draw_distance", "0", true, false,
+    sceneryDrawDistance = CreateClientConVar("garryscape_scenery_draw_distance", "2000", true, false,
         "Maximum scenery draw distance in Source units. Zero is unlimited.", 0, sceneryDistanceMaximum);
     modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false, "", 0, 1);
     modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "100", true, false, "",
@@ -37,25 +37,43 @@ if CLIENT then
     hook.Add("PopulateToolMenu", "Garryscape.Settings", function()
         ---@diagnostic disable-next-line: deprecated
         spawnmenu.AddToolMenuOption("Utilities", "Garryscape", "GarryscapeSettings", "Settings", "", "", function(panel)
+            local sky = panel:ComboBox("Skybox", "garryscape_skybox");
+            sky:SetSortItems(false);
+            sky:AddChoice("HD tan", "tan");
+            sky:AddChoice("Black", "black");
+            sky:AddChoice("Disabled", "disabled");
+
             panel:CheckBox("Terrain glowing", "garryscape_glow_terrain");
-            panel:CheckBox("Object glowing", "garryscape_glow_models");
+            local objectGlow = panel:CheckBox("Object glowing", "garryscape_glow_models");
+            objectGlow:GetParent():DockPadding(10, 2, 10, 0);
             panel:NumSlider("Scenery draw distance (0 = unlimited)", "garryscape_scenery_draw_distance",
                 0, sceneryDistanceMaximum, 0);
+            local terrainDistance = GetConVar("garryscape_terrain_draw_distance");
+            local radius = panel:NumSlider("Terrain draw distance (regions)", nil, 0, 5, 0);
+            radius:SetDefaultValue(5);
+            radius:SetValue(terrainDistance and terrainDistance:GetInt() or 5);
+            radius:SetEnabled(terrainDistance ~= nil);
+            radius.OnValueChanged = function(_, value)
+                local rounded = math.Round(value);
+                if terrainDistance and rounded ~= terrainDistance:GetInt() then
+                    RunConsoleCommand("garryscape_set_terrain_draw_distance", tostring(rounded));
+                end
+            end;
             panel:CheckBox("Show model IDs", "garryscape_model_ids");
             panel:NumSlider("Model ID draw distance", "garryscape_model_id_distance",
                 labelDistanceMinimum, labelDistanceMaximum, 0);
             local surfaces = panel:ComboBox("Model ID surface property", "garryscape_model_id_surface");
+            surfaces:GetParent():DockPadding(10, 2, 10, 0);
             local selected = modelLabelSurface and modelLabelSurface:GetString() or "all";
             for _, name in ipairs(surfaceOptions) do
                 local label = name == "all" and "All" or (name == "none" and "None" or name);
                 surfaces:AddChoice(label, name, selected == name);
             end
             panel:CheckBox("Custom water shader", "garryscape_water_shader");
-            panel:CheckBox("Water fog", "garryscape_water_fog");
-            local sky = panel:ComboBox("Skybox", "garryscape_skybox");
-            sky:AddChoice("HD tan", "tan");
-            sky:AddChoice("Black", "black");
-            sky:AddChoice("Disabled", "disabled");
+            local waterFog = panel:CheckBox("Water fog", "garryscape_water_fog");
+            waterFog:GetParent():DockPadding(10, 2, 10, 0);
+            panel:NumSlider("Ambient volume", "garryscape_ambient_volume", 0, 1, 2);
+            panel:NumSlider("Music volume", "garryscape_music_volume", 0, 1, 2);
         end);
     end);
 end
@@ -120,7 +138,20 @@ if CLIENT then
         end
     end
 
-    local function updateSceneryVisibility()
+    ---@param ent Entity
+    ---@param eye Vector
+    ---@param cutoff number
+    local function sceneryOutOfRange(ent, eye, cutoff)
+        -- Batched models can be offset well away from their region origin.
+        local mins, maxs = ent:GetRenderBounds();
+        local view = ent:WorldToLocal(eye);
+        local dx = view.x - math.Clamp(view.x, mins.x, maxs.x);
+        local dy = view.y - math.Clamp(view.y, mins.y, maxs.y);
+        local dz = view.z - math.Clamp(view.z, mins.z, maxs.z);
+        return dx * dx + dy * dy + dz * dz > cutoff;
+    end
+
+    local function updateVisibility()
         if not IsValid(LocalPlayer()) then return; end
         if GetGlobalBool("GarryscapeModelPreview") then
             restoreScenery();
@@ -131,19 +162,28 @@ if CLIENT then
         local restoreRange = range - math.min(32, range * 0.05);
         local restoreRangeSquared = restoreRange * restoreRange;
         local eye = MainEyePos();
+        local regionSize = GetGlobalFloat("GarryscapeStaticRegionSize", 0);
+        local terrainRadius = GetConVar("garryscape_terrain_draw_distance");
+        local radius = terrainRadius and terrainRadius:GetInt() or 5;
+        local viewRegion = vector_origin;
+        if regionSize > 0 then
+            viewRegion = Vector(
+                math.floor(eye.x / regionSize + 0.5), math.floor(eye.y / regionSize + 0.5), 0);
+        end
         for _, ent in ents.Iterator() do
-            if ent:GetNW2Bool("GarryscapeScenery") and not ent:IsDormant()
-                and ent:GetRenderMode() ~= RENDERMODE_NONE then
+            local scenery = range > 0 and ent:GetNW2Bool("GarryscapeScenery");
+            local terrain = regionSize > 0 and ent:GetNW2Bool("GarryscapeTerrain");
+            local state = hiddenScenery[ent];
+            if state or ((scenery or terrain) and not ent:IsDormant() and ent:GetRenderMode() ~= RENDERMODE_NONE) then
                 ---@cast ent GarryscapeSceneryEntity
-                -- Batched models can be offset well away from their region origin.
-                local mins, maxs = ent:GetRenderBounds();
-                local view = ent:WorldToLocal(eye);
-                local dx = view.x - math.Clamp(view.x, mins.x, maxs.x);
-                local dy = view.y - math.Clamp(view.y, mins.y, maxs.y);
-                local dz = view.z - math.Clamp(view.z, mins.z, maxs.z);
-                local state = hiddenScenery[ent];
                 local cutoff = state and restoreRangeSquared or rangeSquared;
-                if dx * dx + dy * dy + dz * dz > cutoff then
+                local hide = scenery and sceneryOutOfRange(ent, eye, cutoff);
+                if terrain then
+                    local region = ent:GetPos();
+                    hide = math.abs(math.Round(region.x / regionSize) - viewRegion.x) > radius
+                        or math.abs(math.Round(region.y / regionSize) - viewRegion.y) > radius;
+                end
+                if hide then
                     if not state and not ent:GetNoDraw() then
                         state = {renderOverride = ent.RenderOverride};
                         hiddenScenery[ent] = state;
@@ -158,18 +198,10 @@ if CLIENT then
         end
     end
 
-    local function updateSceneryDrawDistance()
-        if sceneryDrawDistance and sceneryDrawDistance:GetFloat() > 0 then
-            timer.Create(distanceTimer, 0.1, 0, updateSceneryVisibility);
-            updateSceneryVisibility();
-        else
-            timer.Remove(distanceTimer);
-            restoreScenery();
-        end
-    end
-    cvars.AddChangeCallback("garryscape_scenery_draw_distance", updateSceneryDrawDistance, distanceTimer);
+    cvars.AddChangeCallback("garryscape_scenery_draw_distance", updateVisibility, distanceTimer);
+    cvars.AddChangeCallback("garryscape_terrain_draw_distance", updateVisibility, distanceTimer);
     hook.Add("EntityRemoved", distanceTimer, function(ent) hiddenScenery[ent] = nil; end);
-    updateSceneryDrawDistance();
+    timer.Create(distanceTimer, 0.1, 0, updateVisibility);
 
     ---@alias GarryscapeModelLabel {[1]: integer, [2]: number[], [3]: string[]?}
     ---@type {position: Vector, texts: table<string, string>}[]

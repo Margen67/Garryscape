@@ -123,7 +123,26 @@ terrain and scenery without physics meshes, ladder entities, or Waterleveler
 volumes. Water visuals and scenery animations are still exported. Use
 `--skip-collision` when invoking the Rust converter directly.
 
-Edit the region texture-to-surface mapping in [collision/2009scape/textures.json](../collision/2009scape/textures.json).
+Edit the region texture-to-surface mapping in [overrides/2009scape/textures.json](../overrides/2009scape/textures.json).
+Effect 4 identifies HD water automatically. A texture override can also mark
+water or slime. The model uses the cache texture, and Waterleveler receives the
+matching liquid type.
+
+`./convert.ps1 regions 50 50 -Distance 5 -TerrainOnly` prepares the terrain
+streaming prototype. The server loads the configured radius around the first
+player and shifts the players and loaded terrain together at region boundaries.
+One invisible rectangular blocker fills each missing region from the bottom
+of the map to the skybox. The Garryscape settings default to
+five regions for terrain and 2000 Source units for scenery. Set the terrain
+radius to one to test streaming with the nearest eight neighbors.
+
+Full conversions use the installed 2009Scape server configs for music zones,
+NPC spawn positions, and ground-item spawn positions. NPCs and items appear as
+placeholder models. Native scenery sound definitions come from the cache.
+The converter renders referenced sounds and music through the installed
+2009Scape client using Java 11 or newer. Use `-WorldConfig` or `-ClientJar` to
+point at a different installation. Garryscape settings control ambience and
+music volume separately.
 
 The terrain collision budgets are 20,000 DMX vertices, 10,000 DMX triangles,
 and 800,000 bytes of compiled `.phy` files across the region. Exceeding a
@@ -207,11 +226,11 @@ Models share cache-ID VTFs with the terrain wherever they use the same texture.
 The exporter keeps strongly contrasting face colors on a shared texture in
 separate material groups, within the model material budget.
 
-Edit [collision/2009scape/models.json](../collision/2009scape/models.json) to control baked scenery
+Edit [overrides/2009scape/models.json](../overrides/2009scape/models.json) to control baked scenery
 collision. A `surfaceprop` array with an explicit surface enables collision. Omit
 the array to use the cache's clipping flag. A collidable model part without an explicit
 surface inherits one if all its texture IDs map to the same surface in
-[collision/2009scape/textures.json](../collision/2009scape/textures.json). Otherwise
+[overrides/2009scape/textures.json](../overrides/2009scape/textures.json). Otherwise
 it uses concrete. A two-part glass asset lists its frame surface first and glass
 second. A `water` surface or `"solid": false` disables collision. Set
 `"solid": "passableToPlayers"` to keep physics collision while letting players through.

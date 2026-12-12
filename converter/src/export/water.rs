@@ -29,6 +29,8 @@ pub(super) struct Volume {
     surface: Vec<[f32; 3]>,
     /// Whole-unit bottom, just below the local bed.
     bottom: f32,
+    /// Waterleveler contents type.
+    liquid: &'static str,
 }
 
 /// The source tile containing the triangle's interior.
@@ -261,12 +263,39 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
             .and_modify(|height| *height = height.min(lowest))
             .or_insert(lowest);
     }
-    let triangles: Vec<_> = baked
-        .triangles
-        .iter()
-        .filter(|triangle| triangle.water)
-        .cloned()
-        .collect();
+    let mut volumes = Vec::new();
+    for liquid in ["water", "slime"] {
+        let triangles = baked
+            .triangles
+            .iter()
+            .filter(|face| {
+                face.water
+                    && baked
+                        .materials
+                        .get(face.material)
+                        .and_then(|surface| surface.liquid)
+                        .unwrap_or("water")
+                        == liquid
+            })
+            .cloned()
+            .collect();
+        volumes.extend(liquid_volumes(baked, &beds, triangles, liquid));
+    }
+    volumes
+}
+
+/// Group only surfaces of the same liquid by shoreline and height.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "preserve the terrain elevation and whole-unit depth"
+)]
+fn liquid_volumes(
+    baked: &RegionMesh,
+    beds: &BTreeMap<[i32; 2], f32>,
+    triangles: Vec<Triangle>,
+    liquid: &'static str,
+) -> Vec<Volume> {
+    let size = 64. * baked.scale;
     let levels = pool_levels(&triangles);
     let mut pools = BTreeMap::<u32, Vec<Triangle>>::new();
     for (mut triangle, level) in triangles.into_iter().zip(levels) {
@@ -293,6 +322,7 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
             volumes.push(Volume {
                 surface: bounds.into_iter().map(compiled_position).collect(),
                 bottom,
+                liquid,
             });
             continue;
         }
@@ -301,6 +331,7 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
             volumes.push(Volume {
                 surface: hull.into_iter().map(compiled_position).collect(),
                 bottom,
+                liquid,
             });
         } else {
             let mut depth_groups = BTreeMap::<u32, Vec<Triangle>>::new();
@@ -315,6 +346,7 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
                 volumes.extend(physics::patches(&group).into_iter().map(|patch| Volume {
                     surface: patch.into_iter().map(compiled_position).collect(),
                     bottom: f32::from_bits(depth),
+                    liquid,
                 }));
             }
         }

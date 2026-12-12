@@ -42,10 +42,28 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field sourceBounds? number[][]
 ---@field waterVolumes? GarryscapeWaterVolume[]
 ---@field skipCollision? boolean
+---@field terrainOnly? boolean
+---@field regionSize? number
 ---@field previewModel? string
 ---@field scenery? GarryscapeSceneryConfig
 ---@field neighbors? GarryscapePreviewNeighbor[]
+---@field world? {npcs: GarryscapePlaceholder[], items: GarryscapePlaceholder[]}
+---@class GarryscapePlaceholder
+---@field id integer
+---@field position number[]
 local config = util.JSONToTable(manifest, true) --[[@as GarryscapePreviewConfig?]];
+---@type ConVar?
+local terrainDistance;
+if config and config.regionSize then
+    local distance = CreateConVar("garryscape_terrain_draw_distance", "5",
+        bit.bor(FCVAR_ARCHIVE, FCVAR_REPLICATED), "Terrain draw radius in regions.", 0, 5);
+    terrainDistance = distance;
+    concommand.Add("garryscape_set_terrain_draw_distance", function(ply, _, args)
+        if IsValid(ply) and not (ply:IsSuperAdmin() or ply:IsListenServerHost()) then return; end
+        local radius = tonumber(args[1]);
+        if radius and radius >= 0 and radius <= 5 then distance:SetInt(math.floor(radius)); end
+    end);
+end
 ---@type {config: GarryscapePreviewConfig, origin: Vector}[]
 local regions = {};
 ---@type GarryscapeTerrainModel[]
@@ -76,7 +94,9 @@ if config then
             previewAssets[#previewAssets + 1] = entry;
         end
     end
-    if height or extent > 0 then
+    if config.terrainOnly and config.regionSize then
+        position = Vector(0, 0, origin.z + (config.sourceBounds and config.sourceBounds[2][3] or 0) + 320);
+    elseif height or extent > 0 then
         position = Vector(0, 0, math.min(16000, origin.z + (height or 0) + 1200 + extent * 2.75));
     end
 end
@@ -141,9 +161,10 @@ end);
 ---@class GarryscapeWaterVolume
 ---@field surface number[][]
 ---@field bottom number
+---@field liquid? string
 
 ---@class GarryscapeWaterleveler
----@field SpawnHullGroup? fun(ply: Player?, hulls: Vector[][]): number?, string?
+---@field SpawnHullGroup? fun(ply: Player?, hulls: Vector[][], options: {liquid: string}): number?, string?
 ---@field RemoveBox fun(id: number)
 ---@type GarryscapeWaterleveler?
 local waterApi;
@@ -172,7 +193,9 @@ local function spawnWater(volumes, regionOrigin)
         ---@type Vector[][]
         local hulls = {};
         local level = volumes[index].surface[1][3];
-        while index <= #volumes and #hulls < 32 and volumes[index].surface[1][3] == level do
+        local liquid = volumes[index].liquid or "water";
+        while index <= #volumes and #hulls < 32 and volumes[index].surface[1][3] == level
+            and (volumes[index].liquid or "water") == liquid do
             local volume = volumes[index];
             ---@type Vector[]
             local hull = {};
@@ -184,7 +207,7 @@ local function spawnWater(volumes, regionOrigin)
             hulls[#hulls + 1] = hull;
             index = index + 1;
         end
-        local id, err = waterApi.SpawnHullGroup(nil, hulls);
+        local id, err = waterApi.SpawnHullGroup(nil, hulls, {liquid = liquid});
         if not id then
             removeWater();
             ErrorNoHalt("[Garryscape] Waterleveler failed: " .. tostring(err) .. "\n");
@@ -296,8 +319,9 @@ end
 
 ---@param region GarryscapePreviewConfig
 ---@param regionOrigin Vector
----@param ladders {position: Vector, outward: Vector, heights: number[]}[]
-local function spawnRegion(region, regionOrigin, ladders)
+---@return Entity[]
+local function spawnRegionTerrain(region, regionOrigin)
+    local terrain = {};
     for _, entry in ipairs(region.models) do
         local model = entry.model;
         if util.IsValidModel(model) then
@@ -310,13 +334,49 @@ local function spawnRegion(region, regionOrigin, ladders)
                 ent:SetKeyValue("solid", entry.solid and "6" or "0");
                 ent:Spawn();
                 ent:DrawShadow(false);
+                terrain[#terrain + 1] = ent;
             end
         else
             ErrorNoHalt("[Garryscape] Missing compiled terrain model: " .. model .. "\n");
         end
     end
+    return terrain;
+end
+
+---@param model string
+---@param kind string
+---@param entry GarryscapePlaceholder
+---@param regionOrigin Vector
+local function spawnPlaceholder(model, kind, entry, regionOrigin)
+    local ent = ents.Create("prop_dynamic_override");
+    if not IsValid(ent) then return; end
+    local point = entry.position;
+    ent:SetName("garryscape_terrain_preview");
+    ent:SetModel(model);
+    ent:SetPos(regionOrigin + Vector(point[1], point[2], point[3] + 1));
+    ent:SetNW2Bool("GarryscapeScenery", true);
+    ent:SetNW2String("GarryscapePlaceholder", kind);
+    ent:SetNW2Int("GarryscapePlaceholderId", entry.id);
+    ent:SetKeyValue("solid", "0");
+    ent:Spawn();
+    ent:DrawShadow(false);
+end
+
+---@param region GarryscapePreviewConfig
+---@param regionOrigin Vector
+---@param ladders {position: Vector, outward: Vector, heights: number[]}[]
+local function spawnRegion(region, regionOrigin, ladders)
+    spawnRegionTerrain(region, regionOrigin);
     if not region.skipCollision and region.waterVolumes and #region.waterVolumes > 0 then
         spawnWater(region.waterVolumes, regionOrigin);
+    end
+    if spawnScenery:GetBool() and region.world then
+        for _, npc in ipairs(region.world.npcs) do
+            spawnPlaceholder("models/mossman.mdl", "npc", npc, regionOrigin);
+        end
+        for _, item in ipairs(region.world.items) do
+            spawnPlaceholder("models/hunter/blocks/cube05x05x05.mdl", "item", item, regionOrigin);
+        end
     end
     if spawnScenery:GetBool() and region.scenery then
         for _, entry in ipairs(region.scenery.placements) do
@@ -360,7 +420,141 @@ local function spawnRegion(region, regionOrigin, ladders)
     end
 end
 
+local streamTimer = "Garryscape.StreamTerrain";
+-- Inside faces of the bottom and top brushes in mapsrc/garryscape.vmf.
+local mapBottom, mapTop = -16352, 16352;
+
+---@param regionSize number
+---@param skipCollision boolean
+---@param distance ConVar
+local function startTerrainStreaming(regionSize, skipCollision, distance)
+    local half = regionSize / 2;
+    local function tileIndex(coordinate)
+        return math.floor((coordinate + half) / regionSize);
+    end
+    local function key(x, y)
+        return x .. "," .. y;
+    end
+    ---@type table<string, GarryscapePreviewConfig>
+    local available = {};
+    for _, region in ipairs(regions) do
+        available[key(tileIndex(region.origin.x), tileIndex(region.origin.y))] = region.config;
+    end
+    ---@type table<string, Entity[]>
+    local active = {};
+    local centerX, centerY, oldRadius = 0, 0, -1;
+
+    ---@param regionOrigin Vector
+    ---@return Entity[]
+    local function spawnEmptyRegionBlocker(regionOrigin)
+        if skipCollision then return {}; end
+        local blocker = ents.Create("base_anim");
+        if not IsValid(blocker) then return {}; end
+        blocker:SetName("garryscape_terrain_preview");
+        blocker:SetPos(Vector(regionOrigin.x, regionOrigin.y, 0));
+        blocker:SetModel("models/hunter/blocks/cube05x05x05.mdl");
+        blocker:SetNW2Bool("GarryscapeTerrain", true);
+        blocker:SetNW2Bool("GarryscapeEmptyRegion", true);
+        blocker:Spawn();
+        blocker:SetRenderMode(RENDERMODE_NONE);
+        blocker:PhysicsInitBox(Vector(-half, -half, mapBottom), Vector(half, half, mapTop));
+        blocker:SetSolid(SOLID_VPHYSICS);
+        blocker:EnableCustomCollisions(true);
+        local phys = blocker:GetPhysicsObject();
+        if IsValid(phys) then phys:EnableMotion(false); end
+        return {blocker};
+    end
+    local function moveTerrain(entities, regionOrigin)
+        for _, ent in ipairs(entities) do
+            if IsValid(ent) then
+                local location = Vector(regionOrigin.x, regionOrigin.y, ent:GetPos().z);
+                ent:SetPos(location);
+                local phys = ent:GetPhysicsObject();
+                if IsValid(phys) then phys:SetPos(location); end
+            end
+        end
+    end
+
+    local function update(x, y, radius)
+        local shift = Vector((centerX - x) * regionSize, (centerY - y) * regionSize, 0);
+        local nextActive = {};
+        for sourceX = x - radius, x + radius do
+            for sourceY = y - radius, y + radius do
+                local id = key(sourceX, sourceY);
+                local regionOrigin = origin + Vector((sourceX - x) * regionSize, (sourceY - y) * regionSize, 0);
+                if active[id] then
+                    nextActive[id] = active[id];
+                    if x ~= centerX or y ~= centerY then
+                        moveTerrain(active[id], regionOrigin);
+                    end
+                else
+                    local region = available[id];
+                    nextActive[id] = region and #region.models > 0 and spawnRegionTerrain(region, regionOrigin)
+                        or spawnEmptyRegionBlocker(regionOrigin);
+                end
+            end
+        end
+        for id, entities in pairs(active) do
+            if not nextActive[id] then
+                for _, ent in ipairs(entities) do
+                    if IsValid(ent) then ent:Remove(); end
+                end
+            end
+        end
+        if x ~= centerX or y ~= centerY then
+            for _, ply in ipairs(player.GetAll()) do
+                if ply:Alive() then
+                    ply:SetGroundEntity(NULL);
+                    ply:SetPos(ply:GetPos() + shift);
+                end
+            end
+        end
+        centerX, centerY, oldRadius = x, y, radius;
+        active = nextActive;
+        SetGlobalVector("GarryscapeTerrainOffset", Vector(-x * regionSize, -y * regionSize, 0));
+    end
+
+    local function terrainGround(x, y)
+        local trace = util.TraceHull({
+            start = Vector(x, y, origin.z + 2048),
+            endpos = Vector(x, y, origin.z - 1400),
+            mins = playerHullMins,
+            maxs = playerHullMaxs,
+            mask = MASK_PLAYERSOLID,
+            ignoreworld = true,
+            filter = function(ent)
+                return ent:GetNW2Bool("GarryscapeTerrain") and not ent:GetNW2Bool("GarryscapeEmptyRegion");
+            end
+        });
+        if trace.Hit and not trace.StartSolid then return trace.HitPos; end
+    end
+
+    ---@param ply Player
+    local function rescue(ply)
+        local current = ply:GetPos();
+        if current.z > origin.z - 1400 then return; end
+        local ground = terrainGround(current.x, current.y) or terrainGround(0, 0) or origin;
+        ply:SetPos(ground + Vector(0, 0, 2));
+        ply:SetLocalVelocity(vector_origin);
+    end
+
+    update(0, 0, distance:GetInt());
+    timer.Create(streamTimer, 0.1, 0, function()
+        local lead = player.GetHumans()[1];
+        local x, y, radius = centerX, centerY, distance:GetInt();
+        if IsValid(lead) and lead:Alive() then
+            local current = lead:GetPos();
+            x, y = x + tileIndex(current.x), y + tileIndex(current.y);
+        end
+        if x ~= centerX or y ~= centerY or radius ~= oldRadius then update(x, y, radius); end
+        for _, ply in ipairs(player.GetAll()) do
+            if ply:Alive() then rescue(ply); end
+        end
+    end);
+end
+
 local function spawnTerrain()
+    if config and config.terrainOnly and config.regionSize then timer.Remove(streamTimer); end
     isolatedModel = nil;
     removeWater();
     for _, ent in ipairs(ents.FindByName("garryscape_terrain_preview")) do
@@ -377,6 +571,13 @@ local function spawnTerrain()
     SetGlobalBool("GarryscapeSceneryVisible", not previewing and spawnScenery:GetBool());
     if previewing then
         spawnSingleModel(previewAssets, selection);
+        return;
+    end
+    if config.regionSize then
+        SetGlobalFloat("GarryscapeStaticRegionSize", config.terrainOnly and 0 or config.regionSize);
+    end
+    if config.terrainOnly and config.regionSize and terrainDistance then
+        startTerrainStreaming(config.regionSize, config.skipCollision == true, terrainDistance);
         return;
     end
     ---@type {position: Vector, outward: Vector, heights: number[]}[]

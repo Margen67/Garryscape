@@ -237,7 +237,7 @@ impl ModelCollision {
 /// Read the shared model collision configuration.
 pub(crate) fn model_collision() -> Result<BTreeMap<u16, ModelCollision>> {
     Ok(serde_json::from_str(include_str!(
-        "../../collision/2009scape/models.json"
+        "../../overrides/2009scape/models.json"
     ))?)
 }
 
@@ -307,6 +307,42 @@ struct Definition {
     colors: BTreeMap<u16, u16>,
     /// Native face texture replacements.
     textures: BTreeMap<u16, u16>,
+    /// Loop, range in tiles, and randomly triggered scenery sounds.
+    ambient: Ambient,
+}
+
+/// Native scenery sound definition attached to a location.
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Ambient {
+    /// Continuous sound in cache archive 4.
+    loop_sound: Option<u16>,
+    /// Audible distance beyond the object's tile footprint.
+    range: u8,
+    /// Minimum and maximum delay in client ticks for one-shot sounds.
+    delay: [u16; 2],
+    /// Alternate one-shot sounds.
+    clips: Vec<u16>,
+}
+
+/// Audible area of a placed cache location.
+#[derive(serde::Serialize)]
+pub(crate) struct AmbientSource {
+    /// Source coordinates of the center of the location's tile footprint.
+    position: [f32; 3],
+    /// Half-size of that footprint in Source units.
+    half: [f32; 2],
+    /// Original location sound parameters.
+    #[serde(flatten)]
+    ambient: Ambient,
+}
+
+/// Scenery geometry and sound locations decoded together from the landscape.
+pub(crate) struct Scene {
+    /// Render and collision input instances.
+    pub placements: Vec<Placement>,
+    /// Each sound source occurs once per location, regardless of model count.
+    pub ambience: Vec<AmbientSource>,
 }
 
 impl Default for Definition {
@@ -326,6 +362,7 @@ impl Default for Definition {
             children: Vec::new(),
             colors: BTreeMap::new(),
             textures: BTreeMap::new(),
+            ambient: Ambient::default(),
         }
     }
 }
@@ -334,6 +371,7 @@ impl Default for Definition {
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
     clippy::min_ident_chars,
+    clippy::too_many_lines,
     reason = "decode bounded opcode fields and integer cache values"
 )]
 /// Decode one location definition in cache opcode order.
@@ -411,13 +449,23 @@ fn definition(data: &[u8]) -> Result<Definition> {
                 }
                 result.children.push(fallback);
             }
-            78 | 100 => {
+            78 => {
+                let id = reader.u16()?;
+                result.ambient.loop_sound = (id != u16::MAX).then_some(id);
+                result.ambient.range = reader.u8()?;
+            }
+            100 => {
                 let _: &[u8] = reader.take(3)?;
             }
             79 => {
-                let _: &[u8] = reader.take(5)?;
-                let count = usize::from(reader.u8()?);
-                let _: &[u8] = reader.take(count * 2)?;
+                result.ambient.delay = [reader.u16()?, reader.u16()?];
+                result.ambient.range = reader.u8()?;
+                for _ in 0..reader.u8()? {
+                    let id = reader.u16()?;
+                    if id != u16::MAX {
+                        result.ambient.clips.push(id);
+                    }
+                }
             }
             249 => {
                 for _ in 0..reader.u8()? {
@@ -586,9 +634,10 @@ pub(crate) fn load(
     world: &World,
     scale: f32,
     map: Vec<Locations>,
-) -> Result<Vec<Placement>> {
+) -> Result<Scene> {
     let collision = model_collision()?;
     let mut result = Vec::new();
+    let mut ambience = Vec::new();
     let definitions = map
         .iter()
         .map(|location| load_definition(cache, location.id))
@@ -635,6 +684,17 @@ pub(crate) fn load(
             .sum::<i32>()
                 / 4;
             let unit = scale * 0.5;
+            if def.ambient.loop_sound.is_some() || !def.ambient.clips.is_empty() {
+                ambience.push(AmbientSource {
+                    position: [
+                        -((y - 32) * 128 + length * 64) as f32 * unit,
+                        ((x - 32) * 128 + width * 64) as f32 * unit,
+                        ground as f32 * unit,
+                    ],
+                    half: [length as f32 * 64. * unit, width as f32 * 64. * unit],
+                    ambient: def.ambient.clone(),
+                });
+            }
             let position = [
                 -((y - 32) * 128 + length * 64 + def.offset[2]) as f32 * unit,
                 ((x - 32) * 128 + width * 64 + def.offset[0]) as f32 * unit,
@@ -762,7 +822,10 @@ pub(crate) fn load(
             }
         }
     }
-    Ok(result)
+    Ok(Scene {
+        placements: result,
+        ambience,
+    })
 }
 
 #[cfg(test)]

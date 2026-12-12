@@ -8,6 +8,8 @@ param(
     [Parameter(Position = 2)][string]$Y,
     [string]$Cache,
     [string]$XteaKeys,
+    [string]$WorldConfig,
+    [string]$ClientJar,
     [double]$Scale = 0.68,
     [string]$MaxTriangles = '10316',
     [string]$Name = '2009scape',
@@ -70,6 +72,55 @@ function Copy-Asset {
 
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination))
     if (![IO.File]::Exists($Destination)) { [IO.File]::Copy($Source, $Destination) }
+}
+
+function Install-RegionAudio {
+    param([string]$Staged, [string]$NamespaceOutput)
+
+    $data = Join-Path $Staged 'data/garryscape'
+    $manifests = @((Get-Item -LiteralPath (Join-Path $data 'terrain_preview.json')))
+    if (Test-Path -LiteralPath (Join-Path $data 'regions')) {
+        $manifests += Get-ChildItem -LiteralPath (Join-Path $data 'regions') -Filter '*.json' -File
+    }
+    $requests = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($file in $manifests) {
+        $region = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        foreach ($ambient in $region.world.ambience) {
+            if ($null -ne $ambient.loopSound) { [void]$requests.Add("loops $($ambient.loopSound)") }
+            foreach ($clip in $ambient.clips) { [void]$requests.Add("effects $clip") }
+        }
+        foreach ($track in $region.world.music) { [void]$requests.Add("music $($track.id)") }
+    }
+    if (!$requests.Count) { return }
+    $java = Get-Command java -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (!$java -or !$ClientJar -or ![IO.File]::Exists($ClientJar)) {
+        Write-Warning 'Scenery audio requires Java 11+ and the installed 2009Scape client JAR. Pass -ClientJar PATH.'
+        return
+    }
+    $source = Join-Path $PSScriptRoot 'tools/RenderCacheAudio.java'
+    $inputs = Join-Path $NamespaceOutput 'modelsrc/audio-requests.txt'
+    $relative = "sound/garryscape/$Name"
+    $cacheDirectory = $Cache
+    if (Test-Path -LiteralPath (Join-Path $Cache 'LIVE') -PathType Container) {
+        $cacheDirectory = Join-Path $Cache 'LIVE'
+    }
+    $audioInputs = @(
+        (Get-FileHash -LiteralPath $source).Hash
+        (Get-FileHash -LiteralPath $ClientJar).Hash
+        (Get-ChildItem -LiteralPath $cacheDirectory -File -Filter 'main_file_cache.*' |
+            Sort-Object Name | ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" })
+    ) -join "`n"
+    $audioHash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($audioInputs))
+    $key = [Convert]::ToHexString($audioHash).Substring(0, 16).ToLowerInvariant()
+    $audio = Join-Path $NamespaceOutput "$relative/$key"
+    [IO.File]::WriteAllLines($inputs, [string[]]($requests | Sort-Object))
+    & $java.Source --class-path $ClientJar $source $Cache $audio $inputs
+    if ($LASTEXITCODE) { throw "Cache audio conversion failed (exit $LASTEXITCODE)." }
+    foreach ($request in $requests) {
+        $kind, $id = $request.Split(' ')
+        Copy-Asset (Join-Path $audio "$kind/$id.wav") (Join-Path $Staged "$relative/$key/$kind/$id.wav")
+    }
+    [IO.File]::WriteAllText((Join-Path $data 'audio_root.txt'), "$relative/$key/")
 }
 
 function Invoke-RegionBuild {
@@ -375,6 +426,8 @@ if ($Help -or !$PSBoundParameters.Count) {
 Usage: ./convert.ps1 regions X Y [options]
   -Cache PATH       Native 2009Scape cache (default: $env:USERPROFILE/2009scape/cache/runescape)
   -XteaKeys PATH    2009Scape or OpenRS2 JSON key file (default: search near the cache)
+  -WorldConfig PATH 2009Scape server configs directory for NPCs, items and music zones
+  -ClientJar PATH   Installed 2009Scape client JAR used to render cache audio with Java 11+
   -Scale NUMBER     Model scale (0.68-0.8, default: 0.68)
   -MaxTriangles N   Maximum triangles per DMX body (2400-10316, default: 10316)
   -Name NAME        Namespace (default: 2009scape; empty string uses 530)
@@ -480,6 +533,20 @@ try {
     if ($radius) { $converterArgs += @('--distance', $radius) }
     if ($TerrainOnly) { $converterArgs += '--terrain-only' }
     if ($XteaKeys) { $converterArgs += @('--xtea-keys', (Get-FullPath $XteaKeys)) }
+    if (!$TerrainOnly -and !$PreviewModel) {
+        if (!$WorldConfig -and $env:USERPROFILE -and $Name -in '2009scape', '530') {
+            $defaultWorld = Join-Path $env:USERPROFILE '2009scape/singleplayer/game/data/configs'
+            if (Test-Path -LiteralPath $defaultWorld -PathType Container) { $WorldConfig = $defaultWorld }
+        }
+        if ($WorldConfig) { $converterArgs += @('--world-config', (Get-FullPath $WorldConfig)) }
+        if (!$ClientJar -and $env:USERPROFILE) {
+            $ClientJar = Join-Path $env:USERPROFILE '2009scape/2009scape.jar'
+            if (!(Test-Path -LiteralPath $ClientJar -PathType Leaf)) {
+                $ClientJar = Join-Path $env:USERPROFILE '2009scape/singleplayer/game/client.jar'
+            }
+        }
+        if ($ClientJar) { $ClientJar = Get-FullPath $ClientJar }
+    }
     if ($SkipCollision) { $converterArgs += '--skip-collision' }
     if ($PreviewModel) { $converterArgs += @('--preview-model', $PreviewModel) }
     if ($Rebuild) { $converterArgs += '--rebuild' }
@@ -496,7 +563,7 @@ try {
     if (Test-Path -LiteralPath $previewIndex) {
         $previewRegions = @(Get-Content -LiteralPath $previewIndex -Raw | ConvertFrom-Json)
     }
-    if (!$previewRegions.Count) { exit 0 }
+    if (!$previewRegions.Count -and !$TerrainOnly) { exit 0 }
 
     if ($PreviewOnly) {
         "Preview ready: $(Join-Path $build 'open_in_blender.py')"
@@ -540,6 +607,9 @@ try {
         if ($neighbors.Count -eq $previewRegions.Count) {
             $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json
             $manifest | Add-Member -NotePropertyName neighbors -NotePropertyValue $neighbors
+            $manifest | Add-Member -NotePropertyName terrainOnly -NotePropertyValue ([bool]$TerrainOnly)
+            $manifest | Add-Member -NotePropertyName skipCollision -NotePropertyValue ([bool]$SkipCollision)
+            $manifest | Add-Member -NotePropertyName regionSize -NotePropertyValue (4096 * $Scale)
             $previewManifest = Join-Path $staged 'data/garryscape/terrain_preview.json'
             [IO.File]::WriteAllText($previewManifest, ($manifest | ConvertTo-Json -Depth 20))
         }
@@ -548,11 +618,15 @@ try {
             $labelJson = ConvertTo-Json -InputObject $labels.ToArray() -Depth 4 -Compress
             [IO.File]::WriteAllText($labelFile, $labelJson)
         }
+        if (!$TerrainOnly -and !$PreviewModel) {
+            Install-RegionAudio -Staged $staged -NamespaceOutput $namespaceOutput
+        }
 
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $luaFiles = @(
             'lua/autorun/client/garryscape_water_fog.lua'
             'lua/autorun/client/garryscape_skybox.lua'
+            'lua/autorun/client/garryscape_audio.lua'
             'lua/autorun/server/garryscape_preview.lua'
             'lua/autorun/garryscape_terrain_protection.lua'
         )
