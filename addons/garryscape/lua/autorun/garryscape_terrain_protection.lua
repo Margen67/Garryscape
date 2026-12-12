@@ -89,15 +89,35 @@ hook.Add("CanTool", "Garryscape.ProtectTerrain", function(ply, trace, mode)
 end);
 
 if CLIENT then
-    ---@type table<Entity, true>
+    ---@alias GarryscapeRenderOverride fun(ent: Entity, flags: number)
+    ---@class GarryscapeSceneryEntity : Entity
+    ---@field RenderOverride? GarryscapeRenderOverride
+
+    ---@type table<Entity, {renderOverride: GarryscapeRenderOverride?}>
     local hiddenScenery = {};
     local distanceTimer = "Garryscape.SceneryDrawDistance";
 
+    ---@type GarryscapeRenderOverride
+    local function suppressSceneryDraw() end
+
+    ---@param ent GarryscapeSceneryEntity
+    local function restoreSceneryEntity(ent)
+        local state = hiddenScenery[ent];
+        if not state then return; end
+        if IsValid(ent) then
+            if ent.RenderOverride == suppressSceneryDraw then
+                ent.RenderOverride = state.renderOverride;
+            end
+            ent:SetNoDraw(false);
+        end
+        hiddenScenery[ent] = nil;
+    end
+
     local function restoreScenery()
         for ent in pairs(hiddenScenery) do
-            if IsValid(ent) then ent:SetNoDraw(false); end
+            ---@cast ent GarryscapeSceneryEntity
+            restoreSceneryEntity(ent);
         end
-        table.Empty(hiddenScenery);
     end
 
     local function updateSceneryVisibility()
@@ -108,24 +128,31 @@ if CLIENT then
         end
         local range = sceneryDrawDistance and sceneryDrawDistance:GetFloat() or 0;
         local rangeSquared = range * range;
+        local restoreRange = range - math.min(32, range * 0.05);
+        local restoreRangeSquared = restoreRange * restoreRange;
         local eye = MainEyePos();
         for _, ent in ents.Iterator() do
             if ent:GetNW2Bool("GarryscapeScenery") and not ent:IsDormant()
                 and ent:GetRenderMode() ~= RENDERMODE_NONE then
+                ---@cast ent GarryscapeSceneryEntity
                 -- Batched models can be offset well away from their region origin.
                 local mins, maxs = ent:GetRenderBounds();
                 local view = ent:WorldToLocal(eye);
                 local dx = view.x - math.Clamp(view.x, mins.x, maxs.x);
                 local dy = view.y - math.Clamp(view.y, mins.y, maxs.y);
                 local dz = view.z - math.Clamp(view.z, mins.z, maxs.z);
-                if dx * dx + dy * dy + dz * dz > rangeSquared then
-                    if not ent:GetNoDraw() then
-                        ent:SetNoDraw(true);
-                        hiddenScenery[ent] = true;
+                local state = hiddenScenery[ent];
+                local cutoff = state and restoreRangeSquared or rangeSquared;
+                if dx * dx + dy * dy + dz * dz > cutoff then
+                    if not state and not ent:GetNoDraw() then
+                        state = {renderOverride = ent.RenderOverride};
+                        hiddenScenery[ent] = state;
+                        -- Networked effects can clear NoDraw between distance checks.
+                        ent.RenderOverride = suppressSceneryDraw;
                     end
-                elseif hiddenScenery[ent] then
-                    ent:SetNoDraw(false);
-                    hiddenScenery[ent] = nil;
+                    if state and not ent:GetNoDraw() then ent:SetNoDraw(true); end
+                elseif state then
+                    restoreSceneryEntity(ent);
                 end
             end
         end
