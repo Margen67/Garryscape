@@ -453,7 +453,34 @@ fn batch_hull(triangles: &[Triangle]) -> Option<CollisionMesh> {
     Some(mesh)
 }
 
-/// Bake ground patches with one support vertex and overhead patches with a flat underside.
+/// Use a prism for elongated flat ground rectangles that can stall `StudioMDL`
+/// when baked with a single support vertex.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::float_cmp,
+    reason = "compare terrain spans and exact native heights"
+)]
+fn needs_ground_prism(polygon: &[[f32; 3]]) -> bool {
+    const MAX_PYRAMID_ASPECT: f32 = 16.;
+    let &[first, second, third, fourth] = polygon else {
+        return false;
+    };
+    let [start_x, start_y, height] = first;
+    let mut mins = [start_x, start_y];
+    let mut maxs = mins;
+    for [x, y, z] in [second, third, fourth] {
+        if z != height {
+            return false;
+        }
+        mins = [mins[0].min(x), mins[1].min(y)];
+        maxs = [maxs[0].max(x), maxs[1].max(y)];
+    }
+    let [width, length] = [maxs[0] - mins[0], maxs[1] - mins[1]];
+    let short_side = width.min(length);
+    short_side > 0. && width.max(length) > short_side * MAX_PYRAMID_ASPECT
+}
+
+/// Bake ground and overhead patches into convex collision hulls.
 #[allow(
     clippy::float_arithmetic,
     clippy::arithmetic_side_effects,
@@ -467,22 +494,22 @@ fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> Colli
         normal: [0., 0., 1.],
         uv: [0., 0.],
     };
-    for (polygon, ceiling) in ground
+    for (polygon, flat_underside) in ground
         .iter()
-        .map(|polygon| (polygon, false))
+        .map(|polygon| (polygon, needs_ground_prism(polygon)))
         .chain(overhead.iter().map(|polygon| (polygon, true)))
     {
         let start = vertices.len();
         vertices.extend(polygon.iter().copied().map(vertex));
         let bottom = vertices.len();
-        if ceiling {
+        if flat_underside {
             // Thinner flat hulls lost their lower corners in the compiled VPhysics mesh.
-            const MIN_CEILING_THICKNESS: f32 = 0.5;
+            const MIN_PRISM_THICKNESS: f32 = 0.5;
             let (lowest, highest) = polygon.iter().fold(
                 (f32::INFINITY, f32::NEG_INFINITY),
                 |(low, high), &[_, _, height]| (low.min(height), high.max(height)),
             );
-            let underside = lowest.min(highest - MIN_CEILING_THICKNESS);
+            let underside = lowest.min(highest - MIN_PRISM_THICKNESS);
             vertices.extend(polygon.iter().map(|&[x, y, _]| vertex([x, y, underside])));
         } else {
             let mut center = [0.; 3];
@@ -506,7 +533,7 @@ fn collision_body(ground: &[Vec<[f32; 3]>], overhead: &[Vec<[f32; 3]>]) -> Colli
                 start.saturating_add(next),
             ]);
         }
-        if ceiling {
+        if flat_underside {
             for corner in 1..polygon.len().saturating_sub(1) {
                 let next = corner.saturating_add(1);
                 faces.push([
@@ -1595,14 +1622,32 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::slice::from_ref;
+
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "the fixture uses exactly representable coordinates"
+    )]
+    fn long_flat_ground_keeps_its_top_as_one_prism() {
+        let rectangle = |width| vec![[0., 0., 0.], [width, 0., 0.], [width, 4., 0.], [0., 4., 0.]];
+        let strip = rectangle(124.);
+        let prism = collision_body(from_ref(&strip), &[]);
+        assert_eq!(prism.pieces, 1);
+        assert_eq!(prism.vertices.len(), 8);
+        assert!(prism.vertices.iter().take(4).eq(&strip));
+        assert!(prism
+            .vertices
+            .iter()
+            .skip(4)
+            .all(|&[_, _, height]| height == -0.5));
+        assert_eq!(collision_body(&[rectangle(16.)], &[]).vertices.len(), 5);
+    }
+
     #[test]
     #[allow(
         clippy::min_ident_chars,
         reason = "retain coordinate and channel notation shared with the native reference algorithm"
-    )]
-    #[allow(
-        clippy::absolute_paths,
-        reason = "qualified names identify the format or IO operation directly"
     )]
     fn body_ids_are_unique_and_no_collision() {
         let v = Vertex {
@@ -1617,7 +1662,7 @@ mod tests {
             underwater: false,
             overhead: false,
         };
-        let a = body(core::slice::from_ref(&t), 0);
+        let a = body(from_ref(&t), 0);
         let b = body(&[t], 1);
         assert!(a.contains("\"textureCoordinates\" \"vector2_array\"\n[\n\"0 0\""));
         assert!(a.contains("format model 1"));
