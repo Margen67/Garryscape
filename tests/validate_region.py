@@ -129,6 +129,7 @@ def validate_vtf(path: Path) -> tuple[int, int, int]:
     assert width & (width - 1) == height & (height - 1) == 0
     (flags,) = struct.unpack_from("<I", data, 20)
     assert flags & 0x0C == 0, "native textures need repeating UVs"
+    assert flags & 0x200, "texture quality settings must keep the original size"
     assert struct.unpack_from("<I", data, 68) == (1,)
     assert data[80:84] == b"\x30\x00\x00\x00"
     assert struct.unpack_from("<I", data, 84) == (header_size,)
@@ -569,7 +570,8 @@ def validate(root: str | Path) -> None:
             if model["solid"] and not batched:
                 assert phy.stat().st_size <= 800_000
     for name in scenery["textures"]:
-        assert (textures / f"{name}.vtf").is_file()
+        if name not in source_textures:
+            _ = validate_vtf(textures / f"{name}.vtf")
     for path in scenery["materials"]:
         assert (namespace_root / path).is_file()
     for material in materials.rglob("*.vmt"):

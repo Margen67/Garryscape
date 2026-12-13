@@ -171,7 +171,8 @@ uses a region-local origin, and applies `-Scale`.
 
 The game export uses Source's built-in `VertexLitGeneric` materials, so
 Source handles lighting, flashlights, depth and texture filtering. VTFs retain the
-native cache image sizes and repeat directly using the model's UVs. Materials
+native cache image sizes, keep the full resolution available at every texture
+quality setting, and repeat directly using the model's UVs. Materials
 reuse byte-identical textures and retain per-floor tint. In Garry’s Mod, water
 uses `screenspace_general_8tex` with the RT4 animated ridged-noise volume,
 translucent blending, and fog tinted by the cache water color. Fog viewed

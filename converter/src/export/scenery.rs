@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{dmx, scenery_batch::Batch, scenery_caps, vtf, TextureWriter};
+use super::{dmx, scenery_batch::Batch, scenery_caps, TextureWriter};
 use crate::{
     animation::Sequence,
     binary::Reader,
@@ -420,7 +420,7 @@ pub(crate) struct Export {
     clippy::suboptimal_flops,
     reason = "convert the cache's packed HSL colors into byte RGBA"
 )]
-fn palette() -> Vec<u8> {
+pub(super) fn palette() -> Vec<u8> {
     let mut output = Vec::with_capacity(262_144);
     for packed in 0..=u16::MAX {
         let hue = f32::from(packed >> 10_i32) / 64. + 0.007_812_5;
@@ -1513,16 +1513,11 @@ pub(crate) fn write(
                                 shared,
                                 &images,
                             )?;
+                        } else if uses_palette {
+                            texture_writer.write_palette(shared, &images)?;
                         } else {
-                            let texture_file = images.join(format!("{texture_name}.vtf"));
-                            if !texture_file.is_file() {
-                                let encoded = if uses_palette {
-                                    vtf::encode(&palette(), [256; 2])
-                                } else {
-                                    vtf::encode(&[255; 4], [1; 2])
-                                };
-                                fs::write(texture_file, encoded)?;
-                            }
+                            let _: u32 =
+                                texture_writer.write(-1_i32, "_white", None, shared, &images)?;
                         }
                     }
                     let image = available.and_then(|id| native.image(i32::from(id)));

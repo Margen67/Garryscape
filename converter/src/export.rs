@@ -24,12 +24,12 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 56;
+pub(crate) const OUTPUT_SCHEMA: u64 = 57;
 
 /// Texture files validated or written during this build.
 #[derive(Default)]
 pub(crate) struct TextureWriter {
-    /// Checksums keyed by native texture ID, with -1 for the white fallback.
+    /// Checksums keyed by native texture ID, with -1 for white and -2 for the palette.
     encoded: BTreeMap<i32, u32>,
     /// Whether the water shader's shared volume texture has been published.
     water_noise: bool,
@@ -58,6 +58,15 @@ impl TextureWriter {
                 Ok(true)
             }
         }
+    }
+
+    /// Publish the shared scenery palette using the same encoding cache as native textures.
+    fn write_palette(&mut self, shared: &Path, output: &Path) -> Result<()> {
+        if let Entry::Vacant(entry) = self.encoded.entry(-2_i32) {
+            let checksum = export_texture(&scenery::palette(), 256, "_palette", shared, output)?;
+            let _registered = entry.insert(checksum);
+        }
+        Ok(())
     }
 
     /// Reuse a verified texture for every material that refers to it.

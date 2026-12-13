@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lossless RGBA8888 VTF 7.4. Full mip chain, generated once offline.
+
+/// Keep texture-quality settings from dropping the original resolution.
+const NO_LOD: u32 = 0x200;
+
 /// Encode an RGBA8888 VTF with a complete alpha-aware mip chain.
 #[allow(
     clippy::little_endian_bytes,
@@ -26,7 +30,7 @@ pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Vec<u8> {
     let header = header(
         [dimensions[0] as u16, dimensions[1] as u16, 1],
         (levels.len() + 1) as u8,
-        0x2000 | 2,
+        0x2000 | NO_LOD | 2,
     );
     let mut output = header.to_vec();
     for level in levels.iter().rev() {
@@ -38,7 +42,7 @@ pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Vec<u8> {
 
 /// Encode the header for a linear-filtered 64³ volume without mipmaps.
 pub(super) fn volume_header() -> Vec<u8> {
-    header([64, 64, 64], 1, 0x2000 | 0x300).to_vec()
+    header([64, 64, 64], 1, 0x2000 | NO_LOD | 0x100).to_vec()
 }
 
 #[allow(
