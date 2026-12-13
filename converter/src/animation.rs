@@ -189,6 +189,8 @@ impl Sequence {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::default_numeric_fallback,
+    clippy::integer_division,
+    clippy::integer_division_remainder_used,
     reason = "replicate native fixed-point animation and packed HSL transforms"
 )]
 fn pose(mesh: &Mesh, frame: &Frame) -> Mesh {
@@ -197,81 +199,89 @@ fn pose(mesh: &Mesh, frame: &Frame) -> Mesh {
     for transform in &frame.transforms {
         let (kind, groups, values) = (transform.0, &transform.1, transform.2);
         let delta = values.map(i64::from);
-        if kind == 0 {
-            let (sum, count) = result
-                .vertices
-                .iter()
-                .zip(&result.vertex_groups)
-                .filter(|entry| groups.contains(entry.1))
-                .fold(([0_i64; 3], 0_i64), |(sum, count), (point, _)| {
-                    (
-                        array::from_fn(|axis| sum[axis] + i64::from(point[axis])),
-                        count + 1,
-                    )
+        match kind {
+            0 => {
+                let (sum, count) = result
+                    .vertices
+                    .iter()
+                    .zip(&result.vertex_groups)
+                    .filter(|entry| groups.contains(entry.1))
+                    .fold(([0_i64; 3], 0_i64), |(sum, count), (point, _)| {
+                        (
+                            array::from_fn(|axis| sum[axis] + i64::from(point[axis])),
+                            count + 1,
+                        )
+                    });
+                pivot = array::from_fn(|axis| {
+                    delta[axis] + sum[axis].checked_div(count).unwrap_or_default()
                 });
-            pivot = array::from_fn(|axis| {
-                delta[axis] + sum[axis].checked_div(count).unwrap_or_default()
-            });
-        } else if matches!(kind, 1..=3) {
-            let mut rotations = Vec::new();
-            if kind == 2 {
-                for (angle, axes, sign) in [
-                    (values[2], [0, 1], -1),
-                    (values[0], [1, 2], 1),
-                    (values[1], [2, 0], 1),
-                ] {
-                    if angle != 0 {
-                        let (sin, cos) = (f64::from(angle) * TAU / 2048.).sin_cos();
-                        rotations.push((axes, (sin * 65536.) as i64 * sign, (cos * 65536.) as i64));
+            }
+            1..=3 => {
+                let mut rotations = Vec::new();
+                if kind == 2 {
+                    for (angle, axes, sign) in [
+                        (values[2], [0, 1], -1),
+                        (values[0], [1, 2], 1),
+                        (values[1], [2, 0], 1),
+                    ] {
+                        if angle != 0 {
+                            let (sin, cos) = (f64::from(angle) * TAU / 2048.).sin_cos();
+                            rotations.push((
+                                axes,
+                                (sin * 65536.) as i64 * sign,
+                                (cos * 65536.) as i64,
+                            ));
+                        }
+                    }
+                }
+                for (point, group) in result.vertices.iter_mut().zip(&result.vertex_groups) {
+                    if !groups.contains(group) {
+                        continue;
+                    }
+                    let mut relative =
+                        array::from_fn::<_, 3, _>(|axis| i64::from(point[axis]) - pivot[axis]);
+                    match kind {
+                        1 => {
+                            for (axis, value) in relative.iter_mut().enumerate() {
+                                *value += delta[axis];
+                            }
+                        }
+                        2 => {
+                            for &([axis_a, axis_b], sin, cos) in &rotations {
+                                let (first, second) = (relative[axis_a], relative[axis_b]);
+                                relative[axis_a] = (first * cos - second * sin + 32767) >> 16;
+                                relative[axis_b] = (second * cos + first * sin + 32767) >> 16;
+                            }
+                        }
+                        3 => {
+                            for (axis, value) in relative.iter_mut().enumerate() {
+                                *value = (*value * delta[axis]) / 128;
+                            }
+                        }
+                        _ => {}
+                    }
+                    *point = array::from_fn(|axis| (relative[axis] + pivot[axis]) as i32);
+                }
+            }
+            5 | 7 => {
+                for face in &mut result.faces {
+                    if !face.skin.is_some_and(|skin| groups.contains(&skin)) {
+                        continue;
+                    }
+                    if kind == 5 {
+                        face.transparency =
+                            (i32::from(face.transparency) + values[0] * 8).clamp(0, 255) as u8;
+                    } else {
+                        let hue = ((i32::from(face.color >> 10) + values[0]) & 63) as u16;
+                        let saturation =
+                            (i32::from((face.color >> 7) & 7) + values[1]).clamp(0, 7) as u16;
+                        let lightness =
+                            (i32::from(face.color & 127) + values[2]).clamp(0, 127) as u16;
+                        face.color = (hue << 10) | (saturation << 7) | lightness;
                     }
                 }
             }
-            for (point, group) in result.vertices.iter_mut().zip(&result.vertex_groups) {
-                if !groups.contains(group) {
-                    continue;
-                }
-                let mut relative =
-                    array::from_fn::<_, 3, _>(|axis| i64::from(point[axis]) - pivot[axis]);
-                match kind {
-                    1 => {
-                        for (axis, value) in relative.iter_mut().enumerate() {
-                            *value += delta[axis];
-                        }
-                    }
-                    2 => {
-                        for &([axis_a, axis_b], sin, cos) in &rotations {
-                            let (first, second) = (relative[axis_a], relative[axis_b]);
-                            relative[axis_a] = (first * cos - second * sin + 32767) >> 16;
-                            relative[axis_b] = (second * cos + first * sin + 32767) >> 16;
-                        }
-                    }
-                    3 => {
-                        for (axis, value) in relative.iter_mut().enumerate() {
-                            *value = (*value * delta[axis]).checked_div(128).unwrap_or_default();
-                        }
-                    }
-                    _ => {}
-                }
-                *point = array::from_fn(|axis| (relative[axis] + pivot[axis]) as i32);
-            }
-        } else if matches!(kind, 5 | 7) {
-            for face in &mut result.faces {
-                if !face.skin.is_some_and(|skin| groups.contains(&skin)) {
-                    continue;
-                }
-                if kind == 5 {
-                    face.transparency =
-                        (i32::from(face.transparency) + values[0] * 8).clamp(0, 255) as u8;
-                } else {
-                    let hue = ((i32::from(face.color >> 10) + values[0]) & 63) as u16;
-                    let saturation =
-                        (i32::from((face.color >> 7) & 7) + values[1]).clamp(0, 7) as u16;
-                    let lightness = (i32::from(face.color & 127) + values[2]).clamp(0, 127) as u16;
-                    face.color = (hue << 10) | (saturation << 7) | lightness;
-                }
-            }
-        } else {
-            // The remaining channels do not change mesh vertices or materials.
+            _ => {}
         }
     }
     result

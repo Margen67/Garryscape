@@ -16,7 +16,6 @@ local paintedTan = Vector(0.57758, 0.43415, 0.23074);
 
 ---@param ent Entity
 local function paintSky(ent)
-    if ent:GetClass() ~= "env_skypaint" then return; end
     local tint = skybox:GetString() == "tan" and paintedTan or vector_origin;
     -- The client-side SkyPaint material proxy reads TopColor and BottomColor from these slots.
     ent:SetDTVector(0, tint);
@@ -39,5 +38,7 @@ local function update()
 end
 cvars.AddChangeCallback("garryscape_skybox", update, hookId);
 hook.Add("InitPostEntity", hookId, update);
-hook.Add("NetworkEntityCreated", hookId, paintSky);
+hook.Add("NetworkEntityCreated", hookId, function(ent)
+    if ent:GetClass() == "env_skypaint" then paintSky(ent); end
+end);
 update();

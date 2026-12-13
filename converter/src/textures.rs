@@ -118,7 +118,7 @@ impl Textures {
 
     /// Whether RT4 renders this texture without a cutout.
     pub(crate) fn is_opaque(&self, id: u16) -> bool {
-        self.opaque.get(usize::from(id)).copied().unwrap_or(false)
+        self.opaque.get(usize::from(id)) == Some(&true)
     }
 
     /// Read texture metadata from the native cache.

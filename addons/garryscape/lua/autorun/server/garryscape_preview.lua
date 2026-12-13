@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- Automate the in-game preview using compiled Source assets only.
 if game.GetMap():lower() ~= "garryscape" then return; end
 local spawnScenery = CreateConVar("garryscape_spawn_scenery", "1", 0, "Spawn scenery when loading Garryscape.", 0, 1);
 local previewModel = CreateConVar("garryscape_preview_model", "", 0,
@@ -9,12 +8,11 @@ local isolatedModel;
 local origin = Vector(0, 0, -12000);
 local position = Vector(0, 0, -10400);
 
-local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or "";
+local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME");
 
 ---@class GarryscapeTerrainModel
 ---@field model string
 ---@field solid boolean
----@field renderAlpha? integer
 ---@field surfaceProp? string
 ---@class GarryscapeSceneryPlacement
 ---@field model string
@@ -23,9 +21,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field slope? number[]
 ---@field collisionOnly? boolean
 ---@field passableToPlayers? boolean
----@field ladder? number[]
 ---@field solid boolean
----@field renderAlpha? integer
 ---@class GarryscapeLadder
 ---@field position number[]
 ---@field yaw number
@@ -53,7 +49,7 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@field position number[]
 
 ---@type GarryscapePreviewConfig?
-local config = util.JSONToTable(manifest, true) --[[@as GarryscapePreviewConfig?]];
+local config = manifest and util.JSONToTable(manifest, true) --[[@as GarryscapePreviewConfig?]];
 ---@type ConVar?
 local terrainDistance;
 if config and config.regionSize then
@@ -74,8 +70,8 @@ local previewAssets = {};
 if config then
     regions[1] = {config = config, origin = origin};
     for _, neighbor in ipairs(config.neighbors or {}) do
-        local data = file.Read("data/garryscape/regions/" .. neighbor.id .. ".json", "GAME") or "";
-        local region = util.JSONToTable(data, true) --[[@as GarryscapePreviewConfig?]];
+        local data = file.Read("data/garryscape/regions/" .. neighbor.id .. ".json", "GAME");
+        local region = data and util.JSONToTable(data, true) --[[@as GarryscapePreviewConfig?]];
         if region then
             regions[#regions + 1] = {
                 config = region,
@@ -148,7 +144,8 @@ hook.Add("PlayerSpawn", "Garryscape.TerrainPreview", function(ply)
         if not IsValid(ply) then return; end
         ply:SetMoveType(MOVETYPE_NOCLIP);
         local model = isolatedModel;
-        if model and IsValid(model) then
+        if IsValid(model) then
+            ---@cast model Entity
             local center = model:LocalToWorld(model:OBBCenter());
             local distance = math.max(96, (model:OBBMaxs() - model:OBBMins()):Length() * 1.25);
             local eye = center + Vector(1, -1, 0.6):GetNormalized() * distance;
@@ -220,14 +217,6 @@ local function spawnWater(volumes, regionOrigin)
     end
 end
 
----@param ent Entity
----@param alpha integer?
-local function applyPaneAlpha(ent, alpha)
-    if not alpha then return; end
-    ent:SetRenderMode(RENDERMODE_TRANSCOLOR);
-    ent:SetColor(Color(255, 255, 255, alpha));
-end
-
 ---@param assets GarryscapeTerrainModel[]
 ---@param selection string
 local function spawnSingleModel(assets, selection)
@@ -247,7 +236,6 @@ local function spawnSingleModel(assets, selection)
             ent:SetKeyValue("DefaultAnim", "idle");
             ent:Spawn();
             ent:DrawShadow(false);
-            applyPaneAlpha(ent, entry.renderAlpha);
             isolatedModel = ent;
             return;
         end
@@ -374,7 +362,8 @@ local function spawnRegion(region, regionOrigin, ladders)
     if not region.skipCollision and region.waterVolumes and #region.waterVolumes > 0 then
         spawnWater(region.waterVolumes, regionOrigin);
     end
-    if spawnScenery:GetBool() and region.world then
+    if not spawnScenery:GetBool() then return; end
+    if region.world then
         for _, npc in ipairs(region.world.npcs) do
             spawnPlaceholder("models/mossman.mdl", "npc", npc, regionOrigin);
         end
@@ -382,7 +371,7 @@ local function spawnRegion(region, regionOrigin, ladders)
             spawnPlaceholder("models/hunter/blocks/cube05x05x05.mdl", "item", item, regionOrigin);
         end
     end
-    if spawnScenery:GetBool() and region.scenery then
+    if region.scenery then
         for _, entry in ipairs(region.scenery.placements) do
             if util.IsValidModel(entry.model) then
                 local ent = ents.Create("prop_dynamic_override");
@@ -399,16 +388,7 @@ local function spawnRegion(region, regionOrigin, ladders)
                     ent:Spawn();
                     ent:DrawShadow(false);
                     if entry.passableToPlayers then ent:SetCollisionGroup(COLLISION_GROUP_PASSABLE_DOOR); end
-                    if entry.collisionOnly then
-                        ent:SetRenderMode(RENDERMODE_NONE);
-                    else
-                        applyPaneAlpha(ent, entry.renderAlpha);
-                    end
-                    if entry.ladder then
-                        ladders[#ladders + 1] = {
-                            position = ent:GetPos(), outward = ent:GetForward(), heights = entry.ladder
-                        };
-                    end
+                    if entry.collisionOnly then ent:SetRenderMode(RENDERMODE_NONE); end
                 end
             else
                 ErrorNoHalt("[Garryscape] Missing compiled scenery model: " .. entry.model .. "\n");
@@ -429,7 +409,7 @@ local streamTimer = "Garryscape.StreamTerrain";
 local mapHalfWidth, mapBottom, mapTop = 16352, -16352, 16352;
 
 ---@param regionSize number
----@param skipCollision boolean
+---@param skipCollision boolean?
 ---@param distance ConVar
 local function startTerrainStreaming(regionSize, skipCollision, distance)
     local half = regionSize / 2;
@@ -484,18 +464,17 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
     end
 
     local function update(x, y, radius)
-        local shift = Vector((centerX - x) * regionSize, (centerY - y) * regionSize, 0);
+        local moved = x ~= centerX or y ~= centerY;
         ---@type table<string, Entity[]>
         local nextActive = {};
         for sourceX = x - radius, x + radius do
             for sourceY = y - radius, y + radius do
                 local id = key(sourceX, sourceY);
                 local regionOrigin = origin + Vector((sourceX - x) * regionSize, (sourceY - y) * regionSize, 0);
-                if active[id] then
-                    nextActive[id] = active[id];
-                    if x ~= centerX or y ~= centerY then
-                        moveTerrain(active[id], regionOrigin);
-                    end
+                local entities = active[id];
+                if entities then
+                    nextActive[id] = entities;
+                    if moved then moveTerrain(entities, regionOrigin); end
                 else
                     local region = available[id];
                     nextActive[id] = region and #region.models > 0 and spawnRegionTerrain(region, regionOrigin)
@@ -510,7 +489,8 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
                 end
             end
         end
-        if x ~= centerX or y ~= centerY then
+        if moved then
+            local shift = Vector((centerX - x) * regionSize, (centerY - y) * regionSize, 0);
             for _, ply in ipairs(player.GetAll()) do
                 if ply:Alive() then
                     ply:SetGroundEntity(NULL);
@@ -588,7 +568,7 @@ local function spawnTerrain()
         SetGlobalFloat("GarryscapeStaticRegionSize", config.terrainOnly and 0 or regionSize);
     end
     if config.terrainOnly and regionSize and terrainDistance then
-        startTerrainStreaming(regionSize, config.skipCollision == true, terrainDistance);
+        startTerrainStreaming(regionSize, config.skipCollision, terrainDistance);
         return;
     end
     ---@type {position: Vector, outward: Vector, heights: number[]}[]

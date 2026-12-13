@@ -34,7 +34,8 @@ if not audioRoot then return; end
 ---@field loadingClip? boolean
 ---@field time? number
 
-local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or "";
+local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME");
+if not manifest then return; end
 local anchor = util.JSONToTable(manifest, true) --[[@as GarryscapeAudioRegion?]];
 if not anchor or not anchor.regionSize then return; end
 local tileSize = anchor.regionSize / 64;

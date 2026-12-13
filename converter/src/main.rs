@@ -7,7 +7,6 @@
     internal_features,
     reason = "enable nightly lint checks"
 )]
-// Feature gates needed to activate the nightly-only compiler lint checks.
 #![feature(
     link_llvm_intrinsics,
     marked_unchecked_type_aliases,
@@ -18,7 +17,6 @@
     supertrait_item_shadowing,
     unqualified_local_imports
 )]
-/// Bounds-checked native cache primitive reader.
 mod animation;
 /// Bounds-checked native cache reads.
 mod binary;
@@ -35,7 +33,6 @@ mod xtea;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use core::num::NonZeroUsize;
-use std::io::ErrorKind;
 use std::{
     collections::BTreeMap,
     fs,
@@ -221,6 +218,11 @@ fn run() -> Result<()> {
             .transpose()?
             .unwrap_or_default()
     };
+    let model_overrides = if terrain_only {
+        BTreeMap::new()
+    } else {
+        scenery::model_collision()?
+    };
     let conversion = Conversion {
         cache_path: &cache_path,
         xtea_keys: xtea_keys.as_deref(),
@@ -233,6 +235,7 @@ fn run() -> Result<()> {
         rebuild,
         preview_model: preview_model.as_deref(),
         model_fingerprint,
+        model_overrides: &model_overrides,
         server_data: &server_data,
     };
     let mut shared = SharedConversion::new()?;
@@ -251,11 +254,7 @@ fn run() -> Result<()> {
     let build = namespace_root.join("modelsrc/regions").join(&id);
     let preview = build.join("preview_regions.json");
     if distance == 0 && !regions.is_empty() {
-        match fs::remove_file(preview) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        export::remove_generated_file(&preview)?;
     } else {
         fs::create_dir_all(&build)?;
         if regions
@@ -366,6 +365,8 @@ struct Conversion<'paths> {
     preview_model: Option<&'paths str>,
     /// Inputs shared by reusable scenery and region outputs.
     model_fingerprint: u32,
+    /// Validated overrides shared by scenery placement and export.
+    model_overrides: &'paths BTreeMap<u16, scenery::ModelCollision>,
     /// Optional installed 2009Scape music zones and spawn locations.
     server_data: &'paths world_data::WorldData,
 }
@@ -397,6 +398,7 @@ fn convert_region(
         rebuild,
         preview_model,
         model_fingerprint,
+        model_overrides,
         server_data,
     } = *conversion;
     cache.verified.clear();
@@ -407,24 +409,6 @@ fn convert_region(
     };
     let id = format!("{x}_{y}");
     let build = namespace_root.join("modelsrc/regions").join(&id);
-    let legacy_regions = namespace_root.join("regions");
-    let legacy = legacy_regions.join(&id);
-    if !build.exists() && legacy.is_dir() {
-        fs::create_dir_all(namespace_root.join("modelsrc/regions"))?;
-        match fs::rename(&legacy, &build) {
-            Ok(()) => match fs::remove_dir(legacy_regions) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            },
-            Err(_) if build.is_dir() && !legacy.exists() => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
     let shared_images = namespace_root.join("materialsrc");
     fs::create_dir_all(&build)?;
     let mut region_hash = crc32fast::Hasher::new_with_initial(model_fingerprint);
@@ -452,30 +436,24 @@ fn convert_region(
             }
         }
     }
-    if marker.exists() {
-        fs::remove_file(&marker)?;
-    }
+    export::remove_generated_file(&marker)?;
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
     let world = terrain::World::load(cache, &mut shared.terrain, i32::from(x), i32::from(y))?;
-    if shared.floors.is_none() {
-        shared.floors = Some(cache.track(region::Floors::load)?);
+    let floors = match shared.floors.as_ref() {
+        Some(floors) => floors,
+        None => shared.floors.insert(cache.track(region::Floors::load)?),
     }
-    if shared.textures.is_none() {
-        shared.textures = Some(cache.track(textures::Textures::new)?);
+    .get(cache);
+    let textures = match shared.textures.as_mut() {
+        Some(textures) => textures,
+        None => shared
+            .textures
+            .insert(cache.track(textures::Textures::new)?),
     }
-    let floors = shared
-        .floors
-        .as_ref()
-        .context("Missing floor definitions")?
-        .get(cache);
-    let textures = shared
-        .textures
-        .as_mut()
-        .context("Missing texture definitions")?
-        .get_mut(cache);
+    .get_mut(cache);
     let baked = region::build(cache, &world, scale, floors, textures, &shared.overrides)?;
     let (scenery, ambience) = if let Some(landscape) = scenery_data {
-        let scene = scenery::load(cache, &world, scale, landscape)?;
+        let scene = scenery::load(cache, &world, scale, landscape, model_overrides)?;
         let scenery = export::scenery::write(
             cache,
             namespace_root,
@@ -488,6 +466,7 @@ fn convert_region(
             skip_collision,
             preview_model,
             scene.placements,
+            model_overrides,
             textures,
             &shared.overrides,
             &mut shared.images,

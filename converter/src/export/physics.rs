@@ -151,7 +151,8 @@ fn mergeable(points: &[Point], samples: impl Iterator<Item = Point>, max_slope: 
 /// Split straight edges at the neighboring outline's vertices to align shared segments.
 #[allow(
     clippy::float_arithmetic,
-    reason = "test whether projected vertices lie on the open edge segment"
+    clippy::indexing_slicing,
+    reason = "the dominant horizontal axis is always 0 or 1"
 )]
 fn split_edges(outline: &[Point], neighbor: &[Point]) -> Vec<Point> {
     let mut split = Vec::new();
@@ -160,19 +161,19 @@ fn split_edges(outline: &[Point], neighbor: &[Point]) -> Vec<Point> {
         let [start_x, start_y, _] = first.0;
         let [end_x, end_y, _] = second.0;
         let axis = usize::from((end_y - start_y).abs() > (end_x - start_x).abs());
-        let start = first.0.get(axis).copied().unwrap_or_default();
-        let end = second.0.get(axis).copied().unwrap_or_default();
+        let start = first.0[axis];
+        let end = second.0[axis];
         let mut between: Vec<_> = neighbor
             .iter()
             .copied()
             .filter(|&point| {
-                let coord = point.0.get(axis).copied().unwrap_or_default();
+                let coord = point.0[axis];
                 coord > start.min(end) && coord < start.max(end) && collinear(first, second, point)
             })
             .collect();
         between.sort_by(|left, right| {
-            let left_coord = left.0.get(axis).copied().unwrap_or_default();
-            let right_coord = right.0.get(axis).copied().unwrap_or_default();
+            let left_coord = left.0[axis];
+            let right_coord = right.0[axis];
             if start < end {
                 left_coord.total_cmp(&right_coord)
             } else {

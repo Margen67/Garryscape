@@ -102,12 +102,13 @@ if #viewBounds == 0 then return; end
 
 ---@param ent Entity
 local function updateWaterModel(ent)
-    if not IsValid(ent) or not waterModels[ent:GetModel() or ""] then return; end
+    if not IsValid(ent) or not waterModels[ent:GetModel()] then return; end
+    local custom = customShader:GetBool();
     for index, name in ipairs(ent:GetMaterials()) do
         local stock = stockMaterials[name];
         if stock then
             local slot = index - 1;
-            if not customShader:GetBool() then
+            if not custom then
                 ent:SetSubMaterial(slot, stock);
             elseif ent:GetSubMaterial(slot) == stock then
                 ent:SetSubMaterial(slot);

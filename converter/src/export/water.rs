@@ -274,8 +274,7 @@ pub(super) fn volumes(baked: &RegionMesh) -> Vec<Volume> {
                         .materials
                         .get(face.material)
                         .and_then(|surface| surface.liquid)
-                        .unwrap_or("water")
-                        == liquid
+                        == Some(liquid)
             })
             .cloned()
             .collect();
@@ -462,7 +461,7 @@ pub(super) fn texture() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::region::Vertex;
+    use crate::region::{Surface, Vertex};
 
     #[test]
     fn prefers_a_rectangle_unless_it_floods_dry_ground() {
@@ -472,7 +471,7 @@ mod tests {
                 normal: [0., 0., 1.],
                 uv: [0., 0.],
             }),
-            material: 0,
+            material: usize::from(!water),
             water,
             underwater: false,
             overhead: false,
@@ -482,6 +481,14 @@ mod tests {
                 [[8., 8., height], [10., 8., height], [8., 10., height]],
                 false,
             )
+        };
+        let water = Surface {
+            tint: [1.; 4],
+            texture: 669,
+            water: true,
+            liquid: Some("water"),
+            water_color: Some([0.; 3]),
+            scale: 128.,
         };
         let mut mesh = RegionMesh {
             triangles: vec![
@@ -494,7 +501,16 @@ mod tests {
             bounds: [[0.; 3]; 2],
             plane_triangles: [0; 4],
             underwater_triangles: 0,
-            materials: Vec::new(),
+            materials: vec![
+                water.clone(),
+                Surface {
+                    texture: -1,
+                    water: false,
+                    liquid: None,
+                    water_color: None,
+                    ..water
+                },
+            ],
         };
         let rectangle = volumes(&mesh);
         assert_eq!(rectangle.len(), 1);

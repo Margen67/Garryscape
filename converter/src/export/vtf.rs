@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Lossless RGBA8888 VTF 7.4. Full mip chain, generated once offline.
-use anyhow::{Context as _, Result};
 /// Encode an RGBA8888 VTF with a complete alpha-aware mip chain.
 #[allow(
     clippy::little_endian_bytes,
@@ -14,16 +13,15 @@ use anyhow::{Context as _, Result};
     clippy::integer_division_remainder_used,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Result<Vec<u8>> {
-    let mut levels = vec![];
+pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Vec<u8> {
+    let mut levels = Vec::<Vec<u8>>::new();
     let [mut width, mut height] = dimensions;
-    let mut previous = pixels;
     while width > 1 || height > 1 {
-        let next = downsample(previous, width, height);
+        let source = levels.last().map_or(pixels, Vec::as_slice);
+        let next = downsample(source, width, height);
         levels.push(next);
         width = (width / 2).max(1);
         height = (height / 2).max(1);
-        previous = levels.last().context("Missing generated mip level")?;
     }
     let header = header(
         [dimensions[0] as u16, dimensions[1] as u16, 1],
@@ -35,7 +33,7 @@ pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Result<Vec<u8>> {
         output.extend_from_slice(level);
     }
     output.extend_from_slice(pixels);
-    Ok(output)
+    output
 }
 
 /// Encode the header for a linear-filtered 64³ volume without mipmaps.

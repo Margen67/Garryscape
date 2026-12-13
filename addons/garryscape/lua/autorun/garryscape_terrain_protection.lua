@@ -4,7 +4,9 @@ local previewMap = game.GetMap():lower() == "garryscape";
 ---@param ent Entity?
 ---@return boolean
 local function isTerrain(ent)
-    return ent ~= nil and IsValid(ent) and ent:GetNW2Bool("GarryscapeTerrain");
+    if not IsValid(ent) then return false; end
+    ---@cast ent Entity
+    return ent:GetNW2Bool("GarryscapeTerrain");
 end
 
 ---@param ply Player
@@ -204,7 +206,7 @@ if CLIENT then
     hook.Add("EntityRemoved", distanceTimer, function(ent) hiddenScenery[ent] = nil; end);
     timer.Create(distanceTimer, 0.1, 0, updateVisibility);
 
-    ---@alias GarryscapeModelLabel {[1]: integer, [2]: number[], [3]: string[]?}
+    ---@alias GarryscapeModelLabel {[1]: integer, [2]: number[], [3]: string[]}
     ---@type {position: Vector, texts: table<string, string>}[]
     local labels = {};
     ---@type string[]
@@ -239,7 +241,7 @@ if CLIENT then
                 groups[key] = group;
                 labels[#labels + 1] = group;
             end
-            local surfaces = item[3] or {"none"};
+            local surfaces = item[3];
             surfaces[#surfaces + 1] = "all";
             for _, soil in ipairs(surfaces) do
                 local previous = group.texts[soil];
@@ -333,11 +335,10 @@ if CLIENT then
         return ent, trace;
     end;
 
-    -- Keep the stock context-menu behavior for props and other entities.
     local openEntityMenu = properties.OpenEntityMenu;
     ---@diagnostic disable-next-line: name-style-check, duplicate-set-field
     properties.OpenEntityMenu = function(ent, trace)
-        if isTerrain(ent) or (ent and IsValid(ent) and ent:GetNW2Bool("GarryscapeScenery")) then
+        if isTerrain(ent) or (IsValid(ent) and ent:GetNW2Bool("GarryscapeScenery")) then
             print("[Garryscape] Model: " .. (ent:GetModel() or "Unknown model"));
             return;
         end
@@ -352,7 +353,7 @@ if CLIENT then
             if IsValid(panel) and panel:IsWorldClicker() and IsValid(LocalPlayer()) then
                 local ent = properties.GetHovered(MainEyePos(), LocalPlayer():GetAimVector());
                 if isTerrain(ent) and not terrainGlow:GetBool() then return; end
-                if ent and IsValid(ent) and ent:GetNW2Bool("GarryscapeScenery")
+                if IsValid(ent) and ent:GetNW2Bool("GarryscapeScenery")
                     and (hiddenScenery[ent] or not sceneryGlow:GetBool()) then
                     return;
                 end

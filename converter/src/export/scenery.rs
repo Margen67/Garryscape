@@ -7,9 +7,7 @@ use crate::{
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
-    scenery::{
-        model_collision, CollisionComplexity, ModelCollision, Placement, SolidMode, VisualCaps,
-    },
+    scenery::{CollisionComplexity, ModelCollision, Placement, SolidMode, VisualCaps},
     terrain,
     textures::{Texture, Textures},
 };
@@ -56,9 +54,6 @@ struct Asset {
     /// Whether this variant is only used as batch input.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     batch_only: bool,
-    /// Optional alpha applied to a translucent pane entity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    render_alpha: Option<u8>,
     /// Compilation input directory relative to the namespace output root.
     source: String,
     /// Cache sequence compiled into this model, when present.
@@ -218,18 +213,16 @@ struct SolidGroup {
     passable: bool,
     /// Region-space grid coordinates for visibility culling.
     cell: [i32; 2],
-    /// Entity alpha shared by panes in this batch.
-    render_alpha: Option<u8>,
 }
 
 #[derive(Default)]
 /// Geometry for the static render and collision batches in one region.
 struct Batches {
-    /// Existing render-only scenery batches.
+    /// Render-only scenery batches.
     nonsolid: Batch,
     /// Textures used by the render-only batches.
     nonsolid_textures: BTreeSet<String>,
-    /// Solid batches grouped by physics material, player clipping, cell, and opacity.
+    /// Solid batches grouped by physics material, player clipping and cell.
     solid: BTreeMap<SolidGroup, Vec<Batch>>,
 }
 
@@ -283,11 +276,6 @@ impl Batches {
                     surface: asset.surface_prop.clone(),
                     passable: place.passable_to_players,
                     cell,
-                    render_alpha: if can_batch_render {
-                        asset.render_alpha
-                    } else {
-                        None
-                    },
                 })
                 .or_default();
             if batches
@@ -324,7 +312,7 @@ fn can_batch_solid(animation: Option<u16>, materials: &[String]) -> bool {
 #[rustc_unchecked_type_alias]
 type MaterialCatalog = BTreeMap<usize, String>;
 
-/// Read deferred definitions, adopting previously named VMTs on the first rebuild.
+/// Recover the material catalog from existing VMTs if its metadata is missing.
 fn read_material_catalog(path: &Path, directory: &Path) -> Result<MaterialCatalog> {
     match fs::read(path) {
         Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
@@ -383,12 +371,6 @@ struct Instance {
     collision_only: bool,
     /// Whether players can move through the physics mesh.
     passable_to_players: bool,
-    /// Usable ladder endpoints in local Source units.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ladder: Option<[f32; 2]>,
-    /// Optional alpha applied when spawning this pane.
-    #[serde(rename = "renderAlpha", skip_serializing_if = "Option::is_none")]
-    render_alpha: Option<u8>,
 }
 
 /// Native ladder origin and climb range for batched geometry.
@@ -1153,7 +1135,7 @@ fn used_render_materials(
     clippy::float_arithmetic,
     reason = "export one region's model assets, material dependencies and placements together"
 )]
-/// Export static scenery models and their shared textures.
+/// Export scenery models, native animations and shared textures.
 pub(crate) fn write(
     cache: &mut Cache,
     root: &Path,
@@ -1167,11 +1149,11 @@ pub(crate) fn write(
     skip_collision: bool,
     preview_model: Option<&str>,
     placements: Vec<Placement>,
+    model_surfaces: &BTreeMap<u16, ModelCollision>,
     native: &mut Textures,
     texture_surfaces: &BTreeMap<i32, String>,
     texture_writer: &mut TextureWriter,
 ) -> Result<Export> {
-    let model_surfaces = model_collision()?;
     let default_collision = ModelCollision::default();
     let cache_key = format!("{fingerprint:08x}");
     let images = root.join("materials/garryscape").join(namespace);
@@ -1191,7 +1173,6 @@ pub(crate) fn write(
     for mut placement in placements {
         if skip_collision {
             placement.solid = false;
-            placement.ladder = None;
         } else {
             if let Some(heights) = placement.ladder {
                 result.ladders.push(Ladder {
@@ -1242,8 +1223,11 @@ pub(crate) fn write(
         let cache_id = model_id.to_string();
         let preview_by_id = preview_model == Some(cache_id.as_str());
         let preview_prefix = format!("models/garryscape/{path}/");
-        let preview_candidate = preview_by_id
-            || preview_model.is_some_and(|selection| selection.starts_with(&preview_prefix));
+        let preview_suffix = preview_model
+            .filter(|selection| preview_by_id || selection.starts_with(&preview_prefix))
+            .map_or_else(String::new, |selection| {
+                format!("-preview-{:08x}", crc32fast::hash(selection.as_bytes()))
+            });
         let material_root = format!("materials/models/garryscape/{path}");
         let materials = root.join(&material_root);
         let catalog_path = format!("materialsrc/scenery/{model_id}.json");
@@ -1279,14 +1263,6 @@ pub(crate) fn write(
                     collision_enabled,
                     part_index,
                 ))?);
-                let preview_suffix = if preview_candidate {
-                    format!(
-                        "-preview-{:08x}",
-                        crc32fast::hash(preview_model.unwrap_or_default().as_bytes())
-                    )
-                } else {
-                    String::new()
-                };
                 let source =
                     format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}{preview_suffix}");
                 let source_dir = root.join(&source);
@@ -1541,9 +1517,9 @@ pub(crate) fn write(
                             let texture_file = images.join(format!("{texture_name}.vtf"));
                             if !texture_file.is_file() {
                                 let encoded = if uses_palette {
-                                    vtf::encode(&palette(), [256; 2])?
+                                    vtf::encode(&palette(), [256; 2])
                                 } else {
-                                    vtf::encode(&[255; 4], [1; 2])?
+                                    vtf::encode(&[255; 4], [1; 2])
                                 };
                                 fs::write(texture_file, encoded)?;
                             }
@@ -1665,9 +1641,7 @@ pub(crate) fn write(
                     }
                 }
                 let collision = part_solid.then(|| dmx::SceneryCollision {
-                    triangles: collision_geometry
-                        .filter(|geometry| !geometry.is_empty())
-                        .unwrap_or_else(|| triangles.clone()),
+                    triangles: collision_geometry.unwrap_or_else(|| triangles.clone()),
                     complexity: if glass
                         && pane_depth(
                             triangles
@@ -1687,7 +1661,6 @@ pub(crate) fn write(
                     prisms,
                 });
                 let animation = variant.animation.filter(|_| !frames.is_empty());
-                let render_alpha = None;
                 let batch_nonsolid = animation.is_none()
                     && (!skip_collision || !glass || config.glass_alpha.is_none());
                 let batch_only = !preview_selected
@@ -1722,7 +1695,6 @@ pub(crate) fn write(
                     surface_prop: surface.to_owned(),
                     solid: preview_solid,
                     batch_only,
-                    render_alpha,
                     source,
                     animation,
                     materials: asset_materials,
@@ -1767,7 +1739,6 @@ pub(crate) fn write(
             &format!("modelsrc/regions/{region_id}/source/nonsolid_{index}"),
             "none",
             false,
-            None,
             batches.nonsolid_textures.clone(),
             root,
             max_triangles,
@@ -1778,10 +1749,7 @@ pub(crate) fn write(
         let kind = if group.passable { "passable" } else { "solid" };
         let surface = &group.surface;
         for (index, partition) in partitions.into_iter().enumerate() {
-            let stem = group.render_alpha.map_or_else(
-                || format!("{kind}_{surface}_{east}_{north}_{index}"),
-                |alpha| format!("{kind}_{surface}_{east}_{north}_{index}_alpha{alpha}"),
-            );
+            let stem = format!("{kind}_{surface}_{east}_{north}_{index}");
             let textures = partition.textures().clone();
             add_batch(
                 &mut result,
@@ -1791,7 +1759,6 @@ pub(crate) fn write(
                 &format!("modelsrc/regions/{region_id}/source/{stem}"),
                 surface,
                 group.passable,
-                group.render_alpha,
                 textures,
                 root,
                 max_triangles,
@@ -1830,7 +1797,6 @@ fn add_batch(
     source: &str,
     surface: &str,
     passable: bool,
-    render_alpha: Option<u8>,
     textures: BTreeSet<String>,
     root: &Path,
     cap: NonZeroUsize,
@@ -1848,8 +1814,6 @@ fn add_batch(
             solid,
             collision_only,
             passable_to_players: passable,
-            ladder: None,
-            render_alpha,
         });
         result.materials.extend(materials.iter().cloned());
         result.textures.extend(textures.iter().cloned());
@@ -1858,7 +1822,6 @@ fn add_batch(
             surface_prop: surface.to_owned(),
             solid,
             batch_only: false,
-            render_alpha,
             source: source.to_owned(),
             animation: None,
             materials,
@@ -1929,8 +1892,6 @@ fn add_asset(
             solid: false,
             collision_only: false,
             passable_to_players: false,
-            ladder: None,
-            render_alpha: asset.render_alpha,
         });
     }
     export.models.push(asset);

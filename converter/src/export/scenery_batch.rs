@@ -504,19 +504,6 @@ impl Batch {
                 collision.pieces
             )?;
         }
-        for entry in fs::read_dir(source)? {
-            let obsolete = entry?.path();
-            if obsolete
-                .extension()
-                .is_some_and(|extension| extension == "smd")
-                && obsolete
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("reference_"))
-            {
-                super::remove_generated_file(&obsolete)?;
-            }
-        }
         fs::write(source.join("model.qc"), qc)?;
         Ok(Some((outputs, collision.pieces != 0)))
     }

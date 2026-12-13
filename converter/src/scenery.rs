@@ -634,8 +634,8 @@ pub(crate) fn load(
     world: &World,
     scale: f32,
     map: Vec<Locations>,
+    collision: &BTreeMap<u16, ModelCollision>,
 ) -> Result<Scene> {
-    let collision = model_collision()?;
     let mut result = Vec::new();
     let mut ambience = Vec::new();
     let definitions = map

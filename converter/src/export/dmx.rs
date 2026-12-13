@@ -1235,7 +1235,6 @@ fn write_scenery_animation(
     }
     qc.push_str("}\n");
     let sequence = sequence_body.ok_or_else(|| anyhow::anyhow!("No visible scenery poses"))?;
-    super::remove_generated_file(&source.join("sequence.smd"))?;
     let repeat = if looping { "loop " } else { "" };
     let frame_count = tick.saturating_add(1);
     writeln!(

@@ -377,6 +377,12 @@ pub(crate) fn build(
                             materials.push(surface);
                             i
                         });
+                    let unit = 0.5 * scale;
+                    // Keep the native UV phase, subtracting whole repeats for Source precision.
+                    let phase = [
+                        (world.x as f32 * 8192. / floor.scale).fract(),
+                        (world.y as f32 * 8192. / floor.scale).fract(),
+                    ];
                     let vertices = core::array::from_fn(|i| {
                         let index = f[i + 1];
                         let (xy, w) = points[if index < 4 {
@@ -394,7 +400,6 @@ pub(crate) fn build(
                             heights
                         };
                         let z = terrain::hd_height(vertex_heights, xy);
-                        let unit = 0.5 * scale;
                         let pos = [
                             (x as f32 + xy[0] - 32.) * 128. * unit,
                             (y as f32 + xy[1] - 32.) * 128. * unit,
@@ -403,12 +408,6 @@ pub(crate) fn build(
                         let normal = terrain::normalize(core::array::from_fn(|c| {
                             (0..4).map(|j| normals[j][c] * w[j]).sum()
                         }));
-                        // Preserve the client's world-space UV frequency AND phase. Only
-                        // subtract whole repeats to keep the Source float UV range small.
-                        let phase = [
-                            (world.x as f32 * 8192. / floor.scale).fract(),
-                            (world.y as f32 * 8192. / floor.scale).fract(),
-                        ];
                         let uv = [
                             (x as f32 + xy[0]) * 128. / floor.scale + phase[0],
                             (y as f32 + xy[1]) * 128. / floor.scale + phase[1],
