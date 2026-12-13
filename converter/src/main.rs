@@ -655,7 +655,7 @@ fn outputs_present(
             );
         if model.get("batchOnly").and_then(serde_json::Value::as_bool) == Some(true) {
             if !source.join("asset.json").is_file()
-                || (prop != "none" && !source.join(export::scenery::BATCH_GEOMETRY_FILE).is_file())
+                || !source.join(export::scenery::BATCH_GEOMETRY_FILE).is_file()
             {
                 return Ok(false);
             }

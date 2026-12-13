@@ -73,16 +73,16 @@ struct Asset {
     textures: BTreeSet<String>,
 }
 
-/// Cached local geometry used to assemble solid batches across multiple regions.
+/// Cached local geometry used to assemble scenery batches across multiple regions.
 struct BatchGeometry {
     /// Render triangles with indices into the asset's materials.
     triangles: Vec<Triangle>,
-    /// Unsolved collision shared by placements of this variant.
-    collision: dmx::SceneryCollision,
+    /// Unsolved collision shared by solid placements of this variant.
+    collision: Option<dmx::SceneryCollision>,
 }
 
 /// Cache format prefix for reusable scenery geometry.
-const BATCH_HEADER: &[u8] = b"garryscape-batch\x01";
+const BATCH_HEADER: &[u8] = b"garryscape-batch\x02";
 
 /// Three vertices with eight 32-bit components, a material ID, and a flags byte.
 const TRIANGLE_BYTES: usize = 101;
@@ -125,28 +125,44 @@ fn read_batch_triangles(reader: &mut Reader<'_>) -> Result<Vec<Triangle>> {
 }
 
 /// Read the versioned mesh cache and its small collision fitting recipe.
-fn read_batch(path: &Path) -> Result<BatchGeometry> {
+fn read_batch(path: &Path, materials: usize, solid: bool) -> Result<BatchGeometry> {
     let bytes = fs::read(path)?;
     let payload = bytes
         .strip_prefix(BATCH_HEADER)
         .context("Unknown scenery batch cache version")?;
     let mut reader = Reader::new(payload);
+    ensure!(
+        reader.u8()? == u8::from(solid),
+        "Unexpected collision flag in scenery batch"
+    );
     let triangles = read_batch_triangles(&mut reader)?;
-    let collision_triangles = read_batch_triangles(&mut reader)?;
-    let (complexity, max_pieces, profile, prisms) = serde_json::from_slice(
-        payload
-            .get(reader.position..)
-            .context("Missing scenery batch collision recipe")?,
-    )?;
-    Ok(BatchGeometry {
-        triangles,
-        collision: dmx::SceneryCollision {
+    ensure!(
+        triangles
+            .iter()
+            .all(|triangle| triangle.material < materials),
+        "Unknown material ID in scenery batch"
+    );
+    let collision = if solid {
+        let collision_triangles = read_batch_triangles(&mut reader)?;
+        let (complexity, max_pieces, profile, prisms) = serde_json::from_slice(
+            payload
+                .get(reader.position..)
+                .context("Missing scenery batch collision recipe")?,
+        )?;
+        Some(dmx::SceneryCollision {
             triangles: collision_triangles,
             complexity,
             max_pieces,
             profile,
             prisms,
-        },
+        })
+    } else {
+        reader.finish()?;
+        None
+    };
+    Ok(BatchGeometry {
+        triangles,
+        collision,
     })
 }
 
@@ -157,8 +173,12 @@ fn read_batch(path: &Path) -> Result<BatchGeometry> {
 )]
 fn write_batch(path: &Path, geometry: &BatchGeometry) -> Result<()> {
     let mut bytes = BATCH_HEADER.to_vec();
-    let collision = &geometry.collision;
-    for mesh in [&geometry.triangles, &collision.triangles] {
+    bytes.push(u8::from(geometry.collision.is_some()));
+    let collision_triangles = geometry
+        .collision
+        .iter()
+        .map(|collision| &collision.triangles);
+    for mesh in once(&geometry.triangles).chain(collision_triangles) {
         bytes.reserve(mesh.len().saturating_mul(TRIANGLE_BYTES));
         bytes.extend_from_slice(&u32::try_from(mesh.len())?.to_be_bytes());
         for face in mesh {
@@ -175,15 +195,17 @@ fn write_batch(path: &Path, geometry: &BatchGeometry) -> Result<()> {
             );
         }
     }
-    serde_json::to_writer(
-        &mut bytes,
-        &(
-            collision.complexity,
-            collision.max_pieces,
-            collision.profile,
-            &collision.prisms,
-        ),
-    )?;
+    if let Some(collision) = geometry.collision.as_ref() {
+        serde_json::to_writer(
+            &mut bytes,
+            &(
+                collision.complexity,
+                collision.max_pieces,
+                collision.profile,
+                &collision.prisms,
+            ),
+        )?;
+    }
     super::publish_texture_file(path, &bytes)
 }
 
@@ -212,6 +234,24 @@ struct Batches {
 }
 
 impl Batches {
+    /// Place a prepared variant in the region's solid or render-only batches.
+    fn add_geometry<'placement>(
+        &mut self,
+        asset: &Asset,
+        geometry: BatchGeometry,
+        instances: &'placement [Placement],
+        materials: &[String],
+    ) -> Result<Vec<&'placement Placement>> {
+        if let Some(recipe) = geometry.collision {
+            self.add_solid(asset, &geometry.triangles, recipe, instances, materials)
+        } else {
+            self.nonsolid_textures
+                .extend(asset.textures.iter().cloned());
+            self.nonsolid.add(&geometry.triangles, instances, materials);
+            Ok(Vec::new())
+        }
+    }
+
     /// Add eligible placements to the matching collision batch.
     #[allow(
         clippy::float_arithmetic,
@@ -222,17 +262,17 @@ impl Batches {
     fn add_solid<'placement>(
         &mut self,
         asset: &Asset,
-        geometry: BatchGeometry,
+        triangles: &[Triangle],
+        recipe: dmx::SceneryCollision,
         instances: &'placement [Placement],
         materials: &[String],
     ) -> Result<Vec<&'placement Placement>> {
-        let triangles = &geometry.triangles;
         let can_batch_render = can_batch_solid(asset.animation, materials);
         let render_materials = if can_batch_render { materials } else { &[] };
         let collision = Rc::new(super::scenery_batch::Collider::new(
             asset.model.clone(),
             asset.animation.is_some(),
-            geometry.collision,
+            recipe,
         ));
         for place in instances {
             let [east, north, _] = place.position;
@@ -260,7 +300,7 @@ impl Batches {
                 .last_mut()
                 .context("Missing solid scenery batch")?
                 .add_solid(
-                    can_batch_render.then_some(triangles.as_slice()),
+                    can_batch_render.then_some(triangles),
                     place,
                     render_materials,
                     &asset.textures,
@@ -1251,17 +1291,19 @@ pub(crate) fn write(
                     format!("modelsrc/{cache_key}/{model_id}/{variant_key:08x}{preview_suffix}");
                 let source_dir = root.join(&source);
                 let metadata = source_dir.join("asset.json");
-                let cached = read_asset(&metadata, &source_dir, &images)?
-                    .filter(|asset| asset.surface_prop != "none")
-                    .and_then(|asset| {
+                let batch_geometry = source_dir.join(BATCH_GEOMETRY_FILE);
+                if batch_geometry.is_file() {
+                    let cached = read_asset(&metadata, &source_dir, &images)?.and_then(|asset| {
                         material_contents(&catalog, &asset).map(|data| (asset, data))
                     });
-                if let Some((asset, vmt_data)) = cached {
-                    let batch_geometry = source_dir.join(BATCH_GEOMETRY_FILE);
-                    if batch_geometry.is_file() {
-                        let geometry = read_batch(&batch_geometry)?;
+                    if let Some((asset, vmt_data)) = cached {
+                        let geometry = read_batch(
+                            &batch_geometry,
+                            vmt_data.len(),
+                            asset.surface_prop != "none",
+                        )?;
                         let remaining =
-                            batches.add_solid(&asset, geometry, &instances, &vmt_data)?;
+                            batches.add_geometry(&asset, geometry, &instances, &vmt_data)?;
                         record_labels(&mut result, &asset, &instances);
                         add_asset(&mut result, asset, remaining, &vmt_data, root)?;
                         continue;
@@ -1687,19 +1729,13 @@ pub(crate) fn write(
                     material_catalog: (!collision_only).then(|| catalog_path.clone()),
                     textures: asset_textures,
                 };
-                let remaining = if let Some(recipe) = collision {
+                let remaining = if collision.is_some() || batch_nonsolid {
                     let geometry = BatchGeometry {
                         triangles,
-                        collision: recipe,
+                        collision,
                     };
-                    write_batch(&source_dir.join(BATCH_GEOMETRY_FILE), &geometry)?;
-                    batches.add_solid(&asset, geometry, &instances, &vmt_data)?
-                } else if batch_nonsolid {
-                    batches
-                        .nonsolid_textures
-                        .extend(asset.textures.iter().cloned());
-                    batches.nonsolid.add(&triangles, &instances, &vmt_data);
-                    Vec::new()
+                    write_batch(&batch_geometry, &geometry)?;
+                    batches.add_geometry(&asset, geometry, &instances, &vmt_data)?
                 } else {
                     instances.iter().collect()
                 };

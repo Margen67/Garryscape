@@ -388,27 +388,32 @@ impl Batch {
             .get()
             .min(dmx::MAX_UNWELDED_TRIANGLES)
             .saturating_mul(BATCH_BODIES);
-        let mut material_totals = BTreeMap::<usize, usize>::new();
-        let mut batches = BTreeMap::<(usize, usize), Self>::new();
+        let mut groups: Vec<_> = self
+            .materials
+            .chunks(MATERIAL_LIMIT)
+            .map(|_| (vec![Self::default()], [None; MATERIAL_LIMIT]))
+            .collect();
         for mut face in self.faces {
-            let group = face.material / MATERIAL_LIMIT;
-            let total = material_totals.entry(group).or_default();
-            let batch = batches
-                .entry((group, *total / triangle_budget))
-                .or_default();
-            *total = total.saturating_add(1);
-            let material = &self.materials[face.material];
-            face.material = *batch
-                .material_ids
-                .entry(material.clone())
-                .or_insert_with(|| {
-                    let index = batch.materials.len();
-                    batch.materials.push(material.clone());
-                    index
-                });
+            let &mut (ref mut batches, ref mut remap) = &mut groups[face.material / MATERIAL_LIMIT];
+            let mut last = batches.len() - 1;
+            if batches[last].faces.len() == triangle_budget {
+                batches.push(Self::default());
+                remap.fill(None);
+                last += 1;
+            }
+            let batch = &mut batches[last];
+            face.material = *remap[face.material % MATERIAL_LIMIT].get_or_insert_with(|| {
+                let index = batch.materials.len();
+                batch.materials.push(self.materials[face.material].clone());
+                index
+            });
             batch.faces.push(face);
         }
-        batches.into_values().collect()
+        groups
+            .into_iter()
+            .flat_map(|(batches, _)| batches)
+            .filter(|batch| !batch.faces.is_empty())
+            .collect()
     }
 
     /// Write the region model and its deduplicated materials.
@@ -519,7 +524,63 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_boxes, BoxBounds};
+    use super::{merge_boxes, Batch, BoxBounds, BATCH_BODIES, MATERIAL_LIMIT};
+    use crate::region::{Triangle, Vertex};
+    use core::{iter, num::NonZeroUsize};
+
+    #[test]
+    fn render_partitions_keep_local_material_order() {
+        let make_face = |material| Triangle {
+            vertices: [Vertex {
+                pos: [0.; 3],
+                normal: [0., 0., 1.],
+                uv: [0.; 2],
+            }; 3],
+            material,
+            water: false,
+            underwater: false,
+            overhead: false,
+        };
+        let batch = Batch {
+            materials: (0..=MATERIAL_LIMIT)
+                .map(|index| index.to_string())
+                .collect(),
+            faces: [MATERIAL_LIMIT, 5]
+                .into_iter()
+                .chain(iter::repeat_n(2, BATCH_BODIES))
+                .chain(iter::once(5))
+                .map(make_face)
+                .collect(),
+            ..Batch::default()
+        };
+        let partitions = batch.render_partitions(NonZeroUsize::MIN);
+        let actual: Vec<_> = partitions
+            .iter()
+            .map(|partition| {
+                let materials = partition
+                    .materials
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let indices = partition
+                    .faces
+                    .iter()
+                    .map(|face| face.material)
+                    .collect::<Vec<_>>();
+                (materials, indices)
+            })
+            .collect();
+        let rest = iter::repeat_n(1, BATCH_BODIES.saturating_sub(1));
+        let other_group = MATERIAL_LIMIT.to_string();
+        assert_eq!(
+            actual,
+            [
+                (vec!["5", "2"], iter::once(0).chain(rest).collect()),
+                (vec!["2", "5"], vec![0, 1]),
+                (vec![other_group.as_str()], vec![0]),
+            ]
+        );
+    }
 
     #[test]
     #[allow(clippy::float_cmp, reason = "compare exact test geometry")]
