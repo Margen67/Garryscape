@@ -51,6 +51,8 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 ---@class GarryscapePlaceholder
 ---@field id integer
 ---@field position number[]
+
+---@type GarryscapePreviewConfig?
 local config = util.JSONToTable(manifest, true) --[[@as GarryscapePreviewConfig?]];
 ---@type ConVar?
 local terrainDistance;
@@ -58,6 +60,7 @@ if config and config.regionSize then
     local distance = CreateConVar("garryscape_terrain_draw_distance", "5",
         bit.bor(FCVAR_ARCHIVE, FCVAR_REPLICATED), "Terrain draw radius in regions.", 0, 5);
     terrainDistance = distance;
+    ---@diagnostic disable-next-line: name-style-check
     concommand.Add("garryscape_set_terrain_draw_distance", function(ply, _, args)
         if IsValid(ply) and not (ply:IsSuperAdmin() or ply:IsListenServerHost()) then return; end
         local radius = tonumber(args[1]);
@@ -321,6 +324,7 @@ end
 ---@param regionOrigin Vector
 ---@return Entity[]
 local function spawnRegionTerrain(region, regionOrigin)
+    ---@type Entity[]
     local terrain = {};
     for _, entry in ipairs(region.models) do
         local model = entry.model;
@@ -463,7 +467,7 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
         blocker:SetRenderMode(RENDERMODE_NONE);
         blocker:PhysicsInitBox(Vector(-half, -half, mapBottom), Vector(half, half, mapTop));
         blocker:SetSolid(SOLID_VPHYSICS);
-        blocker:EnableCustomCollisions(true);
+        blocker:EnableCustomCollisions();
         local phys = blocker:GetPhysicsObject();
         if IsValid(phys) then phys:EnableMotion(false); end
         return {blocker};
@@ -481,6 +485,7 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
 
     local function update(x, y, radius)
         local shift = Vector((centerX - x) * regionSize, (centerY - y) * regionSize, 0);
+        ---@type table<string, Entity[]>
         local nextActive = {};
         for sourceX = x - radius, x + radius do
             for sourceY = y - radius, y + radius do
@@ -578,11 +583,12 @@ local function spawnTerrain()
         spawnSingleModel(previewAssets, selection);
         return;
     end
-    if config.regionSize then
-        SetGlobalFloat("GarryscapeStaticRegionSize", config.terrainOnly and 0 or config.regionSize);
+    local regionSize = config.regionSize;
+    if regionSize then
+        SetGlobalFloat("GarryscapeStaticRegionSize", config.terrainOnly and 0 or regionSize);
     end
-    if config.terrainOnly and config.regionSize and terrainDistance then
-        startTerrainStreaming(config.regionSize, config.skipCollision == true, terrainDistance);
+    if config.terrainOnly and regionSize and terrainDistance then
+        startTerrainStreaming(regionSize, config.skipCollision == true, terrainDistance);
         return;
     end
     ---@type {position: Vector, outward: Vector, heights: number[]}[]

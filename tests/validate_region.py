@@ -255,12 +255,12 @@ def validate(root: str | Path) -> None:
     liquid_material_ids = {
         str(index) for index in manifest["materialIds"] if manifest["materials"][index]["water"]
     }
-    expected = set()
+    expected_surfaces: set[str] = set()
     for index in manifest["materialIds"]:
         surface = manifest["materials"][index]
         prop = mapping.get(str(surface["texture"]), "concrete")
-        expected.add(surface.get("liquid", prop))
-    assert {entry["surfaceProp"] for entry in manifest["models"]} == expected
+        expected_surfaces.add(surface.get("liquid", prop))
+    assert {entry["surfaceProp"] for entry in manifest["models"]} == expected_surfaces
     for volume in water_volumes:
         top = volume["surface"]
         bottom = volume["bottom"]
@@ -268,7 +268,7 @@ def validate(root: str | Path) -> None:
         assert len({point[2] for point in top}) == 1
         assert bottom == math.floor(bottom)
         assert bottom < top[0][2]
-        assert volume["liquid"] in expected & liquids
+        assert volume["liquid"] in expected_surfaces & liquids
     if region == "48_48" and water_volumes:
         assert len(water_volumes) == 2
     if bounds := manifest["waterBounds"]:

@@ -106,6 +106,7 @@ end
 ---@param state GarryscapeAmbientState
 ---@param listener Vector
 ---@param gain number
+---@return number
 local function audibleVolume(state, listener, gain)
     local source = state.source;
     if math.abs(listener.z - state.point.z) > tileSize then return 0; end
@@ -160,6 +161,7 @@ end
 
 ---@param point Vector
 ---@param bounds number[]
+---@return boolean
 local function inside(point, bounds)
     return point.x > bounds[1] and point.y >= bounds[2] and point.x <= bounds[3] and point.y < bounds[4];
 end
@@ -221,8 +223,12 @@ local nextAmbience = {};
 ---@param gain number
 ---@param now number
 local function updateNearbyAmbience(listener, gain, now)
-    local column = gain > 0 and ambience[math.floor(listener.x / ambientCellSize)];
-    local nearby = column and column[math.floor(listener.y / ambientCellSize)];
+    ---@type GarryscapeAmbientState[]?
+    local nearby;
+    if gain > 0 then
+        local column = ambience[math.floor(listener.x / ambientCellSize)];
+        if column then nearby = column[math.floor(listener.y / ambientCellSize)]; end
+    end
     if nearby then
         for _, state in ipairs(nearby) do
             local volume = audibleVolume(state, listener, gain);

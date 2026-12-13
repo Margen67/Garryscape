@@ -148,12 +148,20 @@ end
 FCVAR_ARCHIVE, FCVAR_REPLICATED = 128, 8192;
 bit = {bor = function() return 8320; end};
 concommand = {Add = function() end};
-SetGlobalFloat = function() end;
-SetGlobalVector = function() end;
-SetGlobalInt = function(key, value)
+--- Stub a global float write.
+---@diagnostic disable-next-line: name-style-check
+function SetGlobalFloat() end
+--- Stub a global vector write.
+---@diagnostic disable-next-line: name-style-check
+function SetGlobalVector() end
+--- Capture the active terrain radius.
+---@param key string
+---@param value integer
+---@diagnostic disable-next-line: name-style-check
+function SetGlobalInt(key, value)
     assert(key == "GarryscapeTerrainRadius");
     activeTerrainRadius = value;
-end;
+end
 MOVETYPE_NOCLIP = 8;
 MOVETYPE_NONE, SOLID_NONE = 0, 0;
 ents = {

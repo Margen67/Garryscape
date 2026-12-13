@@ -53,6 +53,9 @@ if CLIENT then
     hook.Add("AddToolMenuCategories", "Garryscape.Settings", function()
         spawnmenu.AddToolCategory("Utilities", "Garryscape", "Garryscape");
     end);
+    ---@class GarryscapeTerrainRadiusSlider : DNumSlider
+    ---@field OnValueChanged fun(slider: GarryscapeTerrainRadiusSlider, value: number)
+
     hook.Add("PopulateToolMenu", "Garryscape.Settings", function()
         ---@diagnostic disable-next-line: deprecated
         spawnmenu.AddToolMenuOption("Utilities", "Garryscape", "GarryscapeSettings", "Settings", "", "", function(panel)
@@ -68,10 +71,14 @@ if CLIENT then
             panel:NumSlider("Scenery draw distance (0 = unlimited)", "garryscape_scenery_draw_distance",
                 0, sceneryDistanceMaximum, 0);
             local terrainDistance = GetConVar("garryscape_terrain_draw_distance");
+            -- The slider sends a command instead of binding a client ConVar.
+            ---@diagnostic disable-next-line: param-type-mismatch
             local radius = panel:NumSlider("Terrain draw distance (regions)", nil, 0, 5, 0);
+            ---@cast radius GarryscapeTerrainRadiusSlider
             radius:SetDefaultValue(5);
             radius:SetValue(terrainDistance and terrainDistance:GetInt() or 5);
             radius:SetEnabled(terrainDistance ~= nil);
+            ---@diagnostic disable-next-line: name-style-check
             radius.OnValueChanged = function(_, value)
                 local rounded = math.Round(value);
                 if terrainDistance and rounded ~= terrainDistance:GetInt() then
@@ -113,6 +120,7 @@ if CLIENT then
         if not state then return; end
         if IsValid(ent) then
             if ent.RenderOverride == suppressSceneryDraw then
+                ---@diagnostic disable-next-line: name-style-check
                 ent.RenderOverride = state.renderOverride;
             end
             ent:SetNoDraw(false);
@@ -130,6 +138,7 @@ if CLIENT then
     ---@param ent Entity
     ---@param eye Vector
     ---@param cutoff number
+    ---@return boolean
     local function sceneryOutOfRange(ent, eye, cutoff)
         -- Batched models can be offset well away from their region origin.
         local mins, maxs = ent:GetRenderBounds();
@@ -159,6 +168,8 @@ if CLIENT then
             viewRegion = Vector(
                 math.floor(eye.x / regionSize + 0.5), math.floor(eye.y / regionSize + 0.5), 0);
         end
+        -- The GLua library does not type the iterator callback's returns.
+        ---@diagnostic disable-next-line: no-unknown
         for _, ent in ents.Iterator() do
             local scenery = range > 0 and ent:GetNW2Bool("GarryscapeScenery");
             local terrain = regionSize > 0 and ent:GetNW2Bool("GarryscapeTerrain");
@@ -177,6 +188,7 @@ if CLIENT then
                         state = {renderOverride = ent.RenderOverride};
                         hiddenScenery[ent] = state;
                         -- Networked effects can clear NoDraw between distance checks.
+                        ---@diagnostic disable-next-line: name-style-check
                         ent.RenderOverride = suppressSceneryDraw;
                     end
                     if state and not ent:GetNoDraw() then ent:SetNoDraw(true); end

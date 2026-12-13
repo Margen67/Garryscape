@@ -45,7 +45,7 @@ local function waterInView()
     local width, height = forward * horizontal, forward * vertical;
     local shift, limit = vector_origin, math.huge;
     if region.terrainOnly and region.regionSize then
-        shift = GetGlobalVector("GarryscapeTerrainOffset");
+        shift = GetGlobalVector("GarryscapeTerrainOffset", vector_origin);
         limit = GetGlobalInt("GarryscapeTerrainRadius", 5) * region.regionSize + 1;
     end
     for _, bounds in ipairs(viewBounds) do
@@ -53,8 +53,8 @@ local function waterInView()
             local offset = bounds.center + shift - view.origin;
             local half = bounds.half;
             if not (outsidePlane(offset, forward, half) or outsidePlane(offset, width + right, half)
-                or outsidePlane(offset, width - right, half) or outsidePlane(offset, height + up, half)
-                or outsidePlane(offset, height - up, half)) then return true; end
+                    or outsidePlane(offset, width - right, half) or outsidePlane(offset, height + up, half)
+                    or outsidePlane(offset, height - up, half)) then return true; end
         end
     end
     return false;
