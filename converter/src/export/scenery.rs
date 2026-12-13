@@ -1329,7 +1329,8 @@ pub(crate) fn write(
                         }
                     }
                 }
-                if frames.iter().all(|frame| frame.1 == triangles) {
+                let hidden = !frames.is_empty() && frames.iter().all(|frame| frame.1.is_empty());
+                if hidden || frames.iter().all(|frame| frame.1 == triangles) {
                     frames.clear();
                 }
                 let fallback = common_texture_surface(
@@ -1366,6 +1367,10 @@ pub(crate) fn write(
                 let installed_model = format!("models/garryscape/{path}/{stem}.mdl");
                 let preview_selected =
                     preview_by_id || preview_model == Some(installed_model.as_str());
+                if hidden && !part_solid && !preview_selected {
+                    continue;
+                }
+                let collision_only = hidden && !preview_selected;
                 let preview_solid = part_solid && preview_selected;
                 let mut asset_materials = Vec::new();
                 let mut vmt_data = Vec::new();
@@ -1391,6 +1396,8 @@ pub(crate) fn write(
                 let cap = config.visual_caps.filter(|_| !glass);
                 let back_whole_part = config.two_sided || (glass && !config.native_pane_sides);
                 let back_selected_textures = !config.two_sided_textures.is_empty();
+                let repair_mesh =
+                    !collision_only && (cap.is_some() || back_whole_part || back_selected_textures);
                 let filtered_collision = config.collision_textures.as_ref().map(|textures| {
                     triangles
                         .iter()
@@ -1405,11 +1412,8 @@ pub(crate) fn write(
                 });
                 let collision_geometry = filtered_collision
                     .filter(|faces| !faces.is_empty())
-                    .or_else(|| {
-                        (cap.is_some() || back_whole_part || back_selected_textures)
-                            .then(|| triangles.clone())
-                    });
-                if cap.is_some() || back_whole_part || back_selected_textures {
+                    .or_else(|| (collision_only || repair_mesh).then(|| triangles.clone()));
+                if repair_mesh {
                     let palette = |material: usize| {
                         bindings
                             .get(material)
@@ -1448,6 +1452,10 @@ pub(crate) fn write(
                             });
                         }
                     }
+                }
+                if collision_only {
+                    // Keep the bind geometry for clipping when every cache pose is invisible.
+                    triangles.clear();
                 }
                 let (render_bindings, render_colors) =
                     used_render_materials(&mut triangles, &mut frames, bindings, colors);
@@ -1515,7 +1523,10 @@ pub(crate) fn write(
                         };
                     let is_sunray = matches!(model_id, 36742 | 36743);
                     let effects = if glass { "\"$nodecal\" \"0\"\n" } else { "" };
-                    let cutout = if model_id == 11549 {
+                    let cutout = if hidden {
+                        // Single-model preview still needs a Source reference mesh for its bounds.
+                        "\"$translucent\" \"1\"\n\"$alpha\" \"0\"\n".to_owned()
+                    } else if model_id == 11549 {
                         format!("\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
                     } else if luminous {
                         format!("\"$translucent\" \"1\"\n\"$additive\" \"1\"\n\"$alpha\" \"{opacity}\"\n")
@@ -1659,7 +1670,10 @@ pub(crate) fn write(
                             exact_poses: config.exact_poses == Some(true),
                         }),
                         max_triangles,
-                    )?;
+                    )
+                    .with_context(|| {
+                        format!("Exporting scenery model {model_id}, animation {animation:?}")
+                    })?;
                 }
                 let asset = Asset {
                     model: installed_model,
@@ -1670,7 +1684,7 @@ pub(crate) fn write(
                     source,
                     animation,
                     materials: asset_materials,
-                    material_catalog: Some(catalog_path.clone()),
+                    material_catalog: (!collision_only).then(|| catalog_path.clone()),
                     textures: asset_textures,
                 };
                 let remaining = if let Some(recipe) = collision {

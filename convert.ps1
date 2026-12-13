@@ -149,7 +149,9 @@ function Install-RegionAudio {
     if ($LASTEXITCODE) { throw "Cache audio conversion failed (exit $LASTEXITCODE)." }
     foreach ($request in $requests) {
         $kind, $id = $request.Split(' ')
-        Copy-Asset (Join-Path $audio "$kind/$id.wav") (Join-Path $Staged "$relative/$key/$kind/$id.wav")
+        $wav = Join-Path $audio "$kind/$id.wav"
+        if ($kind -eq 'music' -and ![IO.File]::Exists($wav)) { continue }
+        Copy-Asset $wav (Join-Path $Staged "$relative/$key/$kind/$id.wav")
     }
     [IO.File]::WriteAllText((Join-Path $data 'audio_root.txt'), "$relative/$key/")
 }

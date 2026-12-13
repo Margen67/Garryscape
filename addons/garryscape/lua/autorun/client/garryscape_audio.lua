@@ -42,7 +42,7 @@ local ambientCellSize = anchor.regionSize;
 local origin = Vector(0, 0, -12000);
 ---@type table<number, table<number, GarryscapeAmbientState[]>>
 local ambience = {};
----@type {zone: GarryscapeMusicZone, origin: Vector}[]
+---@type {zone: GarryscapeMusicZone, origin: Vector, track: integer?}[]
 local music = {};
 
 ---@param state GarryscapeAmbientState
@@ -78,7 +78,8 @@ local function addRegion(region, offset)
         end
     end
     for _, zone in ipairs(region.world.music) do
-        music[#music + 1] = {zone = zone, origin = offset};
+        local available = file.Exists(audioRoot .. "music/" .. zone.id .. ".wav", "GAME");
+        music[#music + 1] = {zone = zone, origin = offset, track = available and zone.id or nil};
     end
 end
 
@@ -173,7 +174,7 @@ local function trackAt(listener)
             for _, bounds in ipairs(entry.zone.exclusions) do
                 if inside(point, bounds) then excluded = true; break; end
             end
-            if not excluded then return entry.zone.id; end
+            if not excluded then return entry.track; end
         end
     end
 end

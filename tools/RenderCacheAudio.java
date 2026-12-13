@@ -158,7 +158,10 @@ public final class RenderCacheAudio {
                         bank = new SoundBank(effects, archive(cache, data, master, 14));
                     }
                     Song song = Song.create(music, id, 0);
-                    if (song == null) throw new IOException("Missing music track " + id);
+                    if (song == null) {
+                        System.err.printf("Warning: music track %d is absent from the cache.%n", id);
+                        continue;
+                    }
                     writeSong(temporary, song, instruments, bank);
                 } else {
                     SynthSound synth = SynthSound.create(effects, id, 0);
