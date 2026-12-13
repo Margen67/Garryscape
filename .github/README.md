@@ -6,7 +6,7 @@ The Rust converter reads the native cache and exports a Blender preview launcher
 produce one region model per surface property. **No SMD and no cache decoding inside GMod.**
 
 The preview supports all four terrain floors and the underwater floor, scenery,
-NPC and item placeholders, regional ambience and music, and terrain streaming.
+NPC and item placeholders, regional ambience, and terrain streaming.
 
 ## Windows / PowerShell 7.4+
 
@@ -142,10 +142,10 @@ radius to one to test streaming with the nearest eight neighbors.
 Full conversions use the installed 2009Scape server configs for music zones,
 NPC spawn positions, and ground-item spawn positions. NPCs and items appear as
 placeholder models. Native scenery sound definitions come from the cache.
-The converter renders referenced sounds and music through the installed
-2009Scape client using Java 11 or newer. Use `-WorldConfig` or `-ClientJar` to
-point at a different installation. Garryscape settings control ambience and
-music volume separately.
+The converter uses the installed 2009Scape client and Java 11 or newer to
+export scenery sounds as WAV with their native PCM samples and sample rate.
+Music is exported as MIDI. Garry's Mod's built-in audio player cannot play
+MIDI. Use `-WorldConfig` or `-ClientJar` to point at a different installation.
 
 The terrain collision budgets are 20,000 DMX vertices, 10,000 DMX triangles,
 and 800,000 bytes of compiled `.phy` files across the region. Exceeding a

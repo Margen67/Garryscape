@@ -128,7 +128,7 @@ function Install-RegionAudio {
         Write-Warning 'Scenery audio requires Java 11+ and the installed 2009Scape client JAR. Pass -ClientJar PATH.'
         return
     }
-    $source = Join-Path $PSScriptRoot 'tools/RenderCacheAudio.java'
+    $source = Join-Path $PSScriptRoot 'tools/ExportCacheAudio.java'
     $inputs = Join-Path $NamespaceOutput 'modelsrc/audio-requests.txt'
     $relative = "sound/garryscape/$Name"
     $cacheDirectory = $Cache
@@ -145,15 +145,17 @@ function Install-RegionAudio {
     $key = [Convert]::ToHexString($audioHash).Substring(0, 16).ToLowerInvariant()
     $audio = Join-Path $NamespaceOutput "$relative/$key"
     [IO.File]::WriteAllLines($inputs, [string[]]($requests | Sort-Object))
-    & $java.Source --class-path $ClientJar $source $Cache $audio $inputs
-    if ($LASTEXITCODE) { throw "Cache audio conversion failed (exit $LASTEXITCODE)." }
-    foreach ($request in $requests) {
-        $kind, $id = $request.Split(' ')
-        $wav = Join-Path $audio "$kind/$id.wav"
-        if ($kind -eq 'music' -and ![IO.File]::Exists($wav)) { continue }
-        Copy-Asset $wav (Join-Path $Staged "$relative/$key/$kind/$id.wav")
+    $files = & $java.Source --class-path $ClientJar $source $Cache $audio $inputs
+    if ($LASTEXITCODE) { throw "Cache audio export failed (exit $LASTEXITCODE)." }
+    $playback = [ordered]@{}
+    foreach ($file in $files) {
+        $path = "$relative/$key/$file"
+        Copy-Asset (Join-Path $audio $file) (Join-Path $Staged $path)
+        if ($file -match '^(loops|effects|music)/\d+\.wav$') {
+            $playback[$file.Substring(0, $file.Length - 4)] = $path
+        }
     }
-    [IO.File]::WriteAllText((Join-Path $data 'audio_root.txt'), "$relative/$key/")
+    [IO.File]::WriteAllText((Join-Path $data 'audio_files.json'), (ConvertTo-Json -InputObject $playback -Compress))
 }
 
 function Invoke-RegionBuild {

@@ -5,8 +5,10 @@ local musicVolume = CreateClientConVar("garryscape_music_volume", "0.5", true, f
     "Volume of cache music.", 0, 1);
 if game.GetMap():lower() ~= "garryscape" then return; end
 
-local audioRoot = file.Read("data/garryscape/audio_root.txt", "GAME");
-if not audioRoot then return; end
+local audioFiles = file.Read("data/garryscape/audio_files.json", "GAME");
+if not audioFiles then return; end
+local paths = util.JSONToTable(audioFiles, true) --[[@as table<string, string>?]];
+if not paths then return; end
 
 ---@class GarryscapeAmbient
 ---@field position number[]
@@ -27,6 +29,8 @@ if not audioRoot then return; end
 ---@field source GarryscapeAmbient
 ---@field point Vector
 ---@field range number
+---@field loopPath? string
+---@field clipPaths string[]
 ---@field volume number
 ---@field loop? IGModAudioChannel
 ---@field clip? IGModAudioChannel
@@ -43,7 +47,7 @@ local ambientCellSize = anchor.regionSize;
 local origin = Vector(0, 0, -12000);
 ---@type table<number, table<number, GarryscapeAmbientState[]>>
 local ambience = {};
----@type {zone: GarryscapeMusicZone, origin: Vector, track: integer?}[]
+---@type {zone: GarryscapeMusicZone, origin: Vector, track: string?}[]
 local music = {};
 
 ---@param state GarryscapeAmbientState
@@ -68,10 +72,19 @@ end
 local function addRegion(region, offset)
     if not region.world then return; end
     for _, source in ipairs(region.world.ambience) do
-        if source.range > 0 then
+        local loopPath = source.loopSound and paths["loops/" .. source.loopSound];
+        ---@type string[]
+        local clipPaths = {};
+        for _, id in ipairs(source.clips) do
+            local path = paths["effects/" .. id];
+            if path then clipPaths[#clipPaths + 1] = path; end
+        end
+        if source.range > 0 and (loopPath or #clipPaths > 0) then
             local position = source.position;
             indexAmbient({
                 source = source,
+                loopPath = loopPath,
+                clipPaths = clipPaths,
                 point = offset + Vector(position[1], position[2], position[3]),
                 range = source.range * tileSize,
                 volume = 0
@@ -79,8 +92,7 @@ local function addRegion(region, offset)
         end
     end
     for _, zone in ipairs(region.world.music) do
-        local available = file.Exists(audioRoot .. "music/" .. zone.id .. ".wav", "GAME");
-        music[#music + 1] = {zone = zone, origin = offset, track = available and zone.id or nil};
+        music[#music + 1] = {zone = zone, origin = offset, track = paths["music/" .. zone.id]};
     end
 end
 
@@ -120,14 +132,13 @@ end
 ---@param volume number
 ---@param now number
 local function updateAmbience(state, volume, now)
-    local source = state.source;
     local volumeChanged = volume ~= state.volume;
     state.volume = volume;
     if state.loop and state.loop:IsValid() then
         if volumeChanged then state.loop:SetVolume(volume); end
-    elseif source.loopSound and not state.looping then
+    elseif state.loopPath and not state.looping then
         state.looping = true;
-        sound.PlayFile(audioRoot .. "loops/" .. source.loopSound .. ".wav", "noplay noblock", function(channel)
+        sound.PlayFile(state.loopPath, "noplay noblock", function(channel)
             state.looping = false;
             if not IsValid(channel) then return; end
             if state.volume == 0 then channel:Stop(); return; end
@@ -141,15 +152,15 @@ local function updateAmbience(state, volume, now)
         if volumeChanged then state.clip:SetVolume(volume); end
         return;
     end
-    if #source.clips == 0 or state.loadingClip then return; end
+    if #state.clipPaths == 0 or state.loadingClip then return; end
     if not state.time then
-        local minimum, maximum = source.delay[1], math.max(source.delay[1], source.delay[2]);
+        local minimum, maximum = state.source.delay[1], math.max(state.source.delay[1], state.source.delay[2]);
         state.time = now + math.Rand(minimum, maximum) * 0.02;
     elseif now >= state.time then
         state.time = nil;
         state.loadingClip = true;
-        local id = source.clips[math.random(#source.clips)];
-        sound.PlayFile(audioRoot .. "effects/" .. id .. ".wav", "noplay", function(channel)
+        local path = state.clipPaths[math.random(#state.clipPaths)];
+        sound.PlayFile(path, "noplay", function(channel)
             state.loadingClip = false;
             if not IsValid(channel) then return; end
             if state.volume == 0 then channel:Stop(); return; end
@@ -168,7 +179,7 @@ local function inside(point, bounds)
 end
 
 ---@param listener Vector
----@return integer?
+---@return string?
 local function trackAt(listener)
     for _, entry in ipairs(music) do
         local point = listener - entry.origin;
@@ -184,11 +195,11 @@ end
 
 ---@type IGModAudioChannel?
 local song;
----@type integer?
+---@type string?
 local currentTrack;
 local songGeneration, loadingSong = 0, false;
 
----@param track? integer
+---@param track? string
 local function updateMusic(track)
     if currentTrack ~= track then
         stop(song);
@@ -202,7 +213,7 @@ local function updateMusic(track)
     end
     local generation = songGeneration;
     loadingSong = true;
-    sound.PlayFile(audioRoot .. "music/" .. track .. ".wav", "noplay", function(channel)
+    sound.PlayFile(track, "noplay", function(channel)
         if generation ~= songGeneration then
             if IsValid(channel) then channel:Stop(); end
             return;
