@@ -74,6 +74,37 @@ function Copy-Asset {
     if (![IO.File]::Exists($Destination)) { [IO.File]::Copy($Source, $Destination) }
 }
 
+function Get-CompileInputHash {
+    param([string]$Path)
+
+    $digest = $compileInputHashes[$Path]
+    if (!$digest) {
+        $digest = (Get-FileHash -LiteralPath $Path).Hash
+        $compileInputHashes.Add($Path, $digest)
+    }
+    $digest
+}
+
+function Get-ModelCompileSignature {
+    param([string]$Qc, [string[]]$Materials, [bool]$Solid)
+
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add($toolSignature)
+    $lines.Add("solid=$Solid")
+    $lines.Add((Get-CompileInputHash $Qc))
+    $references = [regex]::Matches([IO.File]::ReadAllText($Qc), '"([^"\r\n]+\.dmx)"')
+    foreach ($file in ($references | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)) {
+        $digest = Get-CompileInputHash (Join-Path ([IO.Path]::GetDirectoryName($Qc)) $file)
+        $lines.Add("$file $digest")
+    }
+    foreach ($material in ($Materials | Sort-Object -Unique)) {
+        $digest = Get-CompileInputHash (Join-Path $namespaceOutput $material)
+        $lines.Add("$material $digest")
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+}
+
 function Install-RegionAudio {
     param([string]$Staged, [string]$NamespaceOutput)
 
@@ -243,75 +274,48 @@ function Invoke-RegionBuild {
     $complete = Join-Path $build 'complete.json'
     $compiled = Join-Path $build 'compiled.json'
     $toolMarker = Join-Path $build 'compiled-tool.txt'
-    $compilerFlags = '-fastbuild', '-verbose'
-    $toolHash = (Get-FileHash -LiteralPath $StudioMdl).Hash
-    $toolSignature = "$toolHash $($compilerFlags -join ' ')"
-    $missingOutputs = foreach ($entry in $manifest.models) {
-        $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
-        $expected = if ($entry.solid) { $required + '.phy' } else { $required }
-        foreach ($suffix in $expected) {
-            $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
-            if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
-        }
-    }
-    $validOutputs = !$missingOutputs
-    $reuse = !$Rebuild -and $validOutputs -and [IO.File]::Exists($toolMarker) -and [IO.File]::Exists($compiled) -and
-    $toolSignature -ceq [IO.File]::ReadAllText($toolMarker).Trim() -and
-    (Get-FileHash -LiteralPath $complete).Hash -ceq (Get-FileHash -LiteralPath $compiled).Hash
-    if (!$reuse) { [IO.File]::Delete($compiled) }
     $failurePattern = 'ERROR:|building single convex|2-dimensional geometry'
-    $sharedCount = 0
+    $reusedModels = 0
+    [IO.File]::Delete($compiled)
     foreach ($entry in $models) {
-        $isShared = [bool]$entry.source
-        if (!$isShared -and $reuse) { continue }
         $stem = Join-Path $namespaceOutput ($entry.model.Substring(0, $entry.model.Length - 4))
-        $modelSource = if ($isShared) { Join-Path $namespaceOutput $entry.source }
+        $modelSource = if ($entry.source) { Join-Path $namespaceOutput $entry.source }
         else { Join-Path $source $entry.surfaceProp }
         $expected = if ($entry.solid) { $required + '.phy' } else { $required }
         $qc = Join-Path $modelSource 'model.qc'
-        $assetMarker = Join-Path $namespaceOutput "modelsrc/.compiled/$($entry.model).txt"
-        $assetSignature = "$toolSignature $($entry.source)"
-        if ($isShared -and [IO.File]::Exists($assetMarker) -and
-            $assetSignature -ceq [IO.File]::ReadAllText($assetMarker).Trim() -and
-            (Get-Item -LiteralPath $assetMarker).LastWriteTimeUtc -ge (Get-Item -LiteralPath $qc).LastWriteTimeUtc) {
+        $assetMarker = Join-Path $namespaceOutput "modelsrc/.compiled/$($entry.model).sha256"
+        $modelMaterials = if ($entry.source) { $entry.materials }
+        elseif ($entry.materials) {
+            foreach ($index in $entry.materials) {
+                "$materials/$index.vmt"
+                if ($manifest.materials[$index].water) { "$materials/${index}_stock.vmt" }
+            }
+        }
+        else { $terrainMaterials }
+        $assetSignature = Get-ModelCompileSignature -Qc $qc -Materials $modelMaterials -Solid $entry.solid
+        if (!$Rebuild -and [IO.File]::Exists($assetMarker) -and
+            $assetSignature -ceq [IO.File]::ReadAllText($assetMarker).Trim()) {
             $missing = foreach ($suffix in $expected) {
                 $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
                 if (!$asset -or $asset.PSIsContainer -or !$asset.Length) { "$stem$suffix" }
             }
             if (!$missing) {
-                $sharedCount++
+                $reusedModels++
                 continue
             }
         }
-        if ($isShared -and [IO.File]::Exists($assetMarker)) { [IO.File]::Delete($assetMarker) }
+        if ([IO.File]::Exists($assetMarker)) { [IO.File]::Delete($assetMarker) }
         $log = Join-Path $modelSource 'compile.log'
         "Compiling $qc"
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stem))
         foreach ($suffix in $suffixes) { [IO.File]::Delete("$stem$suffix") }
-        [IO.File]::WriteAllText($log, '')
-        $gameInfo = Join-Path $namespaceOutput 'gameinfo.txt'
-        Push-Location -LiteralPath $modelSource
-        try {
-            [IO.File]::WriteAllText($gameInfo, @'
-"GameInfo"
-{
-"game" "Garryscape asset build"
-"FileSystem"
-{
-"SteamAppId" "4000"
-"SearchPaths"
-{
-"game" "|gameinfo_path|."
-}
-}
-}
-'@)
-            & $StudioMdl -game $namespaceOutput @compilerFlags $qc 2>&1 | Tee-Object -LiteralPath $log
-            if ($LASTEXITCODE -ne 0) { throw "Compilation failed. Inputs and log retained at $modelSource" }
+        if (!('Garryscape.StudioMdlLog' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'tools/StudioMdlLog.cs')
         }
-        finally {
-            Pop-Location
-            [IO.File]::Delete($gameInfo)
+        [string[]]$arguments = @('-game', $namespaceOutput) + $compilerFlags + $qc
+        $exitCode = [Garryscape.StudioMdlLog]::Run($StudioMdl, $modelSource, $log, $arguments)
+        if ($exitCode -ne 0) {
+            throw "Compilation failed (exit $exitCode). Inputs and log retained at $modelSource"
         }
         foreach ($suffix in $expected) {
             $asset = Get-Item -LiteralPath "$stem$suffix" -ErrorAction SilentlyContinue
@@ -322,12 +326,10 @@ function Invoke-RegionBuild {
         if (Select-String -LiteralPath $log -Pattern $failurePattern -Quiet) {
             throw "StudioMDL reported errors. See $log."
         }
-        if ($isShared) {
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($assetMarker))
-            [IO.File]::WriteAllText($assetMarker, "$assetSignature`n")
-        }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($assetMarker))
+        [IO.File]::WriteAllText($assetMarker, "$assetSignature`n")
     }
-    if ($sharedCount) { "Reused $sharedCount compiled scenery models." }
+    if ($reusedModels) { "Reused $reusedModels compiled Source models." }
     $maxPhysicsBytes = 800000
     $terrainPhysicsBytes = [long]0
     $terrainModelPaths = @($manifest.models.model)
@@ -352,13 +354,9 @@ function Invoke-RegionBuild {
             "$terrainPhysicsBytes bytes (limit $maxPhysicsBytes).")
     }
 
-    if (!$reuse) {
-        [IO.File]::Copy($complete, $compiled, $true)
-        [IO.File]::WriteAllText($toolMarker, "$toolSignature`n")
-    }
-    else {
-        'Using compiled Source model.'
-    }
+    [IO.File]::Copy($complete, $compiled, $true)
+    [IO.File]::WriteAllText($toolMarker, "$toolSignature`n")
+    if ($reusedModels -eq $models.Count) { 'Using compiled Source model.' }
 
     if ($manifest.scenery) { $manifest.scenery.models = $installedScenery }
     foreach ($entry in $models) {
@@ -440,7 +438,7 @@ Usage: ./convert.ps1 regions X Y [options]
   -TerrainOnly      Export terrain and visible water without scenery or Waterleveler volumes
   -SkipCollision    Export terrain and scenery without physics or movement volumes
   -Rebuild          Regenerate converted assets
-Only terrain is implemented. Region coordinates are required.
+Region coordinates are required.
 '@
     exit 0
 }
@@ -601,10 +599,39 @@ try {
     try {
         $labels = [System.Collections.Generic.List[object]]::new()
         $neighbors = @($previewRegions | Where-Object { $_.id -cne $id })
-        foreach ($entry in $previewRegions) {
-            $isAnchor = $entry.id -ceq $id
-            Invoke-RegionBuild -Id $entry.id -Staged $staged -Offset $entry.offset `
-                -Labels $labels -Neighbors $neighbors -Anchor:$isAnchor
+        $compilerFlags = '-fastbuild', '-verbose'
+        $compileInputHashes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        $gameInfo = Join-Path $namespaceOutput 'gameinfo.txt'
+        $gameInfoContent = @'
+"GameInfo"
+{
+"game" "Garryscape asset build"
+"FileSystem"
+{
+"SteamAppId" "4000"
+"SearchPaths"
+{
+"game" "|gameinfo_path|."
+}
+}
+}
+'@
+        $gameInfoBytes = [Text.Encoding]::UTF8.GetBytes($gameInfoContent)
+        $gameInfoHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($gameInfoBytes))
+        $toolSignature = "$((Get-FileHash -LiteralPath $StudioMdl).Hash) $gameInfoHash $($compilerFlags -join ' ')"
+        $previousGameInfo = $null
+        if ([IO.File]::Exists($gameInfo)) { $previousGameInfo = [IO.File]::ReadAllBytes($gameInfo) }
+        try {
+            [IO.File]::WriteAllText($gameInfo, $gameInfoContent)
+            foreach ($entry in $previewRegions) {
+                $isAnchor = $entry.id -ceq $id
+                Invoke-RegionBuild -Id $entry.id -Staged $staged -Offset $entry.offset `
+                    -Labels $labels -Neighbors $neighbors -Anchor:$isAnchor
+            }
+        }
+        finally {
+            if ($null -eq $previousGameInfo) { [IO.File]::Delete($gameInfo) }
+            else { [IO.File]::WriteAllBytes($gameInfo, $previousGameInfo) }
         }
         if ($neighbors.Count -eq $previewRegions.Count) {
             $manifest = Get-Content -LiteralPath (Join-Path $build 'manifest.json') -Raw | ConvertFrom-Json

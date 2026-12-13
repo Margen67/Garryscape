@@ -5,8 +5,8 @@ The Rust converter reads the native cache and exports a Blender preview launcher
 **DMX**, QC, and Source materials. PowerShell invokes Garry's Mod's StudioMDL to
 produce one region model per surface property. **No SMD and no cache decoding inside GMod.**
 
-The current milestone is **region 50/50, terrain and static scenery across all four floors plus the underwater floor**. Objects, NPCs, streaming, and gameplay come later. This is a rebuilt
-converter, not the former lost release; see [RECOVERY.md](../RECOVERY.md).
+The preview supports all four terrain floors and the underwater floor, scenery,
+NPC and item placeholders, regional ambience and music, and terrain streaming.
 
 ## Windows / PowerShell 7.4+
 
@@ -283,7 +283,9 @@ and disables temporal reprojection. Animated scenery is shown in its first visib
 python tools/open_in_blender.py output/2009scape/modelsrc/regions/50_50/manifest.json
 ```
 
-Unchanged input and configuration reuse converted files and the compiled model.
+Unchanged input and configuration reuse converted files. Each compiled model
+is cached by the StudioMDL executable, compiler settings, QC, referenced DMX
+files, and material definitions.
 Older converter versions and layouts trigger a rebuild. Missing or changed
 shared textures also invalidate the region preview.
 Changing the StudioMDL executable triggers compilation again; `-Rebuild` forces

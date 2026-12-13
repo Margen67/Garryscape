@@ -20,6 +20,8 @@ pub(super) struct TerrainModel {
     surface_prop: String,
     /// Whether the compiler should produce a physics companion.
     solid: bool,
+    /// Render material IDs used by this model's DMX bodies.
+    materials: BTreeSet<usize>,
 }
 
 impl TerrainModel {
@@ -31,33 +33,28 @@ impl TerrainModel {
 
 /// Resolve the cached textures to their Source surface properties.
 #[allow(clippy::print_stderr, reason = "report missing cache texture mappings")]
-pub(super) fn surface_props(baked: &RegionMesh) -> Result<Vec<String>> {
-    let mapping: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../../overrides/2009scape/textures.json"))?;
+pub(super) fn surface_props<'props>(
+    baked: &RegionMesh,
+    mapping: &'props BTreeMap<i32, String>,
+) -> Vec<&'props str> {
     let mut missing = BTreeSet::new();
     let mut props = Vec::with_capacity(baked.materials.len());
     for surface in &baked.materials {
-        let prop = if let Some(liquid) = surface.liquid {
-            liquid
-        } else if let Some(prop) = mapping.get(&surface.texture) {
-            ensure!(
-                !prop.is_empty() && prop.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_'),
-                "Invalid surface property {prop:?} for texture {}",
-                surface.texture
-            );
-            prop.as_str()
-        } else {
-            if missing.insert(surface.texture) {
-                eprintln!(
-                    "Warning: no region surface property for texture {}; using concrete",
-                    surface.texture
-                );
-            }
-            "concrete"
-        };
-        props.push(prop.to_owned());
+        let prop = surface
+            .liquid
+            .or_else(|| mapping.get(&surface.texture).map(String::as_str))
+            .unwrap_or_else(|| {
+                if missing.insert(surface.texture) {
+                    eprintln!(
+                        "Warning: no region surface property for texture {}; using concrete",
+                        surface.texture
+                    );
+                }
+                "concrete"
+            });
+        props.push(prop);
     }
-    Ok(props)
+    props
 }
 
 /// Totals across all terrain collision meshes in one region.
@@ -102,16 +99,16 @@ pub(super) fn write_models(
     baked: &RegionMesh,
     root: &Path,
     region_path: &str,
-    props: &[String],
+    props: &[&str],
     max_triangles: NonZeroUsize,
     skip_collision: bool,
 ) -> Result<(Vec<TerrainModel>, Option<WaterBounds>, CollisionCounts)> {
-    let mut groups: BTreeMap<&str, Vec<Triangle>> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Vec<&Triangle>> = BTreeMap::new();
     for triangle in &baked.triangles {
         let prop = props
             .get(triangle.material)
             .context("Invalid terrain material")?;
-        groups.entry(prop).or_default().push(triangle.clone());
+        groups.entry(prop).or_default().push(triangle);
     }
     let mut models = Vec::new();
     let water_triangles: Vec<_> = baked.triangles.iter().filter(|face| face.water).collect();
@@ -130,6 +127,7 @@ pub(super) fn write_models(
             model: format!("models/{model}.mdl"),
             surface_prop: prop.to_owned(),
             solid,
+            materials: triangles.iter().map(|face| face.material).collect(),
         });
     }
     ensure!(!models.is_empty(), "Region has no terrain models");
@@ -177,7 +175,7 @@ fn water_bounds(triangles: Vec<&Triangle>, baked: &RegionMesh) -> WaterBounds {
 #[cfg(test)]
 mod tests {
     use super::{surface_props, CollisionCounts};
-    use crate::region::{RegionMesh, Surface};
+    use crate::region::{texture_overrides, RegionMesh, Surface};
     use anyhow::{ensure, Result};
     use std::collections::BTreeMap;
 
@@ -215,8 +213,9 @@ mod tests {
                 scale: 1.,
             }],
         };
+        let mapping = texture_overrides()?;
         ensure!(
-            surface_props(&mesh)? == ["slime"],
+            surface_props(&mesh, &mapping) == ["slime"],
             "mapped slime property changed"
         );
         Ok(())

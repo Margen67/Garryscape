@@ -8,7 +8,7 @@ mod scenery_caps;
 pub(crate) mod vtf;
 mod water;
 pub(crate) use self::collision::compiled_position;
-use crate::region::RegionMesh;
+use crate::{region::RegionMesh, textures::Texture};
 use anyhow::{Context as _, Result};
 use core::{
     num::NonZeroUsize,
@@ -20,10 +20,68 @@ use std::{
     io::ErrorKind,
     path::Path,
     process,
+    rc::Rc,
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 55;
+pub(crate) const OUTPUT_SCHEMA: u64 = 56;
+
+/// Texture files validated or written during this build.
+#[derive(Default)]
+pub(crate) struct TextureWriter {
+    /// Checksums keyed by native texture ID, with -1 for the white fallback.
+    encoded: BTreeMap<i32, u32>,
+    /// Whether the water shader's shared volume texture has been published.
+    water_noise: bool,
+}
+
+impl TextureWriter {
+    /// Check a previous region's shared texture, hashing each file once per build.
+    pub(crate) fn verify(&mut self, name: &str, output: &Path, expected: u32) -> Result<bool> {
+        let id = if name == "_white" {
+            -1_i32
+        } else {
+            name.parse().context("Invalid texture ID")?
+        };
+        match self.encoded.entry(id) {
+            Entry::Occupied(entry) => Ok(*entry.get() == expected),
+            Entry::Vacant(entry) => {
+                let bytes = match fs::read(output.join(format!("{name}.vtf"))) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                };
+                if crc32fast::hash(&bytes) != expected {
+                    return Ok(false);
+                }
+                let _registered = entry.insert(expected);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Reuse a verified texture for every material that refers to it.
+    fn write(
+        &mut self,
+        id: i32,
+        name: &str,
+        image: Option<&Texture>,
+        shared: &Path,
+        output: &Path,
+    ) -> Result<u32> {
+        match self.encoded.entry(id) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let (pixels, size): (&[u8], usize) = image.map_or((&[255_u8; 4], 1), |native| {
+                    (native.pixels.as_flattened(), native.size)
+                });
+                let checksum = export_texture(pixels, size, name, shared, output)?;
+                let _registered = entry.insert(checksum);
+                Ok(checksum)
+            }
+        }
+    }
+}
 
 /// Publish a complete image so previews never read a partially written shared texture.
 fn publish_texture_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -138,6 +196,8 @@ pub(crate) fn write(
     world: &crate::world_data::RegionPreview,
     skip_collision: bool,
     terrain_only: bool,
+    overrides: &BTreeMap<i32, String>,
+    texture_writer: &mut TextureWriter,
 ) -> Result<()> {
     let namespace_root = root;
     let root = namespace_root.join("modelsrc/regions").join(id);
@@ -164,10 +224,11 @@ pub(crate) fn write(
     ] {
         remove_generated_file(&obsolete)?;
     }
-    if baked.materials.iter().any(|surface| surface.water) {
-        fs::write(source_images.join("_water_noise.vtf"), water::texture()?)?;
+    if !texture_writer.water_noise && baked.materials.iter().any(|surface| surface.water) {
+        publish_texture_file(&source_images.join("_water_noise.vtf"), &water::texture()?)?;
+        texture_writer.water_noise = true;
     }
-    let props = collision::surface_props(baked)?;
+    let props = collision::surface_props(baked, overrides);
     let material_ids: BTreeSet<_> = baked.triangles.iter().map(|face| face.material).collect();
     let textures = write_native_materials(
         &material_ids,
@@ -178,6 +239,7 @@ pub(crate) fn write(
         namespace,
         &props,
         skip_collision,
+        texture_writer,
     )?;
     let (models, water_bounds, collision_counts) = collision::write_models(
         baked,
@@ -204,7 +266,6 @@ pub(crate) fn write(
             "sourceBounds":baked.bounds,"models":models,"waterBounds":water_bounds,"waterVolumes":water_volumes,"collisionDmx":collision_counts,"skipCollision":skip_collision,"terrainOnly":terrain_only,"regionSize":4096. * baked.scale,
             "scenery":scenery,
             "world":world,
-            "previewCameraLocal":[0.0_f64,0.0_f64,baked.bounds[1][2]+1200.],"previewPitch":89_i32,
         }))?,
     )?;
     remove_legacy_preview_textures(&preview, id)?;
@@ -307,6 +368,7 @@ fn format_vmt(source: &str) -> String {
 )]
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "native material paths and render bindings are explicit"
 )]
 fn write_native_materials(
@@ -316,27 +378,40 @@ fn write_native_materials(
     source_images: &Path,
     shared_images: &Path,
     namespace: &str,
-    props: &[String],
+    props: &[&str],
     skip_collision: bool,
+    texture_writer: &mut TextureWriter,
 ) -> Result<BTreeMap<String, u32>> {
     let mut textures = BTreeMap::new();
-    for (index, (surface, prop)) in baked.materials.iter().zip(props).enumerate() {
-        if !material_ids.contains(&index) {
-            continue;
-        }
+    for &index in material_ids {
+        let surface = baked
+            .materials
+            .get(index)
+            .context("Missing terrain material")?;
+        let prop = props
+            .get(index)
+            .context("Missing terrain surface property")?;
         let image = baked.images.get(&surface.texture);
-        let texture = if image.is_some() {
-            surface.texture.to_string()
-        } else {
-            "_white".to_owned()
+        let id = image.map_or(-1_i32, |_| surface.texture);
+        let encoded = match textures.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let name = if id < 0_i32 {
+                    "_white".to_owned()
+                } else {
+                    id.to_string()
+                };
+                let checksum = texture_writer.write(
+                    id,
+                    &name,
+                    image.map(Rc::as_ref),
+                    shared_images,
+                    source_images,
+                )?;
+                entry.insert((name, checksum))
+            }
         };
-        if let Entry::Vacant(entry) = textures.entry(texture.clone()) {
-            let (pixels, size): (&[u8], usize) = image.map_or((&[255_u8; 4], 1), |native| {
-                (native.pixels.as_flattened(), native.size)
-            });
-            let checksum = export_texture(pixels, size, &texture, shared_images, source_images)?;
-            let _value = entry.insert(checksum);
-        }
+        let texture = &encoded.0;
         let [red, green, blue, opacity] = surface.tint;
         let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
             String::new()
@@ -351,10 +426,7 @@ fn write_native_materials(
         let (suffix, blend) = if surface.water {
             (
                 "_stock",
-                format!(
-                    "\"$translucent\" \"1\"\n\"$alpha\" \"{}\"\n",
-                    opacity.min(0.55)
-                ),
+                format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n"),
             )
         } else {
             ("", String::new())
@@ -411,5 +483,5 @@ fn write_native_materials(
             )?;
         }
     }
-    Ok(textures)
+    Ok(textures.into_values().collect())
 }

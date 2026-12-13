@@ -37,6 +37,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 use core::num::NonZeroUsize;
 use std::io::ErrorKind;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -119,7 +120,7 @@ fn run() -> Result<()> {
     }
     ensure!(
         command.as_deref() == Some("regions"),
-        "Only regions are implemented in this milestone.\n{HELP}"
+        "Expected the regions or inspect-cache command.\n{HELP}"
     );
     let x: u8 = args
         .next()
@@ -234,6 +235,7 @@ fn run() -> Result<()> {
         model_fingerprint,
         server_data: &server_data,
     };
+    let mut shared = SharedConversion::new()?;
     let mut regions = Vec::new();
     for region in preview_regions(x, y, distance, scale)? {
         let (east, north) = region.coordinates;
@@ -241,7 +243,7 @@ fn run() -> Result<()> {
             eprintln!("Warning: region {east}/{north} is absent from cache; skipping");
             continue;
         }
-        convert_region(&mut cache, &conversion, east, north)
+        convert_region(&mut cache, &conversion, &mut shared, east, north)
             .with_context(|| format!("Converting region {east}/{north}"))?;
         regions.push(region);
     }
@@ -265,6 +267,33 @@ fn run() -> Result<()> {
         fs::write(preview, serde_json::to_vec_pretty(&regions)?)?;
     }
     Ok(())
+}
+
+/// Decoded and encoded data reused by regions in this conversion.
+struct SharedConversion {
+    /// Decoded neighborhoods retained across neighboring builds.
+    terrain: terrain::TerrainCache,
+    /// Native underlay and overlay definitions.
+    floors: Option<cache::Tracked<region::Floors>>,
+    /// Native texture definitions and their generated images.
+    textures: Option<cache::Tracked<textures::Textures>>,
+    /// Validated texture surface properties.
+    overrides: BTreeMap<i32, String>,
+    /// Textures already verified or encoded in this output namespace.
+    images: export::TextureWriter,
+}
+
+impl SharedConversion {
+    /// Initialize the region-independent settings.
+    fn new() -> Result<Self> {
+        Ok(Self {
+            terrain: terrain::TerrainCache::default(),
+            floors: None,
+            textures: None,
+            overrides: region::texture_overrides()?,
+            images: export::TextureWriter::default(),
+        })
+    }
 }
 
 /// A region and its translation from the preview anchor in Source units.
@@ -352,6 +381,7 @@ struct Conversion<'paths> {
 fn convert_region(
     cache: &mut cache::Cache,
     conversion: &Conversion<'_>,
+    shared: &mut SharedConversion,
     x: u8,
     y: u8,
 ) -> Result<()> {
@@ -414,7 +444,7 @@ fn convert_region(
                         == Some(env!("CARGO_PKG_VERSION"))
                     && saved.get("fingerprint").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(fingerprint))
-                    && outputs_present(&build, name, &id, namespace_root)?
+                    && outputs_present(&build, name, &id, namespace_root, &mut shared.images)?
                 {
                     println!("Using converted region {x}/{y}: {}", build.display());
                     return Ok(());
@@ -426,8 +456,24 @@ fn convert_region(
         fs::remove_file(&marker)?;
     }
     eprintln!("Decoding 2009Scape region {x}/{y}; scale {scale}");
-    let world = terrain::World::load(cache, i32::from(x), i32::from(y))?;
-    let baked = region::build(cache, &world, scale)?;
+    let world = terrain::World::load(cache, &mut shared.terrain, i32::from(x), i32::from(y))?;
+    if shared.floors.is_none() {
+        shared.floors = Some(cache.track(region::Floors::load)?);
+    }
+    if shared.textures.is_none() {
+        shared.textures = Some(cache.track(textures::Textures::new)?);
+    }
+    let floors = shared
+        .floors
+        .as_ref()
+        .context("Missing floor definitions")?
+        .get(cache);
+    let textures = shared
+        .textures
+        .as_mut()
+        .context("Missing texture definitions")?
+        .get_mut(cache);
+    let baked = region::build(cache, &world, scale, floors, textures, &shared.overrides)?;
     let (scenery, ambience) = if let Some(landscape) = scenery_data {
         let scene = scenery::load(cache, &world, scale, landscape)?;
         let scenery = export::scenery::write(
@@ -442,6 +488,9 @@ fn convert_region(
             skip_collision,
             preview_model,
             scene.placements,
+            textures,
+            &shared.overrides,
+            &mut shared.images,
         )?;
         (scenery, scene.ambience)
     } else {
@@ -459,6 +508,8 @@ fn convert_region(
         &preview,
         skip_collision,
         terrain_only,
+        &shared.overrides,
+        &mut shared.images,
     )?;
     fs::write(
         build.join("cache-crcs.json"),
@@ -489,7 +540,13 @@ fn convert_region(
     clippy::cognitive_complexity,
     reason = "validate all reusable output paths together"
 )]
-fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) -> Result<bool> {
+fn outputs_present(
+    build: &Path,
+    name: &str,
+    id: &str,
+    namespace_root: &Path,
+    images: &mut export::TextureWriter,
+) -> Result<bool> {
     let Ok(launcher) = fs::read(build.join("open_in_blender.py")) else {
         return Ok(false);
     };
@@ -504,6 +561,7 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
         || !texture_files_current(
             &manifest,
             &namespace_root.join(format!("materials/garryscape/{name}")),
+            images,
         )?
     {
         return Ok(false);
@@ -516,23 +574,6 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
             .is_file()
     {
         return Ok(false);
-    }
-    let Some(textures) = manifest
-        .get("sourceTextures")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(false);
-    };
-    for texture_value in textures {
-        let texture = texture_value
-            .as_str()
-            .context("Invalid texture name in manifest")?;
-        if !namespace_root
-            .join(format!("materials/garryscape/{name}/{texture}.vtf"))
-            .is_file()
-        {
-            return Ok(false);
-        }
     }
     let Some(materials) = manifest
         .get("materials")
@@ -614,7 +655,7 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
             );
         if model.get("batchOnly").and_then(serde_json::Value::as_bool) == Some(true) {
             if !source.join("asset.json").is_file()
-                || (prop != "none" && !source.join("batch.json").is_file())
+                || (prop != "none" && !source.join(export::scenery::BATCH_GEOMETRY_FILE).is_file())
             {
                 return Ok(false);
             }
@@ -641,21 +682,32 @@ fn outputs_present(build: &Path, name: &str, id: &str, namespace_root: &Path) ->
     Ok(true)
 }
 /// Check that shared VTFs still contain the bytes the region references.
-fn texture_files_current(manifest: &serde_json::Value, materials: &Path) -> Result<bool> {
+fn texture_files_current(
+    manifest: &serde_json::Value,
+    materials: &Path,
+    verified: &mut export::TextureWriter,
+) -> Result<bool> {
     let Some(images) = manifest
         .get("textureChecksums")
         .and_then(serde_json::Value::as_object)
     else {
         return Ok(false);
     };
-    for (texture, expected) in images {
-        let file = materials.join(format!("{texture}.vtf"));
-        let bytes = match fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+    let Some(source) = manifest
+        .get("sourceTextures")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(false);
+    };
+    if source.len() != images.len() {
+        return Ok(false);
+    }
+    for value in source {
+        let name = value.as_str().context("Invalid texture name in manifest")?;
+        let Some(checksum) = images.get(name).and_then(serde_json::Value::as_u64) else {
+            return Ok(false);
         };
-        if expected.as_u64() != Some(u64::from(crc32fast::hash(&bytes))) {
+        if !verified.verify(name, materials, u32::try_from(checksum)?)? {
             return Ok(false);
         }
     }

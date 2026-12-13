@@ -153,17 +153,16 @@ fn channel<const SIZE: usize>(
             .iter()
             .enumerate()
             .filter(keep)
-            .map(|(_, sample)| (sample.0 * 200).to_string()),
+            .map(|(_, sample)| sample.0 * 200),
     );
     dmx.array(
         "values",
         &kind.to_ascii_lowercase(),
-        samples.iter().enumerate().filter(keep).map(|(_, sample)| {
-            sample
-                .1
-                .map(|component| f32::from_bits(component).to_string())
-                .join(" ")
-        }),
+        samples
+            .iter()
+            .enumerate()
+            .filter(keep)
+            .map(|(_, sample)| super::Components(sample.1.map(f32::from_bits))),
     );
     dmx.end();
 }

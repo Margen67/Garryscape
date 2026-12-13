@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Revision 530 tile decoding and shaped floor geometry. Shape tables adapted from
 //! dennisdev/rs-map-viewer (BSD-2-Clause; see third_party/rs-map-viewer-LICENSE).
-use crate::{binary::Reader, cache::Cache};
+use crate::{
+    binary::Reader,
+    cache::{Cache, Tracked},
+};
 use anyhow::{bail, ensure, Context as _, Result};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 /// Decoded native tile attributes on one map plane.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Tile {
@@ -181,10 +187,7 @@ pub(crate) fn named_group(cache: &mut Cache, name: &str) -> Result<Option<u32>> 
     let hash = name
         .bytes()
         .fold(0_u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)));
-    Ok(cache
-        .index(5)?
-        .iter()
-        .find_map(|(&id, group)| (group.name_hash == Some(hash)).then_some(id)))
+    cache.named_map_group(hash)
 }
 
 /// Find and read a plaintext terrain group.
@@ -226,12 +229,52 @@ pub(crate) fn load(cache: &mut Cache, x: i32, y: i32) -> Result<Option<Region>> 
 /// Requested region and neighboring terrain used at shared boundaries.
 pub(crate) struct World {
     /// Available regions indexed by their native map coordinates.
-    pub regions: BTreeMap<(i32, i32), Region>,
+    pub regions: BTreeMap<(i32, i32), Rc<Region>>,
     /// Requested region X coordinate.
     pub x: i32,
     /// Requested region Y coordinate.
     pub y: i32,
 }
+
+/// A decoded region, or a remembered miss, with its native group dependencies.
+struct TerrainEntry {
+    /// Native map coordinates.
+    coordinate: (i32, i32),
+    /// Verified terrain data, when present.
+    region: Tracked<Option<Rc<Region>>>,
+}
+
+/// Small working set for the overlapping terrain neighborhoods of a preview.
+#[derive(Default)]
+pub(crate) struct TerrainCache {
+    /// Cached regions in most-recently-used order.
+    recent: VecDeque<TerrainEntry>,
+}
+
+impl TerrainCache {
+    /// Load each neighborhood member once while it remains in the working set.
+    fn get(&mut self, cache: &mut Cache, coordinate: (i32, i32)) -> Result<Option<Rc<Region>>> {
+        const MAX_REGIONS: usize = 48;
+        let entry = if let Some(index) = self
+            .recent
+            .iter()
+            .position(|entry| entry.coordinate == coordinate)
+        {
+            self.recent
+                .remove(index)
+                .context("Missing cached terrain region")?
+        } else {
+            let (east, north) = coordinate;
+            let region = cache.track(|reader| Ok(load(reader, east, north)?.map(Rc::new)))?;
+            TerrainEntry { coordinate, region }
+        };
+        let region = entry.region.get(cache).as_ref().map(Rc::clone);
+        self.recent.push_front(entry);
+        self.recent.truncate(MAX_REGIONS);
+        Ok(region)
+    }
+}
+
 impl World {
     /// Read surface terrain and its optional underwater companion.
     #[allow(
@@ -246,11 +289,16 @@ impl World {
         clippy::arithmetic_side_effects,
         reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
     )]
-    pub(crate) fn load(cache: &mut Cache, x: i32, y: i32) -> Result<Self> {
+    pub(crate) fn load(
+        cache: &mut Cache,
+        decoded: &mut TerrainCache,
+        x: i32,
+        y: i32,
+    ) -> Result<Self> {
         let mut regions = BTreeMap::new();
         for dx in -1_i32..=1_i32 {
             for dy in -1_i32..=1_i32 {
-                if let Some(r) = load(cache, x + dx, y + dy)? {
+                if let Some(r) = decoded.get(cache, (x + dx, y + dy))? {
                     let _previous = regions.insert((x + dx, y + dy), r);
                 } else {
                     eprintln!(

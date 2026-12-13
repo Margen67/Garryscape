@@ -1,31 +1,50 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
----@type ConVar?
-local terrainGlow;
----@type ConVar?
-local sceneryGlow;
----@type ConVar?
-local modelLabels;
----@type ConVar?
-local modelLabelDistance;
----@type ConVar?
-local modelLabelSurface;
----@type ConVar?
-local sceneryDrawDistance;
-local labelDistanceMinimum, labelDistanceMaximum = 64, 4096;
-local sceneryDistanceMaximum = 32768;
-local surfaceOptions = {"all", "none", "concrete", "dirt", "glass", "grass", "gravel",
-    "sand", "slime", "snow", "solidmetal", "tile", "water", "wood"};
+local previewMap = game.GetMap():lower() == "garryscape";
+
+---@param ent Entity?
+---@return boolean
+local function isTerrain(ent)
+    return ent ~= nil and IsValid(ent) and ent:GetNW2Bool("GarryscapeTerrain");
+end
+
+---@param ply Player
+---@param ent Entity
+---@return boolean?
+local function denyTerrainInteraction(ply, ent)
+    if IsValid(ply) and isTerrain(ent) then return false; end
+end
+
+if previewMap then
+    for _, event in ipairs({"PlayerUse", "AllowPlayerPickup", "PhysgunPickup", "GravGunPickupAllowed", "GravGunPunt"}) do
+        hook.Add(event, "Garryscape.ProtectTerrain", denyTerrainInteraction);
+    end
+
+    hook.Add("CanProperty", "Garryscape.ProtectTerrain", function(ply, property, ent)
+        if property ~= "" then return denyTerrainInteraction(ply, ent); end
+    end);
+
+    hook.Add("CanTool", "Garryscape.ProtectTerrain", function(ply, trace, mode)
+        if mode == "material" or mode == "colour" or mode == "color" or mode == "remover" then
+            return denyTerrainInteraction(ply, trace.Entity);
+        end
+    end);
+end
+
 if CLIENT then
-    terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false, "", 0, 1);
-    sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false, "", 0, 1);
-    sceneryDrawDistance = CreateClientConVar("garryscape_scenery_draw_distance", "2000", true, false,
+    local labelDistanceMinimum, labelDistanceMaximum = 64, 4096;
+    local sceneryDistanceMaximum = 32768;
+    local surfaceOptions = {"all", "none", "concrete", "dirt", "glass", "grass", "gravel",
+        "sand", "slime", "snow", "solidmetal", "tile", "water", "wood"};
+    local terrainGlow = CreateClientConVar("garryscape_glow_terrain", "0", true, false, "", 0, 1);
+    local sceneryGlow = CreateClientConVar("garryscape_glow_models", "0", true, false, "", 0, 1);
+    local sceneryDrawDistance = CreateClientConVar("garryscape_scenery_draw_distance", "2000", true, false,
         "Maximum scenery draw distance in Source units. Zero is unlimited.", 0, sceneryDistanceMaximum);
-    modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false, "", 0, 1);
-    modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "100", true, false, "",
+    local modelLabels = CreateClientConVar("garryscape_model_ids", "0", true, false, "", 0, 1);
+    local modelLabelDistance = CreateClientConVar("garryscape_model_id_distance", "100", true, false, "",
         labelDistanceMinimum, labelDistanceMaximum);
-    modelLabelSurface = CreateClientConVar("garryscape_model_id_surface", "all", true, false);
+    local modelLabelSurface = CreateClientConVar("garryscape_model_id_surface", "all", true, false);
     local function validateSurface()
-        if modelLabelSurface and not table.HasValue(surfaceOptions, modelLabelSurface:GetString()) then
+        if not table.HasValue(surfaceOptions, modelLabelSurface:GetString()) then
             modelLabelSurface:Revert();
         end
     end
@@ -64,7 +83,7 @@ if CLIENT then
                 labelDistanceMinimum, labelDistanceMaximum, 0);
             local surfaces = panel:ComboBox("Model ID surface property", "garryscape_model_id_surface");
             surfaces:GetParent():DockPadding(10, 2, 10, 0);
-            local selected = modelLabelSurface and modelLabelSurface:GetString() or "all";
+            local selected = modelLabelSurface:GetString();
             for _, name in ipairs(surfaceOptions) do
                 local label = name == "all" and "All" or (name == "none" and "None" or name);
                 surfaces:AddChoice(label, name, selected == name);
@@ -76,37 +95,7 @@ if CLIENT then
             panel:NumSlider("Music volume", "garryscape_music_volume", 0, 1, 2);
         end);
     end);
-end
-if game.GetMap():lower() ~= "garryscape" then return; end
-
----@param ent Entity?
----@return boolean
-local function isTerrain(ent)
-    return ent ~= nil and IsValid(ent) and ent:GetNW2Bool("GarryscapeTerrain");
-end
-
----@param player Player
----@param ent Entity
----@return boolean?
-local function denyTerrainInteraction(player, ent)
-    if IsValid(player) and isTerrain(ent) then return false; end
-end
-
-for _, event in ipairs({"PlayerUse", "AllowPlayerPickup", "PhysgunPickup", "GravGunPickupAllowed", "GravGunPunt"}) do
-    hook.Add(event, "Garryscape.ProtectTerrain", denyTerrainInteraction);
-end
-
-hook.Add("CanProperty", "Garryscape.ProtectTerrain", function(ply, property, ent)
-    if property ~= "" then return denyTerrainInteraction(ply, ent); end
-end);
-
-hook.Add("CanTool", "Garryscape.ProtectTerrain", function(ply, trace, mode)
-    if mode == "material" or mode == "colour" or mode == "color" or mode == "remover" then
-        return denyTerrainInteraction(ply, trace.Entity);
-    end
-end);
-
-if CLIENT then
+    if not previewMap then return; end
     ---@alias GarryscapeRenderOverride fun(ent: Entity, flags: number)
     ---@class GarryscapeSceneryEntity : Entity
     ---@field RenderOverride? GarryscapeRenderOverride
@@ -157,7 +146,7 @@ if CLIENT then
             restoreScenery();
             return;
         end
-        local range = sceneryDrawDistance and sceneryDrawDistance:GetFloat() or 0;
+        local range = sceneryDrawDistance:GetFloat();
         local rangeSquared = range * range;
         local restoreRange = range - math.min(32, range * 0.05);
         local restoreRangeSquared = restoreRange * restoreRange;
@@ -210,7 +199,7 @@ if CLIENT then
     local labelChunks = {};
     local receivedLabels = false;
     local function requestLabels()
-        if receivedLabels or not modelLabels or not modelLabels:GetBool() then return; end
+        if receivedLabels or not modelLabels:GetBool() then return; end
         net.Start("Garryscape.ModelLabels");
         net.SendToServer();
     end
@@ -261,12 +250,12 @@ if CLIENT then
     end
 
     hook.Add("HUDPaint", "Garryscape.ModelLabels", function()
-        if not modelLabels or not modelLabels:GetBool() then return; end
+        if not modelLabels:GetBool() then return; end
         local eye = EyePos();
         local direction = EyeAngles():Forward();
-        local distance = modelLabelDistance and modelLabelDistance:GetInt() or 100;
+        local distance = modelLabelDistance:GetInt();
         local maxDistance = distance * distance;
-        local filter = modelLabelSurface and modelLabelSurface:GetString() or "all";
+        local filter = modelLabelSurface:GetString();
         render.PushFilterMag(TEXFILTER.POINT);
         render.PushFilterMin(TEXFILTER.POINT);
         if GetGlobalBool("GarryscapeModelPreview") then
@@ -350,9 +339,9 @@ if CLIENT then
             local panel = vgui.GetHoveredPanel();
             if IsValid(panel) and panel:IsWorldClicker() and IsValid(LocalPlayer()) then
                 local ent = properties.GetHovered(MainEyePos(), LocalPlayer():GetAimVector());
-                if isTerrain(ent) and terrainGlow and not terrainGlow:GetBool() then return; end
+                if isTerrain(ent) and not terrainGlow:GetBool() then return; end
                 if ent and IsValid(ent) and ent:GetNW2Bool("GarryscapeScenery")
-                    and (hiddenScenery[ent] or (sceneryGlow and not sceneryGlow:GetBool())) then
+                    and (hiddenScenery[ent] or not sceneryGlow:GetBool()) then
                     return;
                 end
             end

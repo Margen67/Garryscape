@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Merge adjoining terrain faces before baking convex collision.
 use crate::region::Triangle;
-use core::mem;
+use core::{
+    borrow::Borrow,
+    mem,
+    ops::{Bound, RangeInclusive},
+};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 /// A terrain point in DMX space.
@@ -195,6 +199,17 @@ fn bounds(outline: &[Point]) -> ([f32; 2], [f32; 2]) {
 
 /// Join flat patches after the first pass, including long edges meeting shorter edges.
 #[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::float_arithmetic,
+    reason = "region-local coordinates fit safely within the bucket index"
+)]
+fn span_cells(([left, _], [right, _]): ([f32; 2], [f32; 2])) -> RangeInclusive<i32> {
+    (left / 64.).floor() as i32..=(right / 64.).floor() as i32
+}
+
+/// Join only nearby flat patches, retaining the original merge order.
+#[allow(
     clippy::indexing_slicing,
     reason = "patch indices originate from the current polygon list"
 )]
@@ -220,41 +235,69 @@ fn merge_flat(polygons: &mut [Option<Vec<Point>>], samples: &[Vec<Point>]) {
         }
     }
     for level in levels.values() {
+        let mut spans = BTreeMap::<i32, BTreeSet<usize>>::new();
+        for &index in level {
+            if let Some(patch) = boxes[index] {
+                for cell in span_cells(patch) {
+                    let _inserted = spans.entry(cell).or_default().insert(index);
+                }
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;
-            for (offset, &index) in level.iter().enumerate() {
-                for &other in level.iter().skip(offset.saturating_add(1)) {
-                    let (Some(left), Some(right)) =
-                        (polygons[index].as_ref(), polygons[other].as_ref())
-                    else {
-                        continue;
-                    };
-                    let (Some((left_min, left_max)), Some((right_min, right_max))) =
-                        (boxes[index], boxes[other])
-                    else {
-                        continue;
-                    };
-                    if left_min
-                        .into_iter()
-                        .zip(left_max)
-                        .zip(right_min.into_iter().zip(right_max))
-                        .any(|((lo, hi), (other_lo, other_hi))| lo > other_hi || other_lo > hi)
-                    {
-                        continue;
+            for &index in level {
+                let mut after = index;
+                'patch: while let Some(patch) = boxes[index] {
+                    let candidates: BTreeSet<_> = span_cells(patch)
+                        .filter_map(|cell| spans.get(&cell))
+                        .flat_map(|entries| {
+                            entries.range((Bound::Excluded(after), Bound::Unbounded))
+                        })
+                        .copied()
+                        .collect();
+                    for other in candidates {
+                        after = other;
+                        let (Some(left), Some(right)) =
+                            (polygons[index].as_ref(), polygons[other].as_ref())
+                        else {
+                            continue;
+                        };
+                        let (Some((left_min, left_max)), Some((right_min, right_max))) =
+                            (boxes[index], boxes[other])
+                        else {
+                            continue;
+                        };
+                        if left_min
+                            .into_iter()
+                            .zip(left_max)
+                            .zip(right_min.into_iter().zip(right_max))
+                            .any(|((lo, hi), (other_lo, other_hi))| lo > other_hi || other_lo > hi)
+                        {
+                            continue;
+                        }
+                        let Some(joined) =
+                            boundary(&split_edges(left, right), &split_edges(right, left))
+                        else {
+                            continue;
+                        };
+                        if mergeable(&joined, joined.iter().copied(), f64::INFINITY) {
+                            let merged = corners(&joined);
+                            boxes[index] = Some(bounds(&merged));
+                            boxes[other] = None;
+                            polygons[index] = Some(merged);
+                            polygons[other] = None;
+                            for cell in span_cells((right_min, right_max)) {
+                                let entries = spans.entry(cell).or_default();
+                                let _removed = entries.remove(&other);
+                                let _inserted = entries.insert(index);
+                            }
+                            changed = true;
+                            // The larger span may now touch further candidates.
+                            continue 'patch;
+                        }
                     }
-                    let Some(joined) =
-                        boundary(&split_edges(left, right), &split_edges(right, left))
-                    else {
-                        continue;
-                    };
-                    if mergeable(&joined, joined.iter().copied(), f64::INFINITY) {
-                        let merged = corners(&joined);
-                        boxes[index] = Some(bounds(&merged));
-                        polygons[index] = Some(merged);
-                        polygons[other] = None;
-                        changed = true;
-                    }
+                    break;
                 }
             }
         }
@@ -569,13 +612,13 @@ fn repartition_rectangles(polygons: &mut [Option<Vec<Point>>]) {
 }
 
 /// Coalesce adjacent faces while protecting material boundaries and holes.
-pub(super) fn patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
+pub(super) fn patches(triangles: &[impl Borrow<Triangle>]) -> Vec<Vec<[f32; 3]>> {
     merge_patches(triangles, f64::INFINITY)
 }
 
 /// Keep near-vertical terrain in native triangles. `StudioMDL` can stall
 /// when combining a steep merged polygon with a single ground support vertex.
-pub(super) fn ground_patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
+pub(super) fn ground_patches(triangles: &[impl Borrow<Triangle>]) -> Vec<Vec<[f32; 3]>> {
     const MAX_MERGED_SLOPE: f64 = 6.;
     merge_patches(triangles, MAX_MERGED_SLOPE)
 }
@@ -589,14 +632,28 @@ pub(super) fn ground_patches(triangles: &[Triangle]) -> Vec<Vec<[f32; 3]>> {
     clippy::too_many_lines,
     reason = "the two merge phases share the same edge index and update loop"
 )]
-fn merge_patches(triangles: &[Triangle], max_slope: f64) -> Vec<Vec<[f32; 3]>> {
+fn merge_patches(triangles: &[impl Borrow<Triangle>], max_slope: f64) -> Vec<Vec<[f32; 3]>> {
     let mut polygons: Vec<_> = triangles
         .iter()
-        .map(|triangle| Some(triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec()))
+        .map(|triangle| {
+            Some(
+                triangle
+                    .borrow()
+                    .vertices
+                    .map(|vertex| Point(vertex.pos))
+                    .to_vec(),
+            )
+        })
         .collect();
     let mut samples: Vec<_> = triangles
         .iter()
-        .map(|triangle| triangle.vertices.map(|vertex| Point(vertex.pos)).to_vec())
+        .map(|triangle| {
+            triangle
+                .borrow()
+                .vertices
+                .map(|vertex| Point(vertex.pos))
+                .to_vec()
+        })
         .collect();
     let mut lookup = BTreeMap::new();
     for (index, polygon) in polygons.iter().enumerate() {

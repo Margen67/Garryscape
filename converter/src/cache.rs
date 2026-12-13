@@ -2,8 +2,9 @@
 //! Native JS5 disk cache reader. Input files are read-only; group CRCs are checked.
 use crate::binary::Reader;
 use anyhow::{bail, ensure, Context as _, Result};
+use core::mem;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
@@ -30,10 +31,59 @@ pub(crate) struct Cache {
     root: PathBuf,
     /// Shared sector data file.
     data: File,
+    /// Open sector index files, reused across group reads.
+    index_files: HashMap<u8, File>,
     /// Decoded archive reference tables, keyed by archive ID.
     indices: HashMap<u8, BTreeMap<u32, Group>>,
+    /// Map archive name hashes, resolving collisions in group ID order.
+    map_names: HashMap<u32, u32>,
+    /// Recently decoded multi-file groups.
+    recent_groups: VecDeque<DecodedGroup>,
+    /// Uncompressed bytes retained in the recent group cache.
+    recent_bytes: usize,
     /// CRCs of groups successfully read during this conversion.
     pub verified: BTreeMap<String, u32>,
+}
+
+/// A decoded value and the verified cache groups it depends on.
+pub(crate) struct Tracked<T> {
+    /// The verified decoded data.
+    value: T,
+    /// Native group names and verified CRCs.
+    verified: BTreeMap<String, u32>,
+}
+
+impl<T> Tracked<T> {
+    /// Access a value after its dependencies have been recorded.
+    pub(crate) const fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// Access the value and record its dependencies in the current region.
+    pub(crate) fn get(&self, cache: &mut Cache) -> &T {
+        cache
+            .verified
+            .extend(self.verified.iter().map(|(name, crc)| (name.clone(), *crc)));
+        &self.value
+    }
+
+    /// Record dependencies and borrow the shared value for updates.
+    pub(crate) fn get_mut(&mut self, cache: &mut Cache) -> &mut T {
+        let _value = self.get(cache);
+        &mut self.value
+    }
+}
+
+/// One decoded group retained so its sibling files do not require repeated decompression.
+struct DecodedGroup {
+    /// Archive and group numbers.
+    key: (u8, u32),
+    /// Verified CRC of this group's encoded bytes.
+    crc: u32,
+    /// Number of uncompressed bytes.
+    size: usize,
+    /// Decoded files keyed by ID.
+    files: BTreeMap<u32, Vec<u8>>,
 }
 /// Open a native cache file, accepting the optional `.dat` suffix.
 fn open(root: &Path, name: &str) -> Result<File> {
@@ -58,7 +108,11 @@ impl Cache {
         Ok(Self {
             data: open(&root, "main_file_cache.dat2")?,
             root,
+            index_files: HashMap::new(),
             indices: HashMap::new(),
+            map_names: HashMap::new(),
+            recent_groups: VecDeque::new(),
+            recent_bytes: 0,
             verified: BTreeMap::new(),
         })
     }
@@ -68,7 +122,12 @@ impl Cache {
         reason = "each loop or conversion stage scopes its own intermediate values"
     )]
     pub(crate) fn raw(&mut self, archive: u8, group: u32) -> Result<Vec<u8>> {
-        let mut idx = open(&self.root, &format!("main_file_cache.idx{archive}"))?;
+        let idx = match self.index_files.entry(archive) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(open(&self.root, &format!("main_file_cache.idx{archive}"))?)
+            }
+        };
         let _consumed = idx.seek(SeekFrom::Start(u64::from(group) * 6))?;
         let mut entry = [0; 6];
         idx.read_exact(&mut entry)?;
@@ -84,17 +143,21 @@ impl Cache {
         let mut chunk = 0_u16;
         let large = group > 65535;
         let header = if large { 10 } else { 8 };
-        let mut header_buffer = [0; 10];
-        let header_bytes = header_buffer
-            .get_mut(..header)
-            .context("Invalid sector header size")?;
+        let mut buffer = [0; 520];
         while result.len() < size {
             ensure!(
                 sector > 0 && seen.insert(sector),
                 "Invalid/cyclic sector chain"
             );
             let _consumed = self.data.seek(SeekFrom::Start(u64::from(sector) * 520))?;
-            self.data.read_exact(header_bytes)?;
+            let count = 520_usize
+                .saturating_sub(header)
+                .min(size.saturating_sub(result.len()));
+            let bytes = buffer
+                .get_mut(..header.saturating_add(count))
+                .context("Invalid sector length")?;
+            self.data.read_exact(bytes)?;
+            let (header_bytes, payload) = bytes.split_at(header);
             let mut reader = Reader::new(header_bytes);
             let identity = if large {
                 reader.u32()?
@@ -107,13 +170,7 @@ impl Cache {
             );
             sector = reader.u24()?;
             ensure!(reader.u8()? == archive, "Archive identity mismatch");
-            let count = 520_usize
-                .saturating_sub(header)
-                .min(size.saturating_sub(result.len()));
-            let start = result.len();
-            result.resize(start.checked_add(count).context("Group size overflow")?, 0);
-            self.data
-                .read_exact(result.get_mut(start..).context("Invalid sector range")?)?;
+            result.extend_from_slice(payload);
             chunk = chunk.checked_add(1).context("Too many sectors")?;
         }
         Ok(result)
@@ -122,17 +179,89 @@ impl Cache {
     pub(crate) fn index(&mut self, archive: u8) -> Result<&BTreeMap<u32, Group>> {
         if !self.indices.contains_key(&archive) {
             let data = decode(&self.raw(255, u32::from(archive))?)?.0;
-            let _previous = self.indices.insert(archive, reference(&data)?);
+            let groups = reference(&data)?;
+            if archive == 5 {
+                for (&id, definition) in &groups {
+                    if let Some(hash) = definition.name_hash {
+                        let _: &mut u32 = self.map_names.entry(hash).or_insert(id);
+                    }
+                }
+            }
+            let _previous = self.indices.insert(archive, groups);
         }
         self.indices
             .get(&archive)
             .context("Missing cached archive index")
     }
+
+    /// Resolve a native map group name hash without scanning the archive.
+    pub(crate) fn named_map_group(&mut self, hash: u32) -> Result<Option<u32>> {
+        let _index = self.index(5)?;
+        Ok(self.map_names.get(&hash).copied())
+    }
+
+    /// Capture dependencies while computing a value that will be shared across regions.
+    pub(crate) fn track<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Tracked<T>> {
+        let previous = mem::take(&mut self.verified);
+        let result = read(self);
+        let verified = mem::replace(&mut self.verified, previous);
+        let value = result?;
+        Ok(Tracked { value, verified })
+    }
+
     /// Extract one file from a verified group.
     pub(crate) fn file(&mut self, archive: u8, group: u32, file: u32) -> Result<Vec<u8>> {
-        self.group(archive, group)?
-            .remove(&file)
-            .with_context(|| format!("Missing file {archive}/{group}/{file}"))
+        const MAX_GROUPS: usize = 32;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let missing = || format!("Missing file {archive}/{group}/{file}");
+        let key = (archive, group);
+        if let Some(index) = self
+            .recent_groups
+            .iter()
+            .position(|recent| recent.key == key)
+        {
+            let recent = self
+                .recent_groups
+                .remove(index)
+                .context("Missing recent cache group")?;
+            let result = recent.files.get(&file).cloned();
+            let _previous = self
+                .verified
+                .insert(format!("{archive}/{group}"), recent.crc);
+            self.recent_groups.push_front(recent);
+            return result.with_context(missing);
+        }
+        let (raw, definition) = self.checked_group(archive, group)?;
+        let (decoded, _) = decode(&raw)?;
+        if definition.files.as_slice() == [file] {
+            return Ok(decoded);
+        }
+        let size = decoded.len();
+        let mut files = split(&decoded, &definition.files)?;
+        if definition.files.len() <= 1 || size > MAX_BYTES {
+            return files.remove(&file).with_context(missing);
+        }
+        let result = files.get(&file).cloned().with_context(missing)?;
+        while self.recent_groups.len() >= MAX_GROUPS
+            || self.recent_bytes.saturating_add(size) > MAX_BYTES
+        {
+            let evicted = self
+                .recent_groups
+                .pop_back()
+                .context("Missing cache group to evict")?;
+            self.recent_bytes = self.recent_bytes.saturating_sub(evicted.size);
+        }
+        self.recent_groups.push_front(DecodedGroup {
+            key,
+            crc: definition.crc,
+            size,
+            files,
+        });
+        self.recent_bytes = self.recent_bytes.saturating_add(size);
+        Ok(result)
     }
     /// Verify a group CRC and split its decoded payload into files.
     pub(crate) fn group(&mut self, archive: u8, group: u32) -> Result<BTreeMap<u32, Vec<u8>>> {

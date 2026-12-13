@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{dmx, export_texture, scenery_batch::Batch, scenery_caps, vtf};
+use super::{dmx, scenery_batch::Batch, scenery_caps, vtf, TextureWriter};
 use crate::{
     animation::Sequence,
+    binary::Reader,
     cache::Cache,
     model::{self, Mesh},
     region::{Triangle, Vertex},
@@ -21,6 +22,9 @@ use std::{
     path::Path,
     rc::Rc,
 };
+
+/// Cached geometry used by the scenery batch builder.
+pub(crate) const BATCH_GEOMETRY_FILE: &str = "batch.bin";
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 /// Definition-driven modifications to a shared raw model.
@@ -70,12 +74,117 @@ struct Asset {
 }
 
 /// Cached local geometry used to assemble solid batches across multiple regions.
-#[derive(Deserialize, Serialize)]
 struct BatchGeometry {
     /// Render triangles with indices into the asset's materials.
     triangles: Vec<Triangle>,
     /// Unsolved collision shared by placements of this variant.
     collision: dmx::SceneryCollision,
+}
+
+/// Cache format prefix for reusable scenery geometry.
+const BATCH_HEADER: &[u8] = b"garryscape-batch\x01";
+
+/// Three vertices with eight 32-bit components, a material ID, and a flags byte.
+const TRIANGLE_BYTES: usize = 101;
+
+/// Decode packed triangles with bounds checks before allocating storage.
+fn read_batch_triangles(reader: &mut Reader<'_>) -> Result<Vec<Triangle>> {
+    let count = usize::try_from(reader.u32()?)?;
+    let bytes = reader.take(
+        count
+            .checked_mul(TRIANGLE_BYTES)
+            .context("Oversized scenery batch")?,
+    )?;
+    bytes
+        .as_chunks::<TRIANGLE_BYTES>()
+        .0
+        .iter()
+        .map(|record| {
+            let mut triangle = Reader::new(record);
+            let mut vertex = || -> Result<Vertex> {
+                let mut value = || Ok::<_, anyhow::Error>(f32::from_bits(triangle.u32()?));
+                Ok(Vertex {
+                    pos: [value()?, value()?, value()?],
+                    normal: [value()?, value()?, value()?],
+                    uv: [value()?, value()?],
+                })
+            };
+            let vertices = [vertex()?, vertex()?, vertex()?];
+            let material = usize::try_from(triangle.u32()?)?;
+            let flags = triangle.u8()?;
+            ensure!(flags & !0b111 == 0, "Unknown scenery batch triangle flags");
+            Ok(Triangle {
+                vertices,
+                material,
+                water: flags & 1 != 0,
+                underwater: flags & 2 != 0,
+                overhead: flags & 4 != 0,
+            })
+        })
+        .collect()
+}
+
+/// Read the versioned mesh cache and its small collision fitting recipe.
+fn read_batch(path: &Path) -> Result<BatchGeometry> {
+    let bytes = fs::read(path)?;
+    let payload = bytes
+        .strip_prefix(BATCH_HEADER)
+        .context("Unknown scenery batch cache version")?;
+    let mut reader = Reader::new(payload);
+    let triangles = read_batch_triangles(&mut reader)?;
+    let collision_triangles = read_batch_triangles(&mut reader)?;
+    let (complexity, max_pieces, profile, prisms) = serde_json::from_slice(
+        payload
+            .get(reader.position..)
+            .context("Missing scenery batch collision recipe")?,
+    )?;
+    Ok(BatchGeometry {
+        triangles,
+        collision: dmx::SceneryCollision {
+            triangles: collision_triangles,
+            complexity,
+            max_pieces,
+            profile,
+            prisms,
+        },
+    })
+}
+
+/// Store exact float bits, leaving only the small fitting recipe in JSON.
+#[allow(
+    clippy::big_endian_bytes,
+    reason = "match the packed batch reader's byte order"
+)]
+fn write_batch(path: &Path, geometry: &BatchGeometry) -> Result<()> {
+    let mut bytes = BATCH_HEADER.to_vec();
+    let collision = &geometry.collision;
+    for mesh in [&geometry.triangles, &collision.triangles] {
+        bytes.reserve(mesh.len().saturating_mul(TRIANGLE_BYTES));
+        bytes.extend_from_slice(&u32::try_from(mesh.len())?.to_be_bytes());
+        for face in mesh {
+            for vertex in face.vertices {
+                for value in vertex.pos.into_iter().chain(vertex.normal).chain(vertex.uv) {
+                    bytes.extend_from_slice(&value.to_bits().to_be_bytes());
+                }
+            }
+            bytes.extend_from_slice(&u32::try_from(face.material)?.to_be_bytes());
+            bytes.push(
+                u8::from(face.water)
+                    | (u8::from(face.underwater) << 1_u32)
+                    | (u8::from(face.overhead) << 2_u32),
+            );
+        }
+    }
+    serde_json::to_writer(
+        &mut bytes,
+        &(
+            collision.complexity,
+            collision.max_pieces,
+            collision.profile,
+            &collision.prisms,
+        ),
+    )?;
+    super::publish_texture_file(path, &bytes)
 }
 
 /// Solid batches share one surface, player clipping behavior, and visibility cell.
@@ -423,11 +532,11 @@ fn conform([east, north, height]: [f32; 3], contour: ([i32; 4], i32), unit: f32)
 /// Inherit a surface when every cache texture maps to the same physics material.
 fn common_texture_surface(
     mut texture_ids: impl Iterator<Item = u16>,
-    surfaces: &BTreeMap<u16, String>,
+    surfaces: &BTreeMap<i32, String>,
 ) -> Option<&String> {
-    let first = surfaces.get(&texture_ids.next()?)?;
+    let first = surfaces.get(&i32::from(texture_ids.next()?))?;
     texture_ids
-        .all(|id| surfaces.get(&id) == Some(first))
+        .all(|id| surfaces.get(&i32::from(id)) == Some(first))
         .then_some(first)
 }
 
@@ -1018,11 +1127,12 @@ pub(crate) fn write(
     skip_collision: bool,
     preview_model: Option<&str>,
     placements: Vec<Placement>,
+    native: &mut Textures,
+    texture_surfaces: &BTreeMap<i32, String>,
+    texture_writer: &mut TextureWriter,
 ) -> Result<Export> {
     let model_surfaces = model_collision()?;
     let default_collision = ModelCollision::default();
-    let texture_surfaces: BTreeMap<u16, String> =
-        serde_json::from_str(include_str!("../../../overrides/2009scape/textures.json"))?;
     let cache_key = format!("{fingerprint:08x}");
     let images = root.join("materials/garryscape").join(namespace);
     fs::create_dir_all(&images)?;
@@ -1033,7 +1143,6 @@ pub(crate) fn write(
         .write(true)
         .open(root.join("convert.lock"))?;
     library_lock.lock()?;
-    let mut decoder = None;
     let mut groups = BTreeMap::new();
     let mut result = Export {
         cache: cache_key.clone(),
@@ -1148,9 +1257,9 @@ pub(crate) fn write(
                         material_contents(&catalog, &asset).map(|data| (asset, data))
                     });
                 if let Some((asset, vmt_data)) = cached {
-                    let batch_geometry = source_dir.join("batch.json");
+                    let batch_geometry = source_dir.join(BATCH_GEOMETRY_FILE);
                     if batch_geometry.is_file() {
-                        let geometry = serde_json::from_slice(&fs::read(batch_geometry)?)?;
+                        let geometry = read_batch(&batch_geometry)?;
                         let remaining =
                             batches.add_solid(&asset, geometry, &instances, &vmt_data)?;
                         record_labels(&mut result, &asset, &instances);
@@ -1170,12 +1279,6 @@ pub(crate) fn write(
                 let mesh = mesh_cache
                     .as_ref()
                     .context("Missing decoded scenery model")?;
-                if decoder.is_none() {
-                    decoder = Some(Textures::new(cache)?);
-                }
-                let native = decoder
-                    .as_mut()
-                    .context("Missing scenery texture decoder")?;
 
                 let colored = detail_tints(mesh, &variant, config);
                 let (mut triangles, mut bindings, mut colors) = geometry(
@@ -1231,7 +1334,7 @@ pub(crate) fn write(
                 }
                 let fallback = common_texture_surface(
                     bindings.iter().filter_map(|binding| binding.texture),
-                    &texture_surfaces,
+                    texture_surfaces,
                 );
                 let native_surface = config
                     .surfaceprop
@@ -1371,32 +1474,32 @@ pub(crate) fn write(
                         |id| id.to_string(),
                     );
                     let _: bool = asset_textures.insert(texture_name.clone());
-                    if result.textures.insert(texture_name.clone())
-                        && !images.join(format!("{texture_name}.vtf")).is_file()
-                    {
+                    if result.textures.insert(texture_name.clone()) {
                         if let Some(texture_id) = available {
                             let id = i32::from(texture_id);
                             let image = native
-                                .images
-                                .get(&id)
+                                .image(id)
                                 .context("Missing generated scenery texture")?;
-                            let _: u32 = export_texture(
-                                image.pixels.as_flattened(),
-                                image.size,
+                            let _: u32 = texture_writer.write(
+                                id,
                                 &texture_name,
+                                Some(image),
                                 shared,
                                 &images,
                             )?;
-                        } else if uses_palette {
-                            fs::write(
-                                images.join("_palette.vtf"),
-                                vtf::encode(&palette(), [256; 2])?,
-                            )?;
                         } else {
-                            fs::write(images.join("_white.vtf"), vtf::encode(&[255; 4], [1; 2])?)?;
+                            let texture_file = images.join(format!("{texture_name}.vtf"));
+                            if !texture_file.is_file() {
+                                let encoded = if uses_palette {
+                                    vtf::encode(&palette(), [256; 2])?
+                                } else {
+                                    vtf::encode(&[255; 4], [1; 2])?
+                                };
+                                fs::write(texture_file, encoded)?;
+                            }
                         }
                     }
-                    let image = available.and_then(|id| native.images.get(&i32::from(id)));
+                    let image = available.and_then(|id| native.image(i32::from(id)));
                     let alpha = available.is_some_and(|id| !native.is_opaque(id))
                         && image.is_some_and(|rendered| {
                             rendered.pixels.iter().any(|pixel| pixel[3] < 255)
@@ -1434,7 +1537,7 @@ pub(crate) fn write(
                         } else {
                             face_colors.as_slice()
                         };
-                        model_tint(samples, image)
+                        model_tint(samples, image.map(Rc::as_ref))
                     });
                     let shader = if model_id == 11549 || model_id == 24521 || luminous || is_sunray
                     {
@@ -1575,10 +1678,7 @@ pub(crate) fn write(
                         triangles,
                         collision: recipe,
                     };
-                    super::publish_texture_file(
-                        &source_dir.join("batch.json"),
-                        &serde_json::to_vec(&geometry)?,
-                    )?;
+                    write_batch(&source_dir.join(BATCH_GEOMETRY_FILE), &geometry)?;
                     batches.add_solid(&asset, geometry, &instances, &vmt_data)?
                 } else if batch_nonsolid {
                     batches
@@ -1827,9 +1927,9 @@ mod tests {
     #[test]
     fn only_inherits_a_surface_shared_by_all_textures() {
         let surfaces = BTreeMap::from([
-            (123, String::from("sand")),
-            (128, String::from("sand")),
-            (595, String::from("wood")),
+            (123_i32, String::from("sand")),
+            (128_i32, String::from("sand")),
+            (595_i32, String::from("wood")),
         ]);
         assert_eq!(
             common_texture_surface([123, 128].into_iter(), &surfaces).map(String::as_str),

@@ -3,11 +3,15 @@
 //! rs-map-viewer (BSD-2-Clause; see third_party/rs-map-viewer-LICENSE).
 mod bark;
 
-use crate::{binary::Reader, cache::Cache};
+use crate::{
+    binary::Reader,
+    cache::{Cache, Tracked},
+};
 use anyhow::{bail, ensure, Context as _, Result};
 use core::{error::Error, fmt};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
 };
 /// Native fixed-point RGB texture pixels.
@@ -92,7 +96,7 @@ pub(crate) struct Texture {
 )]
 pub(crate) struct Textures {
     /// Generated textures keyed by their cache IDs.
-    pub images: BTreeMap<i32, Texture>,
+    images: BTreeMap<i32, Tracked<Rc<Texture>>>,
     /// Special-effect classifications indexed by texture ID.
     effects: Vec<u8>,
     /// Whether the native material treats its texture as opaque.
@@ -107,6 +111,11 @@ pub(crate) struct Textures {
     active: HashSet<i32>,
 }
 impl Textures {
+    /// Access a generated image after its cache dependencies have been recorded.
+    pub(crate) fn image(&self, id: i32) -> Option<&Rc<Texture>> {
+        self.images.get(&id).map(Tracked::value)
+    }
+
     /// Whether RT4 renders this texture without a cutout.
     pub(crate) fn is_opaque(&self, id: u16) -> bool {
         self.opaque.get(usize::from(id)).copied().unwrap_or(false)
@@ -174,13 +183,18 @@ impl Textures {
     }
     /// Generate a missing texture, detecting recursive dependencies.
     pub(crate) fn load(&mut self, cache: &mut Cache, id: i32) -> Result<()> {
-        if self.images.contains_key(&id) {
+        if let Some(image) = self.images.get(&id) {
+            let _image = image.get(cache);
             return Ok(());
         }
         ensure!(self.active.insert(id), "Cyclic texture dependency {id}");
-        let result = self.generate(cache, id);
+        let generated = cache.track(|reader| {
+            let result = self.generate(reader, id);
+            self.resolve_texture(id, result).map(Rc::new)
+        });
         let _consumed = self.active.remove(&id);
-        let image = self.resolve_texture(id, result)?;
+        let image = generated?;
+        let _image = image.get(cache);
         let _previous = self.images.insert(id, image);
         Ok(())
     }
@@ -688,7 +702,7 @@ impl Textures {
                 let id = op.v(0, -1);
                 ensure!(id >= 0_i32, "Missing texture dependency");
                 self.load(cache, id)?;
-                let dep = &self.images[&id];
+                let dep = self.images[&id].value();
                 for y in 0..n {
                     for x in 0..n {
                         out[y * n + x] =

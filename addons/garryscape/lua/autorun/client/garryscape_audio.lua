@@ -38,24 +38,44 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME") or ""
 local anchor = util.JSONToTable(manifest, true) --[[@as GarryscapeAudioRegion?]];
 if not anchor or not anchor.regionSize then return; end
 local tileSize = anchor.regionSize / 64;
+local ambientCellSize = anchor.regionSize;
 local origin = Vector(0, 0, -12000);
----@type GarryscapeAmbientState[]
+---@type table<number, table<number, GarryscapeAmbientState[]>>
 local ambience = {};
 ---@type {zone: GarryscapeMusicZone, origin: Vector}[]
 local music = {};
+
+---@param state GarryscapeAmbientState
+local function indexAmbient(state)
+    -- A source can be heard outside its placement cell.
+    local reach = state.range + tileSize;
+    local x, y = state.point.x, state.point.y;
+    local halfX, halfY = state.source.half[1] + reach, state.source.half[2] + reach;
+    for cellX = math.floor((x - halfX) / ambientCellSize), math.floor((x + halfX) / ambientCellSize) do
+        local column = ambience[cellX] or {};
+        ambience[cellX] = column;
+        for cellY = math.floor((y - halfY) / ambientCellSize), math.floor((y + halfY) / ambientCellSize) do
+            local cell = column[cellY] or {};
+            column[cellY] = cell;
+            cell[#cell + 1] = state;
+        end
+    end
+end
 
 ---@param region GarryscapeAudioRegion
 ---@param offset Vector
 local function addRegion(region, offset)
     if not region.world then return; end
     for _, source in ipairs(region.world.ambience) do
-        local position = source.position;
-        ambience[#ambience + 1] = {
-            source = source,
-            point = offset + Vector(position[1], position[2], position[3]),
-            range = source.range * tileSize,
-            volume = 0
-        };
+        if source.range > 0 then
+            local position = source.position;
+            indexAmbient({
+                source = source,
+                point = offset + Vector(position[1], position[2], position[3]),
+                range = source.range * tileSize,
+                volume = 0
+            });
+        end
     end
     for _, zone in ipairs(region.world.music) do
         music[#music + 1] = {zone = zone, origin = offset};
@@ -85,19 +105,23 @@ end
 ---@param state GarryscapeAmbientState
 ---@param listener Vector
 ---@param gain number
-local function updateAmbience(state, listener, gain, now)
+local function audibleVolume(state, listener, gain)
     local source = state.source;
-    local delta = listener - state.point;
-    local distance = math.max(0, math.abs(delta.x) - source.half[1])
-        + math.max(0, math.abs(delta.y) - source.half[2]);
-    if gain == 0 or state.range <= 0 or distance > state.range + tileSize
-        or math.abs(delta.z) > tileSize then
-        quiet(state);
-        return;
-    end
-    state.volume = gain * math.Clamp(1 - math.max(0, distance - tileSize) / state.range, 0, 1);
+    if math.abs(listener.z - state.point.z) > tileSize then return 0; end
+    local distance = math.max(0, math.abs(listener.x - state.point.x) - source.half[1])
+        + math.max(0, math.abs(listener.y - state.point.y) - source.half[2]);
+    return gain * math.Clamp(1 - math.max(0, distance - tileSize) / state.range, 0, 1);
+end
+
+---@param state GarryscapeAmbientState
+---@param volume number
+---@param now number
+local function updateAmbience(state, volume, now)
+    local source = state.source;
+    local volumeChanged = volume ~= state.volume;
+    state.volume = volume;
     if state.loop and state.loop:IsValid() then
-        state.loop:SetVolume(state.volume);
+        if volumeChanged then state.loop:SetVolume(volume); end
     elseif source.loopSound and not state.looping then
         state.looping = true;
         sound.PlayFile(audioRoot .. "loops/" .. source.loopSound .. ".wav", "noplay noblock", function(channel)
@@ -111,7 +135,7 @@ local function updateAmbience(state, listener, gain, now)
         end);
     end
     if state.clip and state.clip:IsValid() and state.clip:GetState() ~= GMOD_CHANNEL_STOPPED then
-        state.clip:SetVolume(state.volume);
+        if volumeChanged then state.clip:SetVolume(volume); end
         return;
     end
     if #source.clips == 0 or state.loadingClip then return; end
@@ -187,12 +211,39 @@ local function updateMusic(track)
     end);
 end
 
+---@type table<GarryscapeAmbientState, boolean>
+local activeAmbience = {};
+---@type table<GarryscapeAmbientState, boolean>
+local nextAmbience = {};
+
+---@param listener Vector
+---@param gain number
+---@param now number
+local function updateNearbyAmbience(listener, gain, now)
+    local column = gain > 0 and ambience[math.floor(listener.x / ambientCellSize)];
+    local nearby = column and column[math.floor(listener.y / ambientCellSize)];
+    if nearby then
+        for _, state in ipairs(nearby) do
+            local volume = audibleVolume(state, listener, gain);
+            if volume > 0 then
+                nextAmbience[state] = true;
+                updateAmbience(state, volume, now);
+            end
+        end
+    end
+    for state in pairs(activeAmbience) do
+        if not nextAmbience[state] then quiet(state); end
+        activeAmbience[state] = nil;
+    end
+    activeAmbience, nextAmbience = nextAmbience, activeAmbience;
+end
+
 timer.Create("Garryscape.Audio", 0.1, 0, function()
     local ply = LocalPlayer();
     if not IsValid(ply) then return; end
     local preview = GetGlobalBool("GarryscapeModelPreview");
     local listener, now = ply:GetPos(), CurTime();
     local gain = not preview and GetGlobalBool("GarryscapeSceneryVisible") and ambientVolume:GetFloat() or 0;
-    for _, state in ipairs(ambience) do updateAmbience(state, listener, gain, now); end
+    updateNearbyAmbience(listener, gain, now);
     updateMusic(not preview and musicVolume:GetFloat() > 0 and trackAt(listener) or nil);
 end);

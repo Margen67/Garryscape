@@ -10,14 +10,15 @@ use crate::{
 use anyhow::{Context as _, Result};
 use core::{
     array,
+    borrow::Borrow,
     f32::consts::{FRAC_1_SQRT_2, PI, TAU},
-    fmt::Write as _,
+    fmt::{self, Display, Write as _},
     hash::{Hash as _, Hasher as _},
     iter,
     num::NonZeroUsize,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     hash::DefaultHasher,
     path::Path,
@@ -96,23 +97,46 @@ impl Dmx {
         clippy::min_ident_chars,
         reason = "retain coordinate and channel notation shared with the native reference algorithm"
     )]
-    fn array(&mut self, name: &str, kind: &str, values: impl IntoIterator<Item = String>) {
+    fn array(&mut self, name: &str, kind: &str, values: impl IntoIterator<Item = impl Display>) {
         writeln!(self.text, "\"{name}\" \"{kind}_array\"\n[").unwrap();
-        let mut values = values.into_iter().peekable();
-        while let Some(v) = values.next() {
-            writeln!(
-                self.text,
-                "\"{v}\"{}",
-                if values.peek().is_some() { "," } else { "" }
-            )
-            .unwrap();
+        let mut values = values.into_iter();
+        let first = values.next();
+        if let Some(first) = first {
+            write!(self.text, "\"{first}\"").unwrap();
+            for value in values {
+                write!(self.text, ",\n\"{value}\"").unwrap();
+            }
+            self.text.push('\n');
         }
         self.text.push_str("]\n");
     }
 }
-/// Index identical terrain corners before handing the body to `StudioMDL`.
-pub(crate) fn body(triangles: &[Triangle], number: usize) -> String {
-    named_body(triangles, number, &[], true)
+
+/// Format a vector in-place in the DMX text buffer.
+struct Components<const N: usize>([f32; N]);
+
+impl<const N: usize> Display for Components<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((first, rest)) = self.0.split_first() {
+            write!(f, "{first}")?;
+            for value in rest {
+                write!(f, " {value}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A face index, or Source's end-of-polygon marker.
+struct FaceIndex(Option<usize>);
+
+impl Display for FaceIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(index) => index.fmt(f),
+            None => f.write_str("-1"),
+        }
+    }
 }
 
 /// The attributes that must agree to share a DMX vertex.
@@ -129,66 +153,90 @@ fn vertex_key(material: usize, vertex: Vertex) -> VertexKey {
     )
 }
 
-/// Keep static render bodies within both the requested triangle limit and
-/// the vertex count verified to import reliably in `StudioMDL`.
-pub(super) fn render_bodies(
-    mut remaining: &[Triangle],
+/// Welded geometry, retaining the same vertex table used to enforce the `StudioMDL` limit.
+#[derive(Default)]
+pub(super) struct IndexedBody {
+    /// Positions and their render attributes in first-use order.
+    vertices: Vec<Vertex>,
+    /// Indexed faces by material.
+    faces: BTreeMap<usize, Vec<[usize; 3]>>,
+}
+
+impl IndexedBody {
+    /// Add a face in source order and reuse identical corners.
+    fn add(&mut self, triangle: &Triangle, indices: &mut HashMap<VertexKey, usize>) {
+        let face = triangle.vertices.map(|vertex| {
+            let key = vertex_key(triangle.material, vertex);
+            *indices.entry(key).or_insert_with(|| {
+                let index = self.vertices.len();
+                self.vertices.push(vertex);
+                index
+            })
+        });
+        self.faces.entry(triangle.material).or_default().push(face);
+    }
+
+    /// Change axes after welding. The caller supplies a lossless transform.
+    pub(super) fn transform(&mut self, change_axes: impl Fn(&mut Vertex)) {
+        self.vertices.iter_mut().for_each(change_axes);
+    }
+
+    /// Serialize the welded body with explicit material names when supplied.
+    pub(super) fn encode(&self, number: usize, names: &[String]) -> String {
+        mesh_body(&self.vertices, &self.faces, number, names, None)
+    }
+}
+
+/// Keep static render bodies within both `StudioMDL`'s triangle and vertex budgets.
+pub(super) fn render_bodies<'mesh, Face>(
+    mut remaining: &'mesh [Face],
     max_triangles: NonZeroUsize,
-) -> impl Iterator<Item = &[Triangle]> {
+) -> impl Iterator<Item = IndexedBody> + use<'mesh, Face>
+where
+    Face: Borrow<Triangle> + 'mesh,
+{
     const MAX_VERTICES: usize = MAX_UNWELDED_TRIANGLES * 3;
+    let mut indices = HashMap::new();
     iter::from_fn(move || {
         if remaining.is_empty() {
             return None;
         }
-        let mut count = remaining.len().min(max_triangles.get());
-        if count > MAX_UNWELDED_TRIANGLES {
-            let mut vertices = HashSet::with_capacity(MAX_VERTICES);
-            for (index, triangle) in remaining.iter().take(count).enumerate() {
-                vertices.extend(
-                    triangle
-                        .vertices
-                        .map(|vertex| vertex_key(triangle.material, vertex)),
-                );
-                if vertices.len() > MAX_VERTICES {
-                    count = index;
+        indices.clear();
+        let mut body = IndexedBody::default();
+        let mut count = 0_usize;
+        for input in remaining.iter().take(max_triangles.get()) {
+            let face = input.borrow();
+            if indices.len() > MAX_VERTICES.saturating_sub(3) {
+                let [first, second, third] = face
+                    .vertices
+                    .map(|vertex| vertex_key(face.material, vertex));
+                let additional = usize::from(!indices.contains_key(&first))
+                    .saturating_add(usize::from(
+                        first != second && !indices.contains_key(&second),
+                    ))
+                    .saturating_add(usize::from(
+                        first != third && second != third && !indices.contains_key(&third),
+                    ));
+                if indices.len().saturating_add(additional) > MAX_VERTICES {
                     break;
                 }
             }
+            body.add(face, &mut indices);
+            count = count.saturating_add(1);
         }
-        let (body, rest) = remaining.split_at(count);
-        remaining = rest;
+        remaining = remaining.split_at(count).1;
         Some(body)
     })
 }
 
-/// Write a DMX body with explicit material names.
-pub(super) fn named_body(
-    triangles: &[Triangle],
-    number: usize,
-    names: &[String],
-    weld: bool,
-) -> String {
-    let mut faces = BTreeMap::<usize, Vec<_>>::new();
-    let mut vertices = Vec::new();
-    let mut vertex_indices = BTreeMap::new();
-    for triangle in triangles {
-        let indices = triangle.vertices.map(|vertex| {
-            if weld {
-                let key = vertex_key(triangle.material, vertex);
-                *vertex_indices.entry(key).or_insert_with(|| {
-                    let index = vertices.len();
-                    vertices.push(vertex);
-                    index
-                })
-            } else {
-                let index = vertices.len();
-                vertices.push(vertex);
-                index
-            }
-        });
-        faces.entry(triangle.material).or_default().push(indices);
+/// Serialize a body whose partitioning is already fixed by animation or collision.
+pub(super) fn named_body(triangles: &[Triangle], number: usize, names: &[String]) -> String {
+    let mut body = IndexedBody::default();
+    let mut indices = HashMap::new();
+    for face in triangles {
+        body.add(face, &mut indices);
     }
-    mesh_body(&vertices, &faces, number, names, None)
+    body.encode(number, names)
 }
 
 /// Write an indexed DMX mesh with all vertices bound to the root.
@@ -280,50 +328,33 @@ fn mesh_body(
             "textureCoordinates",
             "jointWeights",
             "jointIndices",
-        ]
-        .map(str::to_owned),
+        ],
     );
     d.field("flipVCoordinates", "bool", "0");
     d.field("jointCount", "int", "1");
     d.array(
         "positions",
         "vector3",
-        verts
-            .iter()
-            .map(|v| format!("{} {} {}", v.pos[0], v.pos[1], v.pos[2])),
+        verts.iter().map(|vertex| Components(vertex.pos)),
     );
-    d.array("positionsIndices", "int", (0..count).map(|i| i.to_string()));
+    d.array("positionsIndices", "int", 0..count);
     d.array(
         "normals",
         "vector3",
-        verts
-            .iter()
-            .map(|v| format!("{} {} {}", v.normal[0], v.normal[1], v.normal[2])),
+        verts.iter().map(|vertex| Components(vertex.normal)),
     );
-    d.array("normalsIndices", "int", (0..count).map(|i| i.to_string()));
+    d.array("normalsIndices", "int", 0..count);
     d.array(
         "textureCoordinates",
         "vector2",
-        verts.iter().map(|v| format!("{} {}", v.uv[0], v.uv[1])),
+        verts.iter().map(|vertex| Components(vertex.uv)),
     );
-    d.array(
-        "textureCoordinatesIndices",
-        "int",
-        (0..count).map(|i| i.to_string()),
-    );
-    d.array(
-        "jointWeights",
-        "float",
-        iter::repeat_with(|| "1".into()).take(count),
-    );
+    d.array("textureCoordinatesIndices", "int", 0..count);
+    d.array("jointWeights", "float", iter::repeat_n("1", count));
     d.array(
         "jointIndices",
         "int",
-        (0..count).map(|index| {
-            motion
-                .map_or(0, |skin| skin.vertex_joint(index))
-                .to_string()
-        }),
+        (0..count).map(|index| motion.map_or(0, |skin| skin.vertex_joint(index))),
     );
     d.end();
     for (material, indices) in faces {
@@ -337,9 +368,9 @@ fn mesh_body(
         d.array(
             "faces",
             "int",
-            indices.iter().flat_map(|&[a, b, c]| {
-                [a.to_string(), b.to_string(), c.to_string(), "-1".to_owned()]
-            }),
+            indices
+                .iter()
+                .flat_map(|&[a, b, c]| [Some(a), Some(b), Some(c), None].map(FaceIndex)),
         );
         d.end();
         d.begin("DmeMaterial", base.saturating_add(1), &name);
@@ -1148,7 +1179,7 @@ fn write_scenery_animation(
     let split = split_pose_bodies(frames, motion.materials);
     let poses = if let Some(bodies) = split.as_ref() {
         let file = "reference_static.dmx";
-        fs::write(source.join(file), named_body(&bodies.fixed, 0, names, true))?;
+        fs::write(source.join(file), named_body(&bodies.fixed, 0, names))?;
         writeln!(qc, "$body reference \"{file}\"")?;
         if bodies.moving.iter().all(|frame| frame.1.is_empty()) {
             writeln!(
@@ -1190,7 +1221,7 @@ fn write_scenery_animation(
                 qc.push_str("blank\n");
             } else {
                 let name = format!("pose_{index}.dmx");
-                fs::write(source.join(&name), named_body(triangles, 0, names, true))?;
+                fs::write(source.join(&name), named_body(triangles, 0, names))?;
                 writeln!(qc, "studio \"{name}\"")?;
                 let _: &mut String = sequence_body.get_or_insert(name);
             }
@@ -1383,7 +1414,7 @@ pub(super) fn write_scenery(
         for (index, chunk) in render_bodies(triangles, max_triangles).enumerate() {
             fs::write(
                 source.join(format!("reference_{index}.dmx")),
-                named_body(chunk, index, names, true),
+                chunk.encode(index, names),
             )?;
             writeln!(qc, "$body scenery_{index} \"reference_{index}.dmx\"")?;
         }
@@ -1402,7 +1433,7 @@ pub(super) fn write_scenery(
                 triangles: recipe.triangles.len(),
             }
             .check(&model)?;
-            fs::write(file, named_body(&recipe.triangles, 0, &[], true))?;
+            fs::write(file, named_body(&recipe.triangles, 0, &[]))?;
         }
         if let Some(limit) = concave_limit {
             writeln!(qc, "$collisionmodel \"collision.dmx\" {{ $concave $weldposition -1 $maxconvexpieces {limit} }}")?;
@@ -1586,7 +1617,7 @@ pub(super) fn collision_box(mins: [f32; 3], maxs: [f32; 3]) -> CollisionMesh {
     reason = "reverse normals for visible ceiling undersides"
 )]
 pub(super) fn write(
-    triangles: &[Triangle],
+    triangles: &[&Triangle],
     source: &Path,
     region_path: &str,
     surface_prop: &str,
@@ -1606,7 +1637,7 @@ pub(super) fn write(
         triangles
             .iter()
             .filter(|triangle| triangle.overhead)
-            .cloned()
+            .map(|triangle| (*triangle).clone())
             .map(|mut triangle| {
                 triangle.vertices.swap(1, 2);
                 for vertex in &mut triangle.vertices {
@@ -1617,7 +1648,10 @@ pub(super) fn write(
     );
     let mut body_count = 0;
     for (i, chunk) in render_bodies(triangles, max_triangles).enumerate() {
-        fs::write(source.join(format!("reference_{i}.dmx")), body(chunk, i))?;
+        fs::write(
+            source.join(format!("reference_{i}.dmx")),
+            chunk.encode(i, &[]),
+        )?;
         writeln!(qc, "$body terrain_{i} \"reference_{i}.dmx\"")?;
         body_count = i.saturating_add(1);
     }
@@ -1626,7 +1660,7 @@ pub(super) fn write(
         let body_index = body_count.saturating_add(index);
         fs::write(
             source.join(format!("underside_{index}.dmx")),
-            body(chunk, body_index),
+            chunk.encode(body_index, &[]),
         )?;
         writeln!(qc, "$body underside_{index} \"underside_{index}.dmx\"")?;
     }
@@ -1635,7 +1669,7 @@ pub(super) fn write(
         let (overhead, ground): (Vec<_>, Vec<_>) = triangles
             .iter()
             .filter(|triangle| !triangle.water)
-            .cloned()
+            .copied()
             .partition(|triangle| triangle.overhead);
         let ground_patches = super::physics::ground_patches(&ground);
         let overhead_patches = super::physics::patches(&overhead);
@@ -1717,8 +1751,8 @@ mod tests {
             underwater: false,
             overhead: false,
         };
-        let a = body(from_ref(&t), 0);
-        let b = body(&[t], 1);
+        let a = named_body(from_ref(&t), 0, &[]);
+        let b = named_body(&[t], 1, &[]);
         assert!(a.contains("\"textureCoordinates\" \"vector2_array\"\n[\n\"0 0\""));
         assert!(a.contains("format model 1"));
         assert!(!b.contains("00000000-0000-0000-0000-"));

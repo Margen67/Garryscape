@@ -4,10 +4,23 @@ use crate::{
     binary::Reader,
     cache::Cache,
     terrain::{self, World},
-    textures::Textures,
+    textures::{Texture, Textures},
 };
 use anyhow::{bail, ensure, Context as _, Result};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
+
+/// Read and validate the shared texture overrides once per conversion.
+pub(crate) fn texture_overrides() -> Result<BTreeMap<i32, String>> {
+    let entries: BTreeMap<i32, String> =
+        serde_json::from_str(include_str!("../../overrides/2009scape/textures.json"))?;
+    for (id, prop) in &entries {
+        ensure!(
+            !prop.is_empty() && prop.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_'),
+            "Invalid surface property {prop:?} for texture {id}"
+        );
+    }
+    Ok(entries)
+}
 /// Native overlay or underlay material definition.
 #[derive(Clone, Debug)]
 pub(crate) struct Floor {
@@ -41,7 +54,7 @@ impl Floor {
         clippy::suboptimal_flops,
         reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
     )]
-    pub(crate) fn tint(&self, texture: Option<&crate::textures::Texture>) -> [f32; 4] {
+    pub(crate) fn tint(&self, texture: Option<&Texture>) -> [f32; 4] {
         let mut tint = [1.; 4];
         for (c, shift) in [(0, 16_i32), (1, 8_i32), (2, 0_i32)] {
             let base = ((self.rgb >> shift) & 255) as f32;
@@ -149,7 +162,7 @@ pub(crate) struct RegionMesh {
     /// Source units per native height-map unit, multiplied by two.
     pub scale: f32,
     /// Decoded textures keyed by cache ID.
-    pub images: BTreeMap<i32, crate::textures::Texture>,
+    pub images: BTreeMap<i32, Rc<Texture>>,
     /// Number of source texture images requested by the region.
     pub tiles: usize,
     /// Minimum and maximum Source-space positions.
@@ -160,6 +173,34 @@ pub(crate) struct RegionMesh {
     pub underwater_triangles: usize,
     /// Native terrain materials.
     pub materials: Vec<Surface>,
+}
+
+/// Decoded floor definitions shared by every region in the cache namespace.
+pub(crate) struct Floors {
+    /// Underlay definitions keyed by tile ID.
+    under: BTreeMap<u8, Floor>,
+    /// Overlay definitions keyed by tile ID.
+    over: BTreeMap<u8, Floor>,
+}
+
+impl Floors {
+    /// Read both native definition groups.
+    pub(crate) fn load(cache: &mut Cache) -> Result<Self> {
+        let group = |reader: &mut Cache, archive_group, overlay| -> Result<BTreeMap<u8, Floor>> {
+            reader
+                .group(2, archive_group)?
+                .into_iter()
+                .map(|(id, bytes)| {
+                    let index = u8::try_from(id.saturating_add(1) & 255)?;
+                    Ok((index, Floor::decode(&bytes, overlay)?))
+                })
+                .collect()
+        };
+        Ok(Self {
+            under: group(cache, 1, false)?,
+            over: group(cache, 4, true)?,
+        })
+    }
 }
 /// Convert one region to native triangles and decoded textures.
 #[allow(
@@ -204,20 +245,14 @@ pub(crate) struct RegionMesh {
     clippy::suboptimal_flops,
     reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
 )]
-pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<RegionMesh> {
-    let overrides: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../overrides/2009scape/textures.json"))?;
-    let under = cache
-        .group(2, 1)?
-        .into_iter()
-        .map(|(id, b)| Ok(((id + 1) as u8, Floor::decode(&b, false)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let over = cache
-        .group(2, 4)?
-        .into_iter()
-        .map(|(id, b)| Ok(((id + 1) as u8, Floor::decode(&b, true)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut textures = Textures::new(cache)?;
+pub(crate) fn build(
+    cache: &mut Cache,
+    world: &World,
+    scale: f32,
+    floors: &Floors,
+    textures: &mut Textures,
+    overrides: &BTreeMap<i32, String>,
+) -> Result<RegionMesh> {
     let mut needed = std::collections::BTreeSet::new();
     for layer in 0..5 {
         let uw = layer == 4;
@@ -234,7 +269,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                 };
                 for (overlay, id) in [(false, tile.under), (true, tile.over)] {
                     if id != 0 {
-                        let f = (if overlay { &over } else { &under })
+                        let f = (if overlay { &floors.over } else { &floors.under })
                             .get(&id)
                             .context("Missing floor definition")?;
                         if f.texture >= 0_i32 {
@@ -248,7 +283,6 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
     for &id in &needed {
         textures.load(cache, id)?;
     }
-    textures.images.retain(|id, _| needed.contains(id));
     let mut materials: Vec<Surface> = vec![];
     let mut triangles = vec![];
     let mut tiles = 0;
@@ -258,6 +292,7 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
     for layer in 0..5 {
         let uw = layer == 4;
         let p = if uw { 0 } else { layer };
+        let mut corner_normals = vec![None; 65 * 65];
         for x in 0_i32..64_i32 {
             for y in 0_i32..64_i32 {
                 let tile = if uw {
@@ -290,20 +325,23 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
                 ];
                 let heights = corners.map(|(x, y)| world.layer_tile(uw, p, x, y).height);
                 let surface_heights = corners.map(|(x, y)| world.tile(0, x, y).height);
-                let normals = corners.map(|(x, y)| world.layer_normal(uw, p, x, y));
+                let normals = corners.map(|(x, y)| {
+                    *corner_normals[x as usize * 65 + y as usize]
+                        .get_or_insert_with(|| world.layer_normal(uw, p, x, y))
+                });
                 for f in terrain::FACES[shape].as_chunks::<4>().0 {
                     let overlay = f[0] == 1;
                     let id = if overlay { tile.over } else { tile.under };
                     if id == 0 {
                         continue;
                     }
-                    let floor = (if overlay { &over } else { &under })
+                    let floor = (if overlay { &floors.over } else { &floors.under })
                         .get(&id)
                         .context("Missing face floor")?;
                     if floor.rgb == 0x00ff_00ff && floor.texture < 0_i32 {
                         continue;
                     }
-                    let texture = textures.images.get(&floor.texture);
+                    let texture = textures.image(floor.texture).map(Rc::as_ref);
                     let liquid = match overrides.get(&floor.texture).map(String::as_str) {
                         Some("slime") => Some("slime"),
                         Some("water") => Some("water"),
@@ -404,12 +442,15 @@ pub(crate) fn build(cache: &mut Cache, world: &World, scale: f32) -> Result<Regi
     ensure!(!triangles.is_empty(), "No native terrain geometry");
     eprintln!(
         "Native geometry: {} surface + {underwater_triangles} underwater triangles; {} decoded textures",
-        plane_triangles.iter().sum::<usize>(), textures.images.len()
+        plane_triangles.iter().sum::<usize>(), needed.len()
     );
     Ok(RegionMesh {
         scale,
         triangles,
-        images: textures.images,
+        images: needed
+            .into_iter()
+            .filter_map(|id| textures.image(id).map(|image| (id, Rc::clone(image))))
+            .collect(),
         tiles,
         bounds,
         plane_triangles,

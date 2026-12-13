@@ -6,7 +6,7 @@ use crate::{
     scenery::Placement,
 };
 use anyhow::{Context as _, Result};
-use core::{cell::OnceCell, cmp::Ordering, fmt::Write as _, num::NonZeroUsize, slice::from_ref};
+use core::{cell::OnceCell, cmp::Ordering, fmt::Write as _, iter::once, num::NonZeroUsize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -24,7 +24,7 @@ pub(super) struct Batch {
     /// Map material definitions to their binding indices.
     material_ids: BTreeMap<String, usize>,
     /// Jobs to solve once all placements are grouped.
-    colliders: Vec<(Rc<Collider>, Placement)>,
+    colliders: Vec<(Rc<Collider>, PlacementTransform)>,
     /// Shared textures required by this solid batch.
     textures: BTreeSet<String>,
 }
@@ -53,29 +53,75 @@ impl Collider {
     }
 }
 
-/// Apply Source pitch, yaw and roll to a model-space direction.
-#[allow(
-    clippy::float_arithmetic,
-    clippy::suboptimal_flops,
-    clippy::shadow_reuse,
-    clippy::min_ident_chars,
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "explicit Source Euler rotation"
-)]
-fn rotate([x, y, z]: [f32; 3], place: &Placement) -> [f32; 3] {
-    let (pitch_s, pitch_c) = place.slope[0].to_radians().sin_cos();
-    let (roll_s, roll_c) = place.slope[1].to_radians().sin_cos();
-    let (yaw_s, yaw_c) = match place.yaw.rem_euclid(360) {
-        0_i32 => (0., 1.),
-        90_i32 => (1., 0.),
-        180_i32 => (0., -1.),
-        270_i32 => (-1., 0.),
-        _ => (place.yaw as f32).to_radians().sin_cos(),
-    };
-    let (y, z) = (roll_c * y - roll_s * z, roll_s * y + roll_c * z);
-    let (x, z) = (pitch_c * x + pitch_s * z, -pitch_s * x + pitch_c * z);
-    [yaw_c * x - yaw_s * y, yaw_s * x + yaw_c * y, z]
+/// Translation and cached trigonometric terms of one scenery placement.
+#[derive(Clone, Copy)]
+struct PlacementTransform {
+    /// Translation in compiled Source coordinates.
+    origin: [f32; 3],
+    /// Pitch sine and cosine.
+    pitch: (f32, f32),
+    /// Roll sine and cosine.
+    roll: (f32, f32),
+    /// Yaw sine and cosine.
+    yaw: (f32, f32),
+}
+
+impl PlacementTransform {
+    /// Calculate the transform once for both the render and collision geometry.
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::suboptimal_flops,
+        clippy::shadow_reuse,
+        clippy::min_ident_chars,
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "explicit Source Euler rotation"
+    )]
+    fn new(place: &Placement) -> Self {
+        let yaw = match place.yaw.rem_euclid(360) {
+            0_i32 => (0., 1.),
+            90_i32 => (1., 0.),
+            180_i32 => (0., -1.),
+            270_i32 => (-1., 0.),
+            _ => (place.yaw as f32).to_radians().sin_cos(),
+        };
+        Self {
+            origin: place.position,
+            pitch: place.slope[0].to_radians().sin_cos(),
+            roll: place.slope[1].to_radians().sin_cos(),
+            yaw,
+        }
+    }
+
+    /// Apply Source pitch, yaw and roll to a model-space direction.
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::suboptimal_flops,
+        clippy::shadow_reuse,
+        clippy::min_ident_chars,
+        reason = "preserve the native Euler operation order"
+    )]
+    fn rotate(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let (pitch_s, pitch_c) = self.pitch;
+        let (roll_s, roll_c) = self.roll;
+        let (yaw_s, yaw_c) = self.yaw;
+        let (y, z) = (roll_c * y - roll_s * z, roll_s * y + roll_c * z);
+        let (x, z) = (pitch_c * x + pitch_s * z, -pitch_s * x + pitch_c * z);
+        [yaw_c * x - yaw_s * y, yaw_s * x + yaw_c * y, z]
+    }
+
+    /// Match the transformed render mesh, using the compiled model's Source yaw.
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "translate local scenery into the region"
+    )]
+    fn position(self, [east, north, height]: [f32; 3]) -> [f32; 3] {
+        let mut position = self.rotate([-north, east, height]);
+        for (value, offset) in position.iter_mut().zip(self.origin) {
+            *value += offset;
+        }
+        position
+    }
 }
 
 /// Maximum materials accepted by Garry's Mod's `StudioMDL`.
@@ -83,19 +129,6 @@ pub(super) const MATERIAL_LIMIT: usize = 64;
 
 /// Conservative `StudioMDL` body count budget for a render batch.
 const BATCH_BODIES: usize = 20;
-
-/// Match the transformed render mesh, using the compiled model's Source yaw.
-#[allow(
-    clippy::float_arithmetic,
-    reason = "translate local scenery into the region"
-)]
-fn place_position([east, north, height]: [f32; 3], place: &Placement) -> [f32; 3] {
-    let mut position = rotate([-north, east, height], place);
-    for (value, offset) in position.iter_mut().zip(place.position) {
-        *value += offset;
-    }
-    position
-}
 
 /// Axis-aligned hull whose bounds can be combined without adding solid space.
 struct BoxBounds {
@@ -211,6 +244,26 @@ impl Batch {
         places: &[Placement],
         materials: &[String],
     ) {
+        self.append_geometry(
+            triangles,
+            places.iter().map(PlacementTransform::new),
+            materials,
+        );
+    }
+
+    /// Append geometry using the cached placement transforms.
+    #[allow(
+        clippy::float_arithmetic,
+        clippy::indexing_slicing,
+        clippy::min_ident_chars,
+        reason = "convert compiled scenery axes with validated material indices"
+    )]
+    fn append_geometry(
+        &mut self,
+        triangles: &[Triangle],
+        places: impl Iterator<Item = PlacementTransform>,
+        materials: &[String],
+    ) {
         let ids: Vec<_> = materials
             .iter()
             .map(|material| {
@@ -229,9 +282,9 @@ impl Batch {
                 let mut built = face.clone();
                 built.material = ids[face.material];
                 for vertex in &mut built.vertices {
-                    vertex.pos = place_position(vertex.pos, place);
+                    vertex.pos = place.position(vertex.pos);
                     let [x, y, z] = vertex.normal;
-                    vertex.normal = rotate([-y, x, z], place);
+                    vertex.normal = place.rotate([-y, x, z]);
                 }
                 built
             }));
@@ -258,11 +311,12 @@ impl Batch {
         textures: &BTreeSet<String>,
         collider: &Rc<Collider>,
     ) {
+        let transform = PlacementTransform::new(place);
         if let Some(faces) = triangles {
-            self.add(faces, from_ref(place), materials);
+            self.append_geometry(faces, once(transform), materials);
             self.textures.extend(textures.iter().cloned());
         }
-        self.colliders.push((Rc::clone(collider), place.clone()));
+        self.colliders.push((Rc::clone(collider), transform));
     }
 
     /// Check whether a batch contains collision without any visible render triangles.
@@ -300,7 +354,7 @@ impl Batch {
                     } else {
                         position
                     };
-                    let [east, north, height] = place_position(static_axes, place);
+                    let [east, north, height] = place.position(static_axes);
                     [north, -east, height]
                 })
                 .collect();
@@ -424,16 +478,15 @@ impl Batch {
             qc.push_str("$mostlyopaque\n");
         }
         qc.push_str("$staticprop\n");
-        for (index, faces) in dmx::render_bodies(&self.faces, cap).enumerate() {
-            let mut part = faces.to_vec();
-            for vertex in part.iter_mut().flat_map(|face| &mut face.vertices) {
+        for (index, mut body) in dmx::render_bodies(&self.faces, cap).enumerate() {
+            body.transform(|vertex| {
                 let [east, north, height] = vertex.pos;
                 vertex.pos = [north, -east, height];
                 let [normal_east, normal_north, normal_up] = vertex.normal;
                 vertex.normal = [normal_north, -normal_east, normal_up];
-            }
+            });
             let name = format!("reference_{index}.dmx");
-            fs::write(source.join(&name), dmx::named_body(&part, index, &[], true))?;
+            fs::write(source.join(&name), body.encode(index, &[]))?;
             writeln!(qc, "$body scenery_{index} \"{name}\"")?;
         }
         qc.push_str("$sequence idle \"reference_0.dmx\" fps 1\n");

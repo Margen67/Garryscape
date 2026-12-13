@@ -21,7 +21,11 @@ ns=args[args.index('--name')+1]
 key=f'{args[1]}_{args[2]}'
 b=out/ns/'modelsrc'/'regions'/key
 s=b/'source/concrete';s.mkdir(parents=True,exist_ok=True)
-(s/'model.qc').write_text(f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n')
+(s/'model.qc').write_text(
+    f'$modelname "garryscape/{ns}/regions/{key}/concrete.mdl"\\n'
+    '$body terrain_0 "reference_0.dmx"\\n'
+)
+(s/'reference_0.dmx').write_text(os.environ.get('TEST_DMX','native geometry'))
 (b/'open_in_blender.py').write_text('# Blender launcher')
 m=out/ns/'materials/models/garryscape'/ns/'regions'/key;m.mkdir(parents=True,exist_ok=True)
 (m/'0.vmt').write_text('material')
@@ -53,7 +57,7 @@ if os.environ.get('TEST_SCENERY'):
                        'materials':[vmt], 'materialCatalog':catalog})
     manifest['scenery']={'models':assets, 'placements':[{'model':assets[0]['model']}]}
 (b/'manifest.json').write_text(json.dumps(manifest))
-(b/'complete.json').write_text('fingerprint')
+(b/'complete.json').write_text(os.environ.get('TEST_GENERATION','fingerprint'))
 """
 COMPILER = """#!/usr/bin/env python3
 import os,pathlib,re,sys
@@ -100,6 +104,8 @@ class Script(unittest.TestCase):
         _ = shutil.copy(REPO / "convert.ps1", self.repo / "convert.ps1")
         _ = shutil.copy(REPO / "LICENSE", self.repo / "LICENSE")
         _ = shutil.copy(REPO / "rust-toolchain.toml", self.repo / "rust-toolchain.toml")
+        (self.repo / "tools").mkdir()
+        _ = shutil.copy(REPO / "tools/StudioMdlLog.cs", self.repo / "tools/StudioMdlLog.cs")
         _ = shutil.copytree(REPO / "addons/garryscape/lua", self.repo / "addons/garryscape/lua")
         (self.repo / "converter/target/release").mkdir(parents=True)
         self.exe(self.repo / "converter/target/release/garryscape-convert", CLI)
@@ -244,6 +250,19 @@ exit $LASTEXITCODE""",
         """Invoke StudioMDL again when rebuilding."""
         self.assertEqual(self.run_script().returncode, 0)
         self.assertEqual(self.run_script("-Rebuild").returncode, 0)
+        self.assertEqual(self.counter.read_text().count("compile"), 2)
+
+    def test_model_reuse_depends_on_compiler_inputs(self) -> None:
+        """Reuse a re-exported MDL input and rebuild the model when its DMX changes."""
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.env["TEST_GENERATION"] = "new converter fingerprint"
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.counter.read_text().count("compile"), 1)
+        self.env["TEST_DMX"] = "changed geometry"
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.counter.read_text().count("compile"), 2)
 
     def test_stale_outputs_do_not_hide_empty_compile(self) -> None:
