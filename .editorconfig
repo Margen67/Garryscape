@@ -21,3 +21,6 @@ space_around_table_field_list = false
 space_inside_function_call_parentheses = false
 space_inside_function_param_list_parentheses = false
 space_around_table_append_operator = false
+
+[{AGENTS,NOTES}.md]
+insert_final_newline = false
