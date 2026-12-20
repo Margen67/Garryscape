@@ -1,9 +1,18 @@
 # Garryscape
 
+## Session handoff
+
+- Run commands from the repo root. Rust conversion lives in `converter/src`, game Lua in `addons/garryscape/lua`. PowerShell runs StudioMDL.
+- The temporary `garrysmod/addons/lumbridge_terrain_collision_probe` was installed at handoff. Disable it before normal terrain tests.
+- The Lumbridge probe rebuilt six VPhysics meshes from baked `.phy` triangles on client and server. All 729 rays and 729 player hull traces matched within 0.001 HU. A build independent of `.phy` remains untested.
+- Preserve cache audio without re-encoding or resampling.
+
+## Conversion and testing
+
 PowerShell 7.4+ · `./convert.ps1 regions 50 50` builds and installs Lumbridge. Use `-PreviewOnly` to avoid installation, or set both `-Output` and `-Addon` for isolated builds. See `./convert.ps1 -Help`.
 
 - `46_53` exercises invisible scenery with collision and missing music. `48_48` tests water leaks. Check diagonal crossings when changing streaming.
-- Terrain and scenery use separate baked collision. The experimental `lumbridge_terrain_collision_probe` addon rebuilds VPhysics from baked meshes. Disable it before testing normal terrain.
+- Terrain and scenery use separate baked collision.
 - Stock GMod played SynthSound WAVs. Exported MIDI needs a player.
 
 ## 2009Scape revision 530
