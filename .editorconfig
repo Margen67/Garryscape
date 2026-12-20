@@ -22,5 +22,5 @@ space_inside_function_call_parentheses = false
 space_inside_function_param_list_parentheses = false
 space_around_table_append_operator = false
 
-[{AGENTS.md,docs/NOTES.md}]
+[{AGENTS,docs/NOTES}.md]
 insert_final_newline = false
