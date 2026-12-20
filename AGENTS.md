@@ -1,5 +1,6 @@
-- Rebase, never merge. Ask only before force-pushing without a lease. Push verified work and check CI. Credit Codex contributions with `Co-authored-by: Codex <codex@openai.com>`.
-- Keep compiled assets and caches out of Git. Prioritize runtime performance over build time.
-- Use DMX only, native texture resolution and cache animation frames. Preserve audio encoding and sample rate. Match extensions to contents.
-- Put ID-specific rules in `overrides/<namespace>/{models,textures}.json`. Fix seams geometrically. Never use `$nocull`.
-- Launch Garry’s Mod with `-insecure`. Restart as needed without asking. Enter `map garryscape` in the console. Use PNG or lossless WebP for screenshots.
+Prioritize runtime performance over build time.
+DMX only; native texture resolution; animation frames only from cache.
+Match file extensions to contents.
+ID-specific rules: overrides/<namespace>/{models,textures}.json.
+Fix seams geometrically; never use $nocull.
+Garry's Mod: Always launch with -insecure; run `map garryscape` in console on startup; restart without confirmation.
