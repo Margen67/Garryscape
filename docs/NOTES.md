@@ -11,8 +11,9 @@
 
 - Use an isolated addon containing the compiled 50_50 terrain models and materials. Copy `tests/terrain_probe.lua` into its `lua/autorun/` as the only probe. Copy each terrain `source/<surface>/collision.dmx` to `garryscape_probe/<surface>.dmx` in the addon for concrete, dirt, grass, gravel, tile and wood.
 - Launch with `-insecure -console`, then enter `map garryscape` in the game console. Passing `+map` at launch failed here. Read `garrysmod/data/garryscape/dmx_terrain_collision_test.txt`.
-- Lua closed the DMX hulls and built 16,398 triangles via `PhysicsFromMesh` on both client and server. All 729 rays and 729 player hull traces hit, with maximum height differences of 0.104 and 0.187 HU respectively. The client trace and player landing passed. GMod exited after dirt in a separate `PhysicsInitMultiConvex` trial.
-- One server build took 91.26 ms including DMX parsing. Keep baked collision for streaming. A run with the baseline files physically absent remains untested.
+- The Lua probe builds only the top faces of the DMX hulls on both client and server (4,597 triangles). Undersides and side walls are intentionally omitted. Keep baked collision for streaming.
+- On 50_50, 512 short player hull sweeps took 98 ms versus 368 ms with closed meshes (16,398 triangles). All 729 downward rays and 729 hull traces hit with maximum differences of 0.104 and 0.187 HU from baked terrain. These are trace timings, not frame times.
+- A previous PhysicsInitMultiConvex trial exited after dirt. Running with the baked baseline files absent remains untested.
 
 ## Conversion and testing
 

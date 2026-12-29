@@ -22,6 +22,7 @@ end
 
 local function makeBaked(entity)
     entity:PhysicsDestroy()
+    entity:EnableCustomCollisions(false)
     entity:PhysicsInitStatic(SOLID_VPHYSICS)
     entity:SetMoveType(MOVETYPE_NONE)
     entity:SetSolid(SOLID_VPHYSICS)
@@ -59,7 +60,8 @@ local function readMesh(surface)
     end
 
     -- collision_body writes a connector, a top fan and (for prisms) a bottom fan.
-    -- Replace the connector with closed side walls for the triangle mesh.
+    -- Only the top participates in terrain contact. Interior walls and bottoms
+    -- add triangle tests to every player sweep at a tile boundary.
     local cursor, top = 1, 1
     while cursor <= #faces do
         local bottom = faces[cursor + 1] + 1
@@ -69,16 +71,6 @@ local function readMesh(surface)
         local prism = faces[cursor] == bottom - 1
         for i = 1, n - 2 do
             triangle(top, top + i, top + i + 1)
-            if prism then triangle(bottom, bottom + i + 1, bottom + i) end
-        end
-        for i = 0, n - 1 do
-            local j = (i + 1) % n
-            if prism then
-                triangle(top + i, bottom + i, bottom + j)
-                triangle(top + i, bottom + j, top + j)
-            else
-                triangle(top + i, bottom, top + j)
-            end
         end
         if prism then cursor = cursor + 4 * (n - 2) end
         top = bottom + (prism and n or 1)
