@@ -9,10 +9,129 @@ use crate::{
 use anyhow::{bail, ensure, Context as _, Result};
 use std::{collections::BTreeMap, rc::Rc};
 
+/// Packed RGBA pixels, atlas dimensions, image metadata and source-ID rectangles.
+#[allow(
+    unmarked_unchecked_type_aliases,
+    reason = "concrete alias has no generic bounds"
+)]
+type PackedAtlas = (Vec<u8>, [usize; 2], BTreeMap<i32, [usize; 4]>);
+/// Deduplicate and pack native images without resizing or padding.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "indices follow validated native tables and allocated image dimensions"
+)]
+#[allow(
+    clippy::absolute_paths,
+    reason = "qualified names identify the format or IO operation directly"
+)]
+#[allow(
+    clippy::min_ident_chars,
+    reason = "retain coordinate and channel notation shared with the native reference algorithm"
+)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "preserve native fixed-point truncation, bounded coordinate math and separate floating-point rounding"
+)]
+fn pack(textures: &BTreeMap<i32, Rc<Texture>>, control_side: Option<usize>) -> Result<PackedAtlas> {
+    let mut unique: Vec<(usize, Option<&Texture>, Vec<i32>)> = vec![];
+    for (&id, image) in textures {
+        ensure!(
+            image.pixels.len() == image.size * image.size,
+            "Invalid native texture dimensions"
+        );
+        if let Some(&mut (_, _, ref mut ids)) = unique.iter_mut().find(|&&mut (size, other, _)| {
+            size == image.size && other.is_some_and(|texture| texture.pixels == image.pixels)
+        }) {
+            ids.push(id);
+        } else {
+            unique.push((image.size, Some(image), vec![id]));
+        }
+    }
+    // Power-of-two native images pack on shelves, without gutters or extrusion.
+    unique.sort_by_key(|&(size, _, _)| core::cmp::Reverse(size));
+    if let Some(size) = control_side {
+        // The reserved ID sorted before native IDs when sizes tied.
+        let position = unique.partition_point(|&(other_size, _, _)| other_size > size);
+        unique.insert(position, (size, None, vec![crate::blending::CONTROL_ID]));
+    }
+    let mut side = 128_usize;
+    let placements = loop {
+        let (mut x, mut y, mut row) = (0, 0, 0);
+        let mut placements = vec![];
+        let mut fits = true;
+        for &(size, _, _) in &unique {
+            if x + size > side {
+                x = 0;
+                y += row;
+                row = 0;
+            }
+            if y + size > side || size > side {
+                fits = false;
+                break;
+            }
+            placements.push([x, y, size, size]);
+            x += size;
+            row = row.max(size);
+        }
+        if fits {
+            break placements;
+        }
+        side *= 2;
+        ensure!(
+            side <= 8192,
+            "Native textures exceed one 8192px atlas; no resize is permitted"
+        );
+    };
+    // Crop only unused atlas space. Keep every packed image (including its
+    // transparent pixels), rectangle origin and native dimensions unchanged.
+    let width = placements
+        .iter()
+        .map(|r| r[0] + r[2])
+        .max()
+        .unwrap_or(2)
+        .max(2)
+        .next_power_of_two();
+    let height = placements
+        .iter()
+        .map(|r| r[1] + r[3])
+        .max()
+        .unwrap_or(2)
+        .max(2)
+        .next_power_of_two();
+    let mut pixels = vec![0_u8; width * height * 4];
+
+    let mut ids = BTreeMap::new();
+    for ((_, source_image, source_ids), rect) in unique.into_iter().zip(placements) {
+        for id in &source_ids {
+            let _previous = ids.insert(*id, rect);
+        }
+        let Some(image) = source_image else { continue };
+        for y in 0..image.size {
+            for x in 0..image.size {
+                let dst = ((rect[1] + y) * width + rect[0] + x) * 4;
+                pixels[dst..dst + 4].copy_from_slice(&image.pixels[y * image.size + x]);
+            }
+        }
+    }
+    Ok((pixels, [width, height], ids))
+}
+
+/// Original images and mask controls for one region.
+#[derive(Default)]
+pub(crate) struct Atlas {
+    /// RGBA data.
+    pub pixels: Vec<u8>,
+    /// Power of two dimensions.
+    pub size: [usize; 2],
+    /// Placement by source ID.
+    pub rects: BTreeMap<i32, [usize; 4]>,
+    /// Packed region coordinates.
+    pub region: i32,
+}
 /// Read and validate the shared texture overrides once per conversion.
 pub(crate) fn texture_overrides() -> Result<BTreeMap<i32, String>> {
     let entries: BTreeMap<i32, String> =
-        serde_json::from_str(include_str!("../../overrides/2009scape/textures.json"))?;
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/textures.json")))?;
     for (id, prop) in &entries {
         ensure!(
             !prop.is_empty() && prop.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_'),
@@ -26,6 +145,10 @@ pub(crate) fn texture_overrides() -> Result<BTreeMap<i32, String>> {
 pub(crate) struct Floor {
     /// Packed 24-bit native floor color.
     pub rgb: u32,
+    /// Overlay interpolation.
+    pub blend: bool,
+    /// Native blending priority.
+    pub priority: u8,
     /// Native water distance tint.
     pub water_color: u32,
     /// Procedural texture ID, or -1 for an untextured floor.
@@ -75,6 +198,8 @@ impl Floor {
         let mut r = Reader::new(data);
         let mut f = Self {
             rgb: 0,
+            priority: 8,
+            blend: false,
             water_color: 0x12_2b_3d,
             texture: -1,
             scale: 128.,
@@ -90,12 +215,14 @@ impl Floor {
                 }
                 (false, 3) | (true, 9) => f.scale = f32::from(r.u16()?),
                 (true, 2) => f.texture = i32::from(r.u8()?),
-                (false, 4) | (true, 5 | 8 | 10 | 12) => {}
+                (false, 4) | (true, 5 | 8 | 10) => {}
                 (true, 13) => f.water_color = r.u24()?,
                 (true, 7) => {
                     let _consumed = r.u24()?;
                 }
-                (true, 11 | 14) => {
+                (true, 11) => f.priority = r.u8()?,
+                (true, 12) => f.blend = true,
+                (true, 14) => {
                     let _consumed = r.u8()?;
                 }
                 _ => bail!(
@@ -162,6 +289,8 @@ pub(crate) struct RegionMesh {
     /// Source units per native height-map unit, multiplied by two.
     pub scale: f32,
     /// Decoded textures keyed by cache ID.
+    pub atlas: Atlas,
+    /// Shared texture references.
     pub images: BTreeMap<i32, Rc<Texture>>,
     /// Number of source texture images requested by the region.
     pub tiles: usize,
@@ -280,8 +409,36 @@ pub(crate) fn build(
             }
         }
     }
+    let mut blending = crate::blending::Blending::build(world, &floors.under, &floors.over);
+    for floor in blending.floors.values() {
+        if floor.texture >= 0_i32 {
+            let _consumed = needed.insert(floor.texture);
+        }
+    }
     for &id in &needed {
         textures.load(cache, id)?;
+    }
+    let images = needed
+        .iter()
+        .filter_map(|id| textures.image(*id).map(|image| (*id, Rc::clone(image))))
+        .collect();
+    blending.tints = blending
+        .floors
+        .iter()
+        .map(|(&id, f)| (id, f.tint(textures.image(f.texture).map(Rc::as_ref))))
+        .collect();
+    let control_side = blending.control_side()?;
+    let (mut pixels, [width, height], rects) = pack(&images, Some(control_side))?;
+    blending.rect = rects[&crate::blending::CONTROL_ID];
+    let controls = blending.encode(&rects)?;
+    ensure!(
+        controls.len() <= control_side * control_side,
+        "Blend controls exceed their reserved rectangle"
+    );
+    for (y, row) in controls.chunks(control_side).enumerate() {
+        let dst = ((blending.rect[1] + y) * width + blending.rect[0]) * 4;
+        let bytes = row.as_flattened();
+        pixels[dst..dst + bytes.len()].copy_from_slice(bytes);
     }
     let mut materials: Vec<Surface> = vec![];
     let mut triangles = vec![];
@@ -378,11 +535,6 @@ pub(crate) fn build(
                             i
                         });
                     let unit = 0.5 * scale;
-                    // Keep the native UV phase, subtracting whole repeats for Source precision.
-                    let phase = [
-                        (world.x as f32 * 8192. / floor.scale).fract(),
-                        (world.y as f32 * 8192. / floor.scale).fract(),
-                    ];
                     let vertices = core::array::from_fn(|i| {
                         let index = f[i + 1];
                         let (xy, w) = points[if index < 4 {
@@ -408,10 +560,7 @@ pub(crate) fn build(
                         let normal = terrain::normalize(core::array::from_fn(|c| {
                             (0..4).map(|j| normals[j][c] * w[j]).sum()
                         }));
-                        let uv = [
-                            (x as f32 + xy[0]) * 128. / floor.scale + phase[0],
-                            (y as f32 + xy[1]) * 128. / floor.scale + phase[1],
-                        ];
+                        let uv = [(layer * 64 + x as usize) as f32, y as f32];
                         for c in 0..3 {
                             bounds[0][c] = bounds[0][c].min(pos[c]);
                             bounds[1][c] = bounds[1][c].max(pos[c]);
@@ -446,10 +595,13 @@ pub(crate) fn build(
     Ok(RegionMesh {
         scale,
         triangles,
-        images: needed
-            .into_iter()
-            .filter_map(|id| textures.image(id).map(|image| (id, Rc::clone(image))))
-            .collect(),
+        images,
+        atlas: Atlas {
+            pixels,
+            size: [width, height],
+            rects,
+            region: world.x + 256 * world.y,
+        },
         tiles,
         bounds,
         plane_triangles,

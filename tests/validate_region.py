@@ -252,6 +252,7 @@ def validate(root: str | Path) -> None:
     mapping = json.loads(
         (Path(__file__).resolve().parents[1] / "overrides/2009scape/textures.json").read_text()
     )
+    mapping = manifest.get("surfaceOverrides", mapping)
     liquids = {"water", "slime"}
     liquid_material_ids = {
         str(index) for index in manifest["materialIds"] if manifest["materials"][index]["water"]
@@ -410,26 +411,12 @@ def validate(root: str | Path) -> None:
     for index in manifest["materialIds"]:
         surface = manifest["materials"][index]
         vmt = (materials / f"{index}.vmt").read_text()
-        if surface["water"]:
-            assert vmt.startswith('"screenspace_general_8tex"\n')
-            base = f'"$basetexture" "garryscape/{namespace}/{surface["texture"]}"'
-            assert base in vmt
-            assert f'"$texture2" "garryscape/{namespace}/_water_noise"' in vmt
-            assert '"$alphablend" "1"' in vmt
-            assert '"$alpha_blend" "1"' in vmt
-            assert '"$depthtest" "1"' in vmt
-            assert '"$texture1" "_rt_ResolvedFullFrameDepth"' in vmt
-            assert '"$vertexnormal" "1"' in vmt
-            stock_vmt = (materials / f"{index}_stock.vmt").read_text()
-            assert stock_vmt.startswith('"VertexLitGeneric"\n')
-            assert '"$translucent" "1"' in stock_vmt
-            assert base in stock_vmt
-            volume = (textures / "_water_noise.vtf").read_bytes()
-            assert struct.unpack_from("<HH", volume, 16) == (64, 64)
-            assert struct.unpack_from("<H", volume, 63) == (64,)
-            assert len(volume) == 88 + 64**3 * 4
-        else:
-            assert vmt.startswith('"VertexLitGeneric"\n')
+        assert vmt.startswith('"LUX_Custom"\n')
+        assert '"$shader_vs" "gs_grid2_vs64"' in vmt
+        assert '"$shader_ps" "gs_grid2_ps64"' in vmt
+        assert '"$shader_projtex_ps" "gs_grid2_flash_ps64"' in vmt
+        assert f'"$basetexture" "{model_root}/atlas"' in vmt
+        assert ('"$translucent" "1"' in vmt) == surface["water"]
         assert vmt.endswith("}\n")
         assert "\n\n" not in vmt
         prop = mapping.get(str(surface["texture"]), "concrete")
@@ -441,16 +428,7 @@ def validate(root: str | Path) -> None:
         if surface["water"]:
             assert 0 < surface["tint"][3] < 1
             continue
-        assert ('"$color2"' in vmt) == (surface["tint"][:3] != [1, 1, 1])
-        match = re.search(r'"\$basetexture" "([^"]+)"', vmt)
-        assert match
-        texture_path = Path(match[1])
-        assert texture_path.parent.as_posix() == f"garryscape/{namespace}"
-        assert texture_path.name == (
-            str(surface["texture"]) if surface["texture"] >= 0 else "_white"
-        )
-        if texture_path.name == "_white":
-            assert source_textures["_white"] == (1, 1, zlib.crc32(bytes([255] * 4)))
+    _ = validate_vtf(materials / "atlas.vtf")
     scenery = manifest["scenery"]
     if terrain_only:
         assert all(not value for value in scenery.values())

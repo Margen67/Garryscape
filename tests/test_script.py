@@ -36,7 +36,7 @@ entry={'model':model, 'surfaceProp':'concrete', 'solid':True}
 manifest={'models':[entry], 'sourceTextures':['123'], 'materialCount':1, 'materialIds':[0]}
 if os.environ.get('TEST_UNUSED_SHADER'):
     manifest['waterBounds']=[[0,0,0],[1,1,1]]
-    (m/'unused.vmt').write_text('\\n"$pixshader" "garryscape_unused_ps30"\\n')
+    (m/'unused.vmt').write_text('\\n"$shader_ps" "unused_ps64"\\n')
 if os.environ.get('TEST_SCENERY'):
     assets=[]
     for model_id in (10,20):

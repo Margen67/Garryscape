@@ -115,6 +115,8 @@ pub(crate) enum VisualCaps {
 /// Explicit player clipping mode for a cache model.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SolidMode {
+    /// Force collision regardless of native clipping.
+    Enabled,
     /// Suppress all collision.
     Disabled,
     /// Keep physics collision while allowing players through.
@@ -127,17 +129,17 @@ where
     D: Deserializer<'de>,
 {
     match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Bool(true) => Ok(Some(SolidMode::Enabled)),
         serde_json::Value::Bool(false) => Ok(Some(SolidMode::Disabled)),
         serde_json::Value::String(mode) if mode == "passableToPlayers" => {
             Ok(Some(SolidMode::PassableToPlayers))
         }
         serde_json::Value::Null
-        | serde_json::Value::Bool(true)
         | serde_json::Value::String(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::Array(_)
         | serde_json::Value::Object(_) => Err(D::Error::custom(
-            "solid must be false or \"passableToPlayers\"; use surfaceprop to opt into collision",
+            "solid must be a boolean or \"passableToPlayers\"",
         )),
     }
 }
@@ -145,7 +147,21 @@ where
 /// Optional collision and surface overrides for one cache model.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent options from the shared rules"
+)]
 pub(crate) struct ModelCollision {
+    /// Numeric constraints on geometric patches in native model units.
+    pub patch_limits: Option<BTreeMap<String, f32>>,
+    /// Length of the bottom return on recessed railing bases.
+    pub visual_underside_extension: Option<f32>,
+    /// Textures excluded from collision by the shared rules.
+    #[serde(default)]
+    pub disabled_textures: Vec<u16>,
+    /// Secondary faces permit player movement but block props.
+    #[serde(default)]
+    pub passable_secondary: bool,
     /// Surface properties for the model and optional second material group.
     #[serde(default)]
     pub surfaceprop: Vec<String>,
@@ -225,10 +241,12 @@ pub(crate) struct ModelCollision {
 impl ModelCollision {
     /// Use explicit surface properties first, then fall back to native clipping.
     fn solid_for(&self, cache_solid: bool) -> bool {
-        self.solid != Some(SolidMode::Disabled)
+        matches!(
+            self.solid,
+            Some(SolidMode::Enabled | SolidMode::PassableToPlayers)
+        ) || self.solid != Some(SolidMode::Disabled)
             && !self.surfaceprop.iter().any(|prop| prop == "water")
             && (cache_solid
-                || self.solid == Some(SolidMode::PassableToPlayers)
                 || self.ladder.is_some()
                 || self.surfaceprop.iter().any(|prop| prop != "default"))
     }
@@ -236,9 +254,10 @@ impl ModelCollision {
 
 /// Read the shared model collision configuration.
 pub(crate) fn model_collision() -> Result<BTreeMap<u16, ModelCollision>> {
-    Ok(serde_json::from_str(include_str!(
-        "../../overrides/2009scape/models.json"
-    ))?)
+    Ok(serde_json::from_str(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/models.json"
+    )))?)
 }
 
 // Reference: RT4 LocType and 2009Scape LandscapeParser.
@@ -837,6 +856,7 @@ mod tests {
     fn surface_overrides_and_solid_modes_control_native_clipping() {
         for (config, cache_solid, expected) in [
             ("{}", true, true),
+            (r#"{"solid":true}"#, false, true),
             (r#"{"surfaceprop":["default"]}"#, false, false),
             (r#"{"surfaceprop":["concrete"]}"#, false, true),
             (r#"{"surfaceprop":["wood"],"solid":false}"#, true, false),
@@ -846,7 +866,7 @@ mod tests {
             let parsed: ModelCollision = serde_json::from_str(config).unwrap();
             assert_eq!(parsed.solid_for(cache_solid), expected);
         }
-        assert!(serde_json::from_str::<ModelCollision>(r#"{"solid":true}"#).is_err());
+
         assert!(serde_json::from_str::<ModelCollision>(r#"{"passableToPlayers":true}"#).is_err());
     }
 }

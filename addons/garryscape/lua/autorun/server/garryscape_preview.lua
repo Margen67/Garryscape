@@ -26,7 +26,11 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME");
 ---@field position number[]
 ---@field yaw number
 ---@field heights number[]
+---@class GarryscapeContact
+---@field points number[][]
+---@field effect {amount: number, interval: number, type: string}
 ---@class GarryscapeSceneryConfig
+---@field contacts? GarryscapeContact[]
 ---@field placements GarryscapeSceneryPlacement[]
 ---@field ladders? GarryscapeLadder[]
 ---@field models? GarryscapeTerrainModel[]
@@ -543,7 +547,88 @@ local function startTerrainStreaming(regionSize, skipCollision, distance)
     end);
 end
 
+-- Use the separating axes of a triangle and a player hull. Project the
+-- static face only once. This never constructs a runtime physics object.
+---@param face GarryscapeContact
+---@param origin Vector
+---@return fun(center: Vector, extent: Vector): boolean
+local function contactTest(face, origin)
+    ---@param i integer
+    ---@return Vector
+    local function point(i)
+        local p = face.points[i];
+        return origin + Vector(p[1], p[2], p[3]);
+    end
+    local a, b, c = point(1), point(2), point(3);
+    ---@type {axis: Vector, low: number, high: number}[]
+    local planes = {};
+    ---@param axis Vector
+    local function project(axis)
+        if axis:LengthSqr() == 0 then return; end
+        local x, y, z = axis:Dot(a), axis:Dot(b), axis:Dot(c);
+        planes[#planes + 1] = {axis = axis, low = math.min(x, y, z), high = math.max(x, y, z)};
+    end
+    for _, axis in ipairs({Vector(1, 0, 0), Vector(0, 1, 0), Vector(0, 0, 1)}) do
+        project(axis);
+        project(axis:Cross(b - a));
+        project(axis:Cross(c - b));
+        project(axis:Cross(a - c));
+    end
+    project((b - a):Cross(c - a));
+    ---@param center Vector
+    ---@param extent Vector
+    local function intersects(center, extent)
+        for _, plane in ipairs(planes) do
+            local axis = plane.axis;
+            local distance = axis:Dot(center);
+            local radius = math.abs(axis.x) * extent.x + math.abs(axis.y) * extent.y + math.abs(axis.z) * extent.z;
+            if distance + radius < plane.low or distance - radius > plane.high then return false; end
+        end
+        return true;
+    end
+    return intersects;
+end
+
+local contactTimer = "Garryscape.ContactDamage";
+local function startContacts()
+    ---@type {test: fun(center: Vector, extent: Vector): boolean, amount: number, interval: number}[]
+    local contacts = {};
+    for _, region in ipairs(regions) do
+        local scene = region.config.scenery;
+        for _, face in ipairs(scene and scene.contacts or {}) do
+            contacts[#contacts + 1] = {
+                test = contactTest(face, region.origin), amount = face.effect.amount, interval = face.effect.interval
+            };
+        end
+    end
+    if #contacts == 0 then return; end
+    ---@type table<Player, number>
+    local cooldown = setmetatable({}, {__mode = "k"});
+    timer.Create(contactTimer, 0.1, 0, function()
+        local now = CurTime();
+        for _, ply in ipairs(player.GetAll()) do
+            if ply:Alive() and (cooldown[ply] or 0) <= now then
+                local low, high = ply:WorldSpaceAABB();
+                local center, extent = (low + high) * 0.5, (high - low) * 0.5;
+                for _, contact in ipairs(contacts) do
+                    if contact.test(center, extent) then
+                        cooldown[ply] = now + contact.interval;
+                        local damage = DamageInfo();
+                        damage:SetDamageType(DMG_BURN);
+                        damage:SetDamage(contact.amount);
+                        damage:SetAttacker(game.GetWorld());
+                        damage:SetInflictor(game.GetWorld());
+                        ply:TakeDamageInfo(damage);
+                        break;
+                    end
+                end
+            end
+        end
+    end);
+end
+
 local function spawnTerrain()
+    timer.Remove(contactTimer);
     if config and config.terrainOnly and config.regionSize then timer.Remove(streamTimer); end
     isolatedModel = nil;
     removeWater();
@@ -576,6 +661,7 @@ local function spawnTerrain()
     for _, region in ipairs(regions) do
         spawnRegion(region.config, region.origin, ladders);
     end
+    if spawnScenery:GetBool() then startContacts(); end
     for _, ladder in ipairs(ladders) do
         spawnLadder(ladder.position, ladder.outward, ladder.heights);
     end

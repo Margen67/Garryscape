@@ -40,11 +40,6 @@ pub(crate) fn encode(pixels: &[u8], dimensions: [usize; 2]) -> Vec<u8> {
     output
 }
 
-/// Encode the header for a linear-filtered 64³ volume without mipmaps.
-pub(super) fn volume_header() -> Vec<u8> {
-    header([64, 64, 64], 1, 0x2000 | NO_LOD | 0x100).to_vec()
-}
-
 #[allow(
     clippy::indexing_slicing,
     clippy::little_endian_bytes,

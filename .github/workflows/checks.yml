@@ -81,6 +81,10 @@ jobs:
         if: matrix.profile == 'dev'
         run: python -m pyright
 
+      - name: Test shared override translation
+        if: matrix.profile == 'dev'
+        run: python -m unittest discover -s tests -p test_overrides.py
+
       - name: Lint PowerShell
         if: matrix.profile == 'dev'
         run: |-

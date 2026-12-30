@@ -6,6 +6,7 @@
     "pythonVersion": "3.12",
     "typeCheckingMode": "strict",
     "executionEnvironments": [
+        {"root": "tools/build_lux.py", "pythonVersion": "3.14"},
         {
             "root": "tools",
             "pythonVersion": "3.11"

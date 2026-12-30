@@ -97,9 +97,6 @@ if CLIENT then
                 local label = name == "all" and "All" or (name == "none" and "None" or name);
                 surfaces:AddChoice(label, name, selected == name);
             end
-            panel:CheckBox("Custom water shader", "garryscape_water_shader");
-            local waterFog = panel:CheckBox("Water fog", "garryscape_water_fog");
-            waterFog:GetParent():DockPadding(10, 2, 10, 0);
             panel:NumSlider("Ambient volume", "garryscape_ambient_volume", 0, 1, 2);
             panel:NumSlider("Music volume", "garryscape_music_volume", 0, 1, 2);
         end);

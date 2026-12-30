@@ -765,6 +765,8 @@ pub(super) fn close(
     triangles: &mut Vec<Triangle>,
     mode: VisualCaps,
     palette: impl Fn(usize) -> bool,
+    limits: Option<&BTreeMap<String, f32>>,
+    unit: f32,
 ) {
     if mode == VisualCaps::ThinSheet {
         back_selected(triangles, triangles.len(), |_| true);
@@ -964,6 +966,39 @@ pub(super) fn close(
             .iter()
             .map(|corner| project(corner.vertex.pos, axis))
             .collect();
+        if let Some(fields) = limits {
+            let limit = |key: &str, default: f32| fields.get(key).copied().unwrap_or(default);
+            let elevation = (height - bottom) / unit;
+            let span = (top - bottom) / unit;
+            let orientation = normal[2].abs();
+            let size = areas
+                .into_iter()
+                .map(|value| value * value)
+                .sum::<f32>()
+                .sqrt()
+                / (2. * unit * unit);
+            let width = [0, 1]
+                .map(|index| {
+                    let coords = outline.iter().map(|corner| corner.vertex.pos[index]);
+                    (coords.clone().fold(f32::NEG_INFINITY, f32::max)
+                        - coords.fold(f32::INFINITY, f32::min))
+                        / unit
+                })
+                .into_iter()
+                .fold(0., f32::max);
+            if elevation <= limit("minHeight", f32::NEG_INFINITY)
+                || elevation > limit("maxHeight", f32::INFINITY)
+                || elevation < span * limit("minHeightPercent", 0.) / 100.
+                || elevation > span * limit("maxHeightPercent", 100.) / 100.
+                || orientation <= limit("minAbsNormalZ", -1.)
+                || orientation > limit("maxAbsNormalZ", 1.)
+                || size < limit("minArea", 0.)
+                || size > limit("maxArea", f32::INFINITY)
+                || width > limit("maxWidth", f32::INFINITY)
+            {
+                continue;
+            }
+        }
         let patch_material = perimeter_material(&outline, &rim_materials, material);
         let palette_uv = palette(patch_material).then(|| {
             outline
@@ -1291,6 +1326,32 @@ fn back_horizontal_faces(triangles: &mut Vec<Triangle>, mode: VisualCaps, bottom
     triangles.extend(extra);
 }
 
+/// Continue recessed railing bases to the supporting bevel.
+#[allow(clippy::float_arithmetic, reason = "native vertex and UV offsets")]
+pub(super) fn extend_base(triangles: &mut Vec<Triangle>, unit: f32, length: f32) {
+    let (edges, low, _) = weld_boundary(triangles, true);
+    for (left, right, material) in edges {
+        let ends = [left.vertex, right.vertex];
+        if ends.iter().all(|vertex| {
+            (64_f32.mul_add(unit, vertex.pos[1])).abs() < 0.01
+                && (vertex.pos[2] - low.z).abs() < 0.01
+        }) {
+            let [start, end] = ends.map(|mut vertex| {
+                vertex.pos[1] = length.mul_add(-unit, vertex.pos[1]);
+                vertex.uv[1] -= length / 128.;
+                vertex
+            });
+            append_strip(
+                triangles,
+                [left.vertex, right.vertex, end, start],
+                material,
+                false,
+                false,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,8 +1512,8 @@ mod tests {
             })
             .collect();
         let mut grounded = mesh.clone();
-        close(&mut mesh, VisualCaps::Bottom, |_| false);
-        close(&mut grounded, VisualCaps::Raised, |_| false);
+        close(&mut mesh, VisualCaps::Bottom, |_| false, None, 1.);
+        close(&mut grounded, VisualCaps::Raised, |_| false, None, 1.);
         assert_eq!(mesh.len(), 12);
         assert_eq!(grounded.len(), 10);
         assert!(mesh[10..]

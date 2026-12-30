@@ -55,7 +55,7 @@ impl Collider {
 
 /// Translation and cached trigonometric terms of one scenery placement.
 #[derive(Clone, Copy)]
-struct PlacementTransform {
+pub(super) struct PlacementTransform {
     /// Translation in compiled Source coordinates.
     origin: [f32; 3],
     /// Pitch sine and cosine.
@@ -77,7 +77,7 @@ impl PlacementTransform {
         clippy::cast_precision_loss,
         reason = "explicit Source Euler rotation"
     )]
-    fn new(place: &Placement) -> Self {
+    pub(super) fn new(place: &Placement) -> Self {
         let yaw = match place.yaw.rem_euclid(360) {
             0_i32 => (0., 1.),
             90_i32 => (1., 0.),
@@ -115,7 +115,7 @@ impl PlacementTransform {
         clippy::float_arithmetic,
         reason = "translate local scenery into the region"
     )]
-    fn position(self, [east, north, height]: [f32; 3]) -> [f32; 3] {
+    pub(super) fn position(self, [east, north, height]: [f32; 3]) -> [f32; 3] {
         let mut position = self.rotate([-north, east, height]);
         for (value, offset) in position.iter_mut().zip(self.origin) {
             *value += offset;

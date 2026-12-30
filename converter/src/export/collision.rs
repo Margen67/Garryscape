@@ -175,6 +175,7 @@ fn water_bounds(triangles: Vec<&Triangle>, baked: &RegionMesh) -> WaterBounds {
 #[cfg(test)]
 mod tests {
     use super::{surface_props, CollisionCounts};
+    use crate::region::Atlas;
     use crate::region::{texture_overrides, RegionMesh, Surface};
     use anyhow::{ensure, Result};
     use std::collections::BTreeMap;
@@ -199,6 +200,7 @@ mod tests {
         let mesh = RegionMesh {
             triangles: Vec::new(),
             scale: 1.,
+            atlas: Atlas::default(),
             images: BTreeMap::new(),
             tiles: 0,
             bounds: [[0.; 3]; 2],

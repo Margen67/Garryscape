@@ -21,6 +21,11 @@ selects it from any working directory, including paths containing spaces. Run:
 ./convert.ps1 regions 50 50
 ```
 
+Install [shaderapidx12](https://github.com/Akabenko/shaderapidx12-gmod) 1.3.5,
+Python 3.14+ and DXC on PATH before building the game addon. Launch 64-bit GMod
+with `-insecure -shaderapi shaderapidx12 -w 640 -h 480` and enter `map garryscape`
+after startup. Keep clustered lighting enabled for the flashlight.
+
 Defaults:
 
 | Setting | Path/value |
@@ -85,10 +90,10 @@ For `regions 50 50`, namespace `2009scape`:
 
 ```text
 output/
-  tools/hlsl_compile.exe
   2009scape/
     materials/garryscape/2009scape/<cache-texture-id>.vtf
     materials/models/garryscape/2009scape/
+      regions/50_50/atlas.vtf
       regions/50_50/<material>.vmt
       regions/50_50/nonsolid_<index>/<material>.vmt
       models/<cache-model-id>/<material>.vmt
@@ -96,7 +101,6 @@ output/
       regions/50_50/<surfaceprop>.{mdl,vvd,dx90.vtx,phy}
       regions/50_50/nonsolid_<index>.{mdl,vvd,dx90.vtx}
       models/<cache-model-id>/<model>.{mdl,vvd,dx90.vtx,phy}
-    shaders/fxc/<shader>.vcs
     modelsrc/<cache-key>/<cache-model-id>/<variant>/
     modelsrc/regions/50_50/
       open_in_blender.py
@@ -123,7 +127,12 @@ terrain and scenery without physics meshes, ladder entities, or Waterleveler
 volumes. Water visuals and scenery animations are still exported. Use
 `--skip-collision` when invoking the Rust converter directly.
 
-Edit the region texture-to-surface mapping in [overrides/2009scape/textures.json](../overrides/2009scape/textures.json).
+Each converter build through `convert.ps1` downloads the [Revision 530 rules](https://raw.githubusercontent.com/Margen67/sbox-mounts/refs/heads/rs/RuneScape/Code/Revision530/overrides.rules)
+into `converter/target/overrides.rules`. Cargo merges the resolved fields over the
+local defaults and keeps Source-specific hull recipes. For an offline Cargo build,
+set `GARRYSCAPE_RULES` to an absolute path to a saved copy of the file.
+
+Edit the fallback region texture-to-surface mapping in [overrides/2009scape/textures.json](../overrides/2009scape/textures.json).
 Effect 4 identifies HD water automatically. A texture override can also mark
 water or slime. The model uses the cache texture, and Waterleveler receives the
 matching liquid type. Solid underwater terrain retains its surface property.
@@ -169,19 +178,12 @@ replacement geometry, split triangles for UV seams, or rasterize terrain shapes
 and transitions into per-tile images. The coordinate conversion changes axes,
 uses a region-local origin, and applies `-Scale`.
 
-The game export uses Source's built-in `VertexLitGeneric` materials, so
-Source handles lighting, flashlights, depth and texture filtering. VTFs retain the
-native cache image sizes, keep the full resolution available at every texture
-quality setting, and repeat directly using the model's UVs. Materials
-reuse byte-identical textures and retain per-floor tint. In Garry’s Mod, water
-uses `screenspace_general_8tex` with the RT4 animated ridged-noise volume,
-translucent blending, and fog tinted by the cache water color. Fog viewed
-through the surface depends on vertical depth below it. The PowerShell installer
-builds both HLSL stages using Windows D3DCompile. The Blender preview uses the
-stock translucent water VMT. Both exports use hard terrain transitions.
-In **Utilities → Garryscape → Settings**, **Water fog** controls the depth pass.
-Turn off **Custom water shader** to use the stock translucent material and
-disable the custom water animation and its depth pass.
+Terrain uses LUX_Custom with DX12 shaders compiled into `shaders/dxc` in the
+installed addon. The model UVs select tile and layer records in a native-resolution
+texture atlas. The exporter includes neighboring floor textures and interpolates
+overlay masks across model boundaries. The shader applies model and clustered
+lighting after blending. Water uses its translucent cache texture. The former
+animated water and depth fog passes have been removed.
 
 After a successful Windows install, the previous addon goes to the Recycle Bin.
 If recycling is unavailable, the backup stays next to the installed addon.

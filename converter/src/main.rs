@@ -20,6 +20,7 @@
 mod animation;
 /// Bounds-checked native cache reads.
 mod binary;
+mod blending;
 mod cache;
 /// Offline preview and Source asset serializers.
 mod export;
@@ -545,12 +546,11 @@ fn outputs_present(
     {
         return Ok(false);
     }
-    if !manifest
-        .get("waterBounds")
-        .is_none_or(serde_json::Value::is_null)
-        && !namespace_root
-            .join(format!("materials/garryscape/{name}/_water_noise.vtf"))
-            .is_file()
+    if !namespace_root
+        .join(format!(
+            "materials/models/garryscape/{name}/regions/{id}/atlas.vtf"
+        ))
+        .is_file()
     {
         return Ok(false);
     }
@@ -570,14 +570,8 @@ fn outputs_present(
     };
     for material_id in material_ids {
         let index = usize::try_from(material_id.as_u64().context("Invalid material ID")?)?;
-        let Some(material) = materials.get(index) else {
-            return Ok(false);
-        };
-        if !material_directory.join(format!("{index}.vmt")).is_file()
-            || (material.get("water").and_then(serde_json::Value::as_bool) == Some(true)
-                && !material_directory
-                    .join(format!("{index}_stock.vmt"))
-                    .is_file())
+        if materials.get(index).is_none()
+            || !material_directory.join(format!("{index}.vmt")).is_file()
         {
             return Ok(false);
         }

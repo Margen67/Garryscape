@@ -23,3 +23,4 @@ main_file_cache.*
 *.vmx
 *.exe
 *.dll
+__pycache__/

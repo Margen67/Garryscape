@@ -190,6 +190,20 @@ def vtf_image(path: Path) -> bpy.types.Image:
     return image
 
 
+def terrain_material(path: Path, root: Path, vmt: dict[str, str]) -> None:
+    """Restore native terrain textures and tints from the atlas material."""
+    namespace = path.parents[2].name
+    manifest = root / "modelsrc/regions" / path.parent.name / "manifest.json"
+    surface = json.loads(manifest.read_text(encoding="utf-8"))["materials"][int(path.stem)]
+    native = str(surface["texture"])
+    if not (root / "materials/garryscape" / namespace / f"{native}.vtf").exists():
+        native = "_white"
+    vmt["basetexture"] = f"garryscape/{namespace}/{native}"
+    channels = vmt["psreg_c1"].strip("[]").split()
+    vmt["color2"] = " ".join(channels[:3])
+    vmt["alpha"] = channels[3]
+
+
 def material_for(
     path: Path,
     root: Path,
@@ -204,12 +218,12 @@ def material_for(
 
     """
     text = path.read_text(encoding="utf-8")
-    if '"garryscape_water_ps30"' in text:
-        text = path.with_name(f"{path.stem}_stock.vmt").read_text(encoding="utf-8")
     key = (text, render_alpha)
     if key in materials:
         return materials[key]
     vmt = dict(re.findall(r'^\s*"\$(\w+)"\s+"([^"\n]*)"', text, re.MULTILINE))
+    if text.startswith('"LUX_Custom"'):
+        terrain_material(path, root, vmt)
     texture = Path(vmt["basetexture"]).name
     material = bpy.data.materials.new(f"{path.parent.name}/{path.stem}")
     materials[key] = material
@@ -254,6 +268,47 @@ def material_for(
         _ = tree.links.new(threshold.outputs[0], shader.inputs["Alpha"])
     material.diffuse_color = (*tint, alpha)
     return material
+
+
+def terrain_mapping(text: str) -> tuple[float, float, int, int]:
+    """Decode terrain shader registers.
+
+    Returns:
+        Model scale, texture size and region coordinates.
+
+    """
+    registers = re.findall(r'"\$psreg_c[23]"\s+"\[([^\]]+)\]"', text)
+    mapping = float(registers[0].split()[-1])
+    scale, _, _, address = registers[1].split()
+    ry, rx = divmod(int(address), 256)
+    return mapping, float(scale), rx, ry
+
+
+def terrain_uvs(mesh: bpy.types.Mesh, folder: Path) -> None:
+    """Recover repeating texture coordinates from local terrain positions for Blender."""
+    layer = mesh.uv_layers.active
+    if layer is None:
+        return
+    configs: dict[int, tuple[float, float, int, int]] = {}
+    for polygon in mesh.polygons:
+        index = polygon.material_index
+        if index not in configs:
+            material = mesh.materials[index]
+            if material is None:
+                continue
+            text = (folder / f"{material.name}.vmt").read_text(encoding="utf-8")
+            if not text.startswith('"LUX_Custom"'):
+                return
+            configs[index] = terrain_mapping(text)
+        mapping, size, rx, ry = configs[index]
+        for loop in polygon.loop_indices:
+            x, y, _ = cast(
+                "tuple[float, float, float]",
+                mesh.vertices[mesh.loops[loop].vertex_index].co,  # pyright: ignore[reportUnknownMemberType]
+            )
+            u = (x * mapping + 4096 + rx * 8192) / size
+            v = (y * mapping + 4096 + ry * 8192) / size
+            layer.data[loop].uv = (u, 1 - v)
 
 
 def load_parts(
@@ -301,6 +356,8 @@ def load_parts(
             message = f"No mesh imported from {source / body}"
             raise RuntimeError(message)
         for obj in meshes:
+            if folder.parent.name == "regions":
+                terrain_uvs(cast("bpy.types.Mesh", obj.data), folder)
             for slot in obj.material_slots:
                 slot.material = material_for(
                     folder / f"{slot.name}.vmt", root, materials, images, render_alpha

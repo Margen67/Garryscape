@@ -207,71 +207,17 @@ function Invoke-RegionBuild {
     $terrainMaterials = @(
         foreach ($index in $manifest.materialIds) {
             "$materials/$index.vmt"
-            if ($manifest.materials -and $manifest.materials[$index].water) { "$materials/${index}_stock.vmt" }
         }
     )
     $sceneryTextures = @($installedScenery.textures | Sort-Object -Unique)
     $sceneryMaterials = @($installedScenery.materials | Sort-Object -Unique)
-    $requiredShaders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $shaderPattern = '(?im)^\s*"\$(?:vertexshader|pixshader)"\s+"(garryscape_[a-z0-9_]+)"'
-    foreach ($relative in $terrainMaterials + $sceneryMaterials) {
-        $definition = [IO.File]::ReadAllText((Join-Path $namespaceOutput $relative))
-        foreach ($reference in [regex]::Matches($definition, $shaderPattern)) {
-            [void]$requiredShaders.Add($reference.Groups[1].Value)
+    if ($manifest.shaderModule -eq 'LUX_Custom') {
+        Copy-Asset (Join-Path $namespaceOutput "$materials/atlas.vtf") (Join-Path $staged "$materials/atlas.vtf")
+        if (![IO.File]::Exists((Join-Path $staged 'shaders/dxc/gs_grid2_ps64.vcs'))) {
+            $shaderRoot = Join-Path $PSScriptRoot 'shadersrc/2009scape/terrain'
+            & python (Join-Path $PSScriptRoot 'tools/build_lux.py') $shaderRoot $staged
+            if ($LASTEXITCODE) { throw 'DX12 terrain shaders require Python 3.14+ and dxc on PATH.' }
         }
-    }
-    $shaderFiles = @()
-    if ($requiredShaders.Count) {
-        if (!$IsWindows) { throw 'Compiling custom shaders requires Windows D3DCompile.' }
-        $shaderDirectory = Join-Path $namespaceOutput 'shaders/fxc'
-        [void][IO.Directory]::CreateDirectory($shaderDirectory)
-        $shaderRoot = Join-Path $PSScriptRoot 'shadersrc'
-        $namespaceShaders = Join-Path $shaderRoot $Name
-        $defaultShaders = Join-Path $shaderRoot '2009scape'
-        $helperSource = Join-Path $PSScriptRoot 'tools/hlsl_compile.rs'
-        $helperDirectory = Join-Path $Output 'tools'
-        [void][IO.Directory]::CreateDirectory($helperDirectory)
-        $shaderLock = Lock-ModelLibrary (Join-Path $helperDirectory 'compile.lock')
-        try {
-            $helper = Join-Path $helperDirectory 'hlsl_compile.exe'
-            $helperModified = (Get-Item -LiteralPath $helperSource).LastWriteTimeUtc
-            foreach ($nameOfShader in ($requiredShaders | Sort-Object)) {
-                if ($nameOfShader -cnotmatch '^garryscape_(?<source>[a-z0-9_]+)_(?<stage>vs|ps)30$') {
-                    throw "Unsupported custom shader reference: $nameOfShader"
-                }
-                $stage = $Matches.stage
-                $file = "$($Matches.source)_$stage.hlsl"
-                $hlsl = Join-Path $namespaceShaders $file
-                if (![IO.File]::Exists($hlsl)) { $hlsl = Join-Path $defaultShaders $file }
-                $shaderSource = [IO.Path]::GetDirectoryName($hlsl)
-                $vcs = Join-Path $shaderDirectory "$nameOfShader.vcs"
-                $shader = Get-Item -LiteralPath $vcs -ErrorAction SilentlyContinue
-                if (!$shader -or $shader.LastWriteTimeUtc -lt (Get-Item -LiteralPath $hlsl).LastWriteTimeUtc -or
-                    $shader.LastWriteTimeUtc -lt $helperModified) {
-                    if (![IO.File]::Exists($helper) -or
-                        (Get-Item -LiteralPath $helper).LastWriteTimeUtc -lt $helperModified) {
-                        $rustc = Get-Command rustc -CommandType Application -TotalCount 1
-                        Push-Location -LiteralPath $PSScriptRoot
-                        try {
-                            $helperFlags = @(
-                                '--edition', '2024', '-D', 'warnings'
-                                '-C', 'target-cpu=native', '-C', 'opt-level=3'
-                                '-C', 'codegen-units=1', '-C', 'lto', '-C', 'panic=abort', '-C', 'strip=symbols'
-                            )
-                            & $rustc.Source @helperFlags $helperSource -o $helper
-                            if ($LASTEXITCODE -ne 0) {
-                                throw "Shader compiler helper build failed (exit $LASTEXITCODE)."
-                            }
-                        }
-                        finally { Pop-Location }
-                    }
-                    & $helper $hlsl "${stage}_3_0" $shaderSource --vcs $vcs
-                    if ($LASTEXITCODE -ne 0) { throw "Shader compilation failed for $hlsl." }
-                }
-                $shaderFiles += $vcs
-            }
-        }
-        finally { $shaderLock.Dispose() }
     }
     $required = '.mdl', '.vvd', '.dx90.vtx'
     $suffixes = $required + '.phy'
@@ -292,7 +238,6 @@ function Invoke-RegionBuild {
         elseif ($entry.materials) {
             foreach ($index in $entry.materials) {
                 "$materials/$index.vmt"
-                if ($manifest.materials[$index].water) { "$materials/${index}_stock.vmt" }
             }
         }
         else { $terrainMaterials }
@@ -377,13 +322,6 @@ function Invoke-RegionBuild {
     foreach ($texture in $manifest.sourceTextures) {
         $textureFile = "$textures/$texture.vtf"
         Copy-Asset (Join-Path $namespaceOutput $textureFile) (Join-Path $staged $textureFile)
-    }
-    if ($requiredShaders.Contains('garryscape_water_ps30')) {
-        $noise = "$textures/_water_noise.vtf"
-        Copy-Asset (Join-Path $namespaceOutput $noise) (Join-Path $staged $noise)
-    }
-    foreach ($shaderFile in $shaderFiles) {
-        Copy-Asset $shaderFile (Join-Path $staged "shaders/fxc/$([IO.Path]::GetFileName($shaderFile))")
     }
     if (!$terrainMaterials.Count) { throw "No VMTs were generated for region $id." }
     foreach ($vmt in $terrainMaterials) {
@@ -510,15 +448,22 @@ try {
         $flagName = 'CARGO_ENCODED_RUSTFLAGS'
         $separator = [string][char]31
     }
+    $previousRules = $env:GARRYSCAPE_RULES
     $previousFlags = [Environment]::GetEnvironmentVariable($flagName)
     Push-Location -LiteralPath $PSScriptRoot
     try {
         $flags = if ($previousFlags) { "$previousFlags$separator-Ctarget-cpu=native" } else { '-Ctarget-cpu=native' }
         [Environment]::SetEnvironmentVariable($flagName, $flags)
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'converter/build.rs')) {
+            $env:GARRYSCAPE_RULES = Join-Path $PSScriptRoot 'converter/target/overrides.rules'
+            & python (Join-Path $PSScriptRoot 'tools/overrides.py') $env:GARRYSCAPE_RULES --fetch
+            if ($LASTEXITCODE) { throw 'Failed to download Revision 530 overrides.rules.' }
+        }
         & $cargo.Source build --locked --release --manifest-path (Join-Path $PSScriptRoot 'converter/Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed (exit $LASTEXITCODE)." }
     }
     finally {
+        $env:GARRYSCAPE_RULES = $previousRules
         [Environment]::SetEnvironmentVariable($flagName, $previousFlags)
         Pop-Location
     }
@@ -657,10 +602,10 @@ try {
 
         Copy-Asset (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $staged 'LICENSE')
         $luaFiles = @(
-            'lua/autorun/client/garryscape_water_fog.lua'
             'lua/autorun/client/garryscape_skybox.lua'
             'lua/autorun/client/garryscape_audio.lua'
             'lua/autorun/server/garryscape_preview.lua'
+            'lua/autorun/client/garryscape_filtering.lua'
             'lua/autorun/garryscape_terrain_protection.lua'
         )
         foreach ($lua in $luaFiles) {

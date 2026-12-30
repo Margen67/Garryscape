@@ -8,6 +8,7 @@ mod scenery_caps;
 pub(crate) mod vtf;
 mod water;
 pub(crate) use self::collision::compiled_position;
+use crate::blending::CONTROL_ID;
 use crate::{region::RegionMesh, textures::Texture};
 use anyhow::{Context as _, Result};
 use core::{
@@ -24,15 +25,13 @@ use std::{
 };
 
 /// Version of the reusable converter outputs and their manifest.
-pub(crate) const OUTPUT_SCHEMA: u64 = 57;
+pub(crate) const OUTPUT_SCHEMA: u64 = 60;
 
 /// Texture files validated or written during this build.
 #[derive(Default)]
 pub(crate) struct TextureWriter {
     /// Checksums keyed by native texture ID, with -1 for white and -2 for the palette.
     encoded: BTreeMap<i32, u32>,
-    /// Whether the water shader's shared volume texture has been published.
-    water_noise: bool,
 }
 
 impl TextureWriter {
@@ -169,10 +168,10 @@ pub(crate) fn write(
     for p in [source.as_path(), &materials, &source_images, shared_images] {
         fs::create_dir_all(p)?;
     }
-    if !texture_writer.water_noise && baked.materials.iter().any(|surface| surface.water) {
-        publish_texture_file(&source_images.join("_water_noise.vtf"), &water::texture()?)?;
-        texture_writer.water_noise = true;
-    }
+    publish_texture_file(
+        &materials.join("atlas.vtf"),
+        &vtf::encode(&baked.atlas.pixels, baked.atlas.size),
+    )?;
     let props = collision::surface_props(baked, overrides);
     let material_ids: BTreeSet<_> = baked.triangles.iter().map(|face| face.material).collect();
     let textures = write_native_materials(
@@ -181,7 +180,7 @@ pub(crate) fn write(
         &materials,
         &source_images,
         shared_images,
-        namespace,
+        &format!("{namespace}/regions/{id}"),
         &props,
         skip_collision,
         texture_writer,
@@ -202,7 +201,7 @@ pub(crate) fn write(
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema":OUTPUT_SCHEMA,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
+            "surfaceOverrides":overrides,"shaderModule":"LUX_Custom","schema":OUTPUT_SCHEMA,"region":id,"namespace":namespace,"triangles":baked.triangles.len(),"trianglesPerFloor":baked.plane_triangles,
             "tiles":baked.tiles,"textureCount":textures.len(),"sourceTextures":textures.keys().collect::<Vec<_>>(),"textureChecksums":textures,"collision":models.iter().any(collision::TerrainModel::is_solid),
             "maxTriangles":max_triangles.get(),"materialCount":baked.materials.len(),"materialIds":material_ids,"materials":baked.materials,
             "underwaterTriangles":baked.underwater_triangles,
@@ -307,7 +306,9 @@ fn format_vmt(source: &str) -> String {
 /// Export repeating native-size textures and engine-lit materials.
 #[allow(
     clippy::float_arithmetic,
-    reason = "convert water UV and view distance to native units"
+    clippy::integer_division,
+    clippy::arithmetic_side_effects,
+    reason = "atlas coordinates are aligned to four pixels and bounded by 8192"
 )]
 #[allow(
     clippy::too_many_arguments,
@@ -336,7 +337,7 @@ fn write_native_materials(
             .context("Missing terrain surface property")?;
         let image = baked.images.get(&surface.texture);
         let id = image.map_or(-1_i32, |_| surface.texture);
-        let encoded = match textures.entry(id) {
+        let _encoded = match textures.entry(id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let name = if id < 0_i32 {
@@ -354,77 +355,52 @@ fn write_native_materials(
                 entry.insert((name, checksum))
             }
         };
-        let texture = &encoded.0;
-        let [red, green, blue, opacity] = surface.tint;
-        let color = if [red, green, blue].map(f32::to_bits) == [1_f32.to_bits(); 3] {
-            String::new()
-        } else {
-            format!("\"$color2\" \"[{red} {green} {blue}]\"\n")
-        };
-        let surface_material = if surface.water || skip_collision {
+        let atlas = &baked.atlas;
+        let [left, top, wide, high] = atlas
+            .rects
+            .get(&surface.texture)
+            .copied()
+            .unwrap_or_default();
+        let &[cx, cy, side, _] = atlas.rects.get(&CONTROL_ID).context("Missing controls")?;
+        let control = (cx >> 2_i32) + ((cy >> 2_i32) << 11_i32);
+        let [width, height] = atlas.size;
+        let [red, green, blue, alpha] = surface.tint;
+        let region = atlas.region;
+        let scale = surface.scale;
+        let mapping = 2. / baked.scale;
+        let flags: i32 = if surface.water { -1 } else { 1 };
+        let extra = if surface.water {
+            "\"$translucent\" \"1\"\n".to_owned()
+        } else if skip_collision {
             String::new()
         } else {
             format!("\"$surfaceprop\" \"{prop}\"\n")
         };
-        let (suffix, blend) = if surface.water {
-            (
-                "_stock",
-                format!("\"$translucent\" \"1\"\n\"$alpha\" \"{opacity}\"\n"),
-            )
-        } else {
-            ("", String::new())
-        };
         fs::write(
-            materials.join(format!("{index}{suffix}.vmt")),
-            format_vmt(&format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"garryscape/{namespace}/{texture}\"\n{surface_material}{color}{blend}}}\n")),
-        )?;
-        if let Some([fog_red, fog_green, fog_blue]) = surface.water_color {
-            let uv_scale = surface.scale / 1024.;
-            let distance_scale = 2. / baked.scale;
-            let ripple = u8::from(surface.liquid == Some("water"));
-            fs::write(
-                materials.join(format!("{index}.vmt")),
-                format_vmt(&format!(
-                    r#""screenspace_general_8tex"
+            materials.join(format!("{index}.vmt")),
+            format_vmt(&format!(
+                r#""LUX_Custom"
 {{
-"$basetexture" "garryscape/{namespace}/{texture}"
-"$vertexshader" "garryscape_water_vs30"
-"$pixshader" "garryscape_water_ps30"
-"$vertextransform" "1"
-"$vertexnormal" "1"
-"$translucent" "1"
-"$alphablend" "1"
-"$alpha_blend" "1"
-"$depthtest" "1"
-"$cull" "1"
-"$texture1" "_rt_ResolvedFullFrameDepth"
-"$texture2" "garryscape/{namespace}/_water_noise"
-"$linearread_texture1" "1"
-"$linearread_basetexture" "1"
-"$linearwrite" "1"
-"$c0_x" "{fog_red}"
-"$c0_y" "{fog_green}"
-"$c0_z" "{fog_blue}"
-"$c0_w" "{uv_scale}"
-"$c1_y" "{distance_scale}"
-"$c1_z" "{ripple}"
-"$c2_x" "{red}"
-"$c2_y" "{green}"
-"$c2_z" "{blue}"
-"Proxies"
-{{
-    "LinearRamp"
-    {{
-        "rate" "0.25"
-        "initialValue" "0"
-        "resultVar" "$c1_x"
-    }}
-}}
-}}
+"$model" "1"
+"$shader_vs" "gs_grid2_vs64"
+"$shader_ps" "gs_grid2_ps64"
+"$shader_projtexallowed" "1"
+"$shader_projtex_vs" "gs_grid2_vs64"
+"$shader_projtex_ps" "gs_grid2_flash_ps64"
+"$shader_ambientdata" "1"
+"$shader_worldlightdata" "1"
+"$basetexture" "models/garryscape/{namespace}/atlas"
+"$texture1" "models/garryscape/{namespace}/atlas"
+"$basetexture_srgb" "1"
+"$texture1_srgb" "0"
+"$psreg_c0" "[{left} {top} {wide} {high}]"
+"$psreg_c1" "[{red} {green} {blue} {alpha}]"
+"$psreg_c2" "[{width} {height} {control} {mapping}]"
+"$psreg_c3" "[{scale} {flags} {side} {region}]"
+{extra}}}
 "#
-                )),
-            )?;
-        }
+            )),
+        )?;
     }
     Ok(textures.into_values().collect())
 }

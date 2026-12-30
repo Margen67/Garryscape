@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source export and placement manifest for offline scenery.
-use super::{dmx, scenery_batch::Batch, scenery_caps, TextureWriter};
+use super::{
+    dmx,
+    scenery_batch::{Batch, PlacementTransform},
+    scenery_caps, TextureWriter,
+};
 use crate::{
     animation::Sequence,
     binary::Reader,
@@ -15,11 +19,40 @@ use anyhow::{ensure, Context as _, Result};
 use core::{array, iter::once, mem, num::NonZeroUsize, slice::from_ref};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs, io,
     path::Path,
     rc::Rc,
 };
+
+/// Contact effect on a textured scenery face.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Hazard {
+    /// Health removed per contact interval.
+    amount: f32,
+    /// Seconds between hits.
+    interval: f32,
+    /// Damage category from the shared rules.
+    #[serde(rename = "type")]
+    kind: DamageKind,
+}
+
+/// Supported contact damage types.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum DamageKind {
+    /// Fire and hot embers.
+    FireDamage,
+}
+
+/// Model-space or placed face carrying a contact effect.
+#[derive(Serialize, Deserialize)]
+struct Contact {
+    /// Triangle corners.
+    points: [[f32; 3]; 3],
+    /// Applied effect.
+    effect: Hazard,
+}
 
 /// Cached geometry used by the scenery batch builder.
 pub(crate) const BATCH_GEOMETRY_FILE: &str = "batch.bin";
@@ -45,6 +78,9 @@ struct Variant {
 #[serde(rename_all = "camelCase")]
 /// One scenery model and its compilation dependencies.
 struct Asset {
+    /// Contact effects before and after placement respectively.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    contacts: Vec<Contact>,
     /// Path to the model in the installed addon.
     model: String,
     /// Source physics material.
@@ -387,6 +423,9 @@ struct Ladder {
 #[derive(Default, Serialize)]
 /// Compiled assets and placement information for a region.
 pub(crate) struct Export {
+    /// Contact effects before and after placement respectively.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    contacts: Vec<Contact>,
     /// Namespace-local cache directory associated with the source cache and options.
     cache: String,
     /// Model assets compiled for the region.
@@ -1166,6 +1205,8 @@ pub(crate) fn write(
         .open(root.join("convert.lock"))?;
     library_lock.lock()?;
     let mut groups = BTreeMap::new();
+    let hazards: BTreeMap<u16, Hazard> =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/damage.json")))?;
     let mut result = Export {
         cache: cache_key.clone(),
         ..Export::default()
@@ -1241,7 +1282,7 @@ pub(crate) fn write(
             .last_key_value()
             .map_or(0, |(&id, _)| id.saturating_add(1));
         let catalog_size = catalog.len();
-        for ((variant, solid), instances) in variants {
+        for ((variant, solid), variant_places) in variants {
             let parts: &[Part] = if config.separate_textures.is_some() {
                 &[Part::Textures(false), Part::Textures(true)]
             } else if config.surfaceprop.len() == 2
@@ -1256,8 +1297,15 @@ pub(crate) fn write(
             };
             for (part_index, &part) in parts.iter().enumerate() {
                 let glass = matches!(part, Part::Glass(true));
-                let collision_enabled =
-                    solid && !(part_index == 1 && config.nonsolid_secondary == Some(true));
+                let mut instances = Cow::Borrowed(variant_places.as_slice());
+                let passable = part_index == 1 && config.passable_secondary;
+                if passable {
+                    for instance in instances.to_mut() {
+                        instance.passable_to_players = true;
+                    }
+                }
+                let collision_enabled = (solid || (passable && !skip_collision))
+                    && !(part_index == 1 && config.nonsolid_secondary == Some(true));
                 let variant_key = crc32fast::hash(&serde_json::to_vec(&(
                     &variant,
                     collision_enabled,
@@ -1312,6 +1360,20 @@ pub(crate) fn write(
                 if triangles.is_empty() {
                     continue;
                 }
+                let contacts = if skip_collision {
+                    Vec::new()
+                } else {
+                    triangles
+                        .iter()
+                        .filter_map(|face| {
+                            let id = bindings.get(face.material)?.texture?;
+                            Some(Contact {
+                                effect: *hazards.get(&id)?,
+                                points: face.vertices.map(|vertex| vertex.pos),
+                            })
+                        })
+                        .collect()
+                };
                 let mut frames = Vec::new();
                 let mut looping = false;
                 if let Some(id) = variant.animation {
@@ -1361,8 +1423,14 @@ pub(crate) fn write(
                     .filter(|prop| prop.as_str() != "default")
                     .or(fallback)
                     .map_or("concrete", String::as_str);
-                let part_solid = collision_enabled && native_surface != "water";
-                let surface = if part_solid { native_surface } else { "none" };
+                let mut part_solid = collision_enabled
+                    && (native_surface != "water"
+                        || passable
+                        || matches!(
+                            config.solid,
+                            Some(SolidMode::Enabled | SolidMode::PassableToPlayers)
+                        ));
+                let mut surface = if part_solid { native_surface } else { "none" };
                 ensure!(
                     !surface.is_empty()
                         && surface
@@ -1389,7 +1457,7 @@ pub(crate) fn write(
                     continue;
                 }
                 let collision_only = hidden && !preview_selected;
-                let preview_solid = part_solid && preview_selected;
+                let mut preview_solid = part_solid && preview_selected;
                 let mut asset_materials = Vec::new();
                 let mut vmt_data = Vec::new();
                 let mut asset_textures = BTreeSet::new();
@@ -1414,20 +1482,39 @@ pub(crate) fn write(
                 let cap = config.visual_caps.filter(|_| !glass);
                 let back_whole_part = config.two_sided || (glass && !config.native_pane_sides);
                 let back_selected_textures = !config.two_sided_textures.is_empty();
-                let repair_mesh =
-                    !collision_only && (cap.is_some() || back_whole_part || back_selected_textures);
-                let filtered_collision = config.collision_textures.as_ref().map(|textures| {
+                let repair_mesh = !collision_only
+                    && (cap.is_some()
+                        || back_whole_part
+                        || back_selected_textures
+                        || config.visual_underside_extension.is_some()
+                        || config.visual_underside_width.is_some()
+                        || config.visual_seam_width.is_some());
+                let filtered_collision = (config.collision_textures.is_some()
+                    || !config.disabled_textures.is_empty())
+                .then(|| {
                     triangles
                         .iter()
                         .filter(|triangle| {
-                            bindings
+                            let texture = bindings
                                 .get(triangle.material)
-                                .and_then(|binding| binding.texture)
-                                .is_some_and(|id| textures.contains(&id))
+                                .and_then(|binding| binding.texture);
+                            let included = passable
+                                || config.collision_textures.as_ref().is_none_or(|textures| {
+                                    texture.is_some_and(|id| textures.contains(&id))
+                                });
+                            included
+                                && !texture.is_some_and(|id| config.disabled_textures.contains(&id))
                         })
                         .cloned()
                         .collect::<Vec<_>>()
                 });
+                if !config.disabled_textures.is_empty()
+                    && filtered_collision.as_ref().is_some_and(Vec::is_empty)
+                {
+                    part_solid = false;
+                    surface = "none";
+                    preview_solid = false;
+                }
                 let collision_geometry = filtered_collision
                     .filter(|faces| !faces.is_empty())
                     .or_else(|| (collision_only || repair_mesh).then(|| triangles.clone()));
@@ -1441,10 +1528,19 @@ pub(crate) fn write(
                         once(&mut triangles).chain(frames.iter_mut().map(|frame| &mut frame.1))
                     {
                         let native_count = render_mesh.len();
-                        if let Some(mode) = cap {
-                            if mode != VisualCaps::ThinSheet {
-                                scenery_caps::close(render_mesh, mode, palette);
-                            }
+                        if let Some(length) = config.visual_underside_extension {
+                            scenery_caps::extend_base(render_mesh, scale * 0.5, length);
+                        }
+                        if let Some(mode) = cap.filter(|mode| *mode != VisualCaps::ThinSheet) {
+                            scenery_caps::close(
+                                render_mesh,
+                                mode,
+                                palette,
+                                config.patch_limits.as_ref(),
+                                scale * 0.5,
+                            );
+                        }
+                        if !glass {
                             if config.visual_seam_width.is_some()
                                 || config.visual_underside_width.is_some()
                             {
@@ -1457,8 +1553,14 @@ pub(crate) fn write(
                                     palette,
                                 );
                             }
-                            if mode == VisualCaps::ThinSheet {
-                                scenery_caps::close(render_mesh, mode, palette);
+                            if cap == Some(VisualCaps::ThinSheet) {
+                                scenery_caps::close(
+                                    render_mesh,
+                                    VisualCaps::ThinSheet,
+                                    palette,
+                                    None,
+                                    1.,
+                                );
                             }
                         }
                         if back_whole_part || back_selected_textures {
@@ -1686,6 +1788,7 @@ pub(crate) fn write(
                     })?;
                 }
                 let asset = Asset {
+                    contacts,
                     model: installed_model,
                     surface_prop: surface.to_owned(),
                     solid: preview_solid,
@@ -1770,6 +1873,15 @@ pub(crate) fn write(
 /// Track original model IDs even when the placements share one compiled model.
 fn record_labels(result: &mut Export, asset: &Asset, instances: &[Placement]) {
     for place in instances {
+        if !asset.contacts.is_empty() {
+            let transform = PlacementTransform::new(place);
+            result
+                .contacts
+                .extend(asset.contacts.iter().map(|face| Contact {
+                    effect: face.effect,
+                    points: face.points.map(|point| transform.position(point)),
+                }));
+        }
         let key = (place.model, place.position.map(f32::to_bits));
         let _added = result
             .label_surfaces
@@ -1813,6 +1925,7 @@ fn add_batch(
         result.materials.extend(materials.iter().cloned());
         result.textures.extend(textures.iter().cloned());
         result.models.push(Asset {
+            contacts: Vec::new(),
             model,
             surface_prop: surface.to_owned(),
             solid,
