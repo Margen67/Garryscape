@@ -26,6 +26,10 @@ local manifest = file.Read("data/garryscape/terrain_preview.json", "GAME");
 ---@field position number[]
 ---@field yaw number
 ---@field heights number[]
+---@class GarryscapeBurnFace
+---@field test fun(center: Vector, extent: Vector): boolean
+---@field amount number
+---@field interval number
 ---@class GarryscapeContact
 ---@field points number[][]
 ---@field effect {amount: number, interval: number, type: string}
@@ -577,6 +581,7 @@ local function contactTest(face, origin)
     project((b - a):Cross(c - a));
     ---@param center Vector
     ---@param extent Vector
+    ---@return boolean
     local function intersects(center, extent)
         for _, plane in ipairs(planes) do
             local axis = plane.axis;
@@ -591,7 +596,7 @@ end
 
 local contactTimer = "Garryscape.ContactDamage";
 local function startContacts()
-    ---@type {test: fun(center: Vector, extent: Vector): boolean, amount: number, interval: number}[]
+    ---@type GarryscapeBurnFace[]
     local contacts = {};
     for _, region in ipairs(regions) do
         local scene = region.config.scenery;
