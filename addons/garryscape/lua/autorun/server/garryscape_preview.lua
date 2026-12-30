@@ -554,14 +554,14 @@ end
 -- Use the separating axes of a triangle and a player hull. Project the
 -- static face only once. This never constructs a runtime physics object.
 ---@param face GarryscapeContact
----@param origin Vector
+---@param regionOrigin Vector
 ---@return fun(center: Vector, extent: Vector): boolean
-local function contactTest(face, origin)
+local function contactTest(face, regionOrigin)
     ---@param i integer
     ---@return Vector
     local function point(i)
         local p = face.points[i];
-        return origin + Vector(p[1], p[2], p[3]);
+        return regionOrigin + Vector(p[1], p[2], p[3]);
     end
     local a, b, c = point(1), point(2), point(3);
     ---@type {axis: Vector, low: number, high: number}[]
